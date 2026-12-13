@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=pichouse
+GenericName=Photo Library
+Comment=Browse and organize your photo library
+Exec=pichouse
+Icon=pichouse
+Terminal=false
+Categories=Graphics;Photography;
+StartupNotify=true
