@@ -4,6 +4,7 @@
 set -euo pipefail
 
 BASE_URL="https://github.com/ScuttleSE/pichouse/releases/download/rolling"
+RAW_URL="https://raw.githubusercontent.com/ScuttleSE/pichouse/main"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
@@ -38,8 +39,20 @@ if [ "$with_ptr_sync" -eq 1 ]; then
     install_bin ptr-sync-linux-amd64 ptr-sync
 fi
 
-install -m 644 "$SCRIPT_DIR/../assets/pichouse.svg" "$ICON_DIR/pichouse.svg"
-install -m 644 "$SCRIPT_DIR/pichouse.desktop" "$APP_DIR/pichouse.desktop"
+# Use local files when present. Download them when the script runs from a pipe.
+install_file() {
+    local rel="$1" dest="$2"
+    if [ -f "$SCRIPT_DIR/../$rel" ]; then
+        install -m 644 "$SCRIPT_DIR/../$rel" "$dest"
+    else
+        curl -fsSL -o "$dest" "$RAW_URL/$rel"
+        chmod 644 "$dest"
+    fi
+    echo "Installed $dest"
+}
+
+install_file assets/pichouse.svg "$ICON_DIR/pichouse.svg"
+install_file scripts/pichouse.desktop "$APP_DIR/pichouse.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
