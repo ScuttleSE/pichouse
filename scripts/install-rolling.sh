@@ -53,6 +53,8 @@ install_file() {
 
 install_file assets/pichouse.svg "$ICON_DIR/pichouse.svg"
 install_file scripts/pichouse.desktop "$APP_DIR/pichouse.desktop"
+# Launchers do not see the shell PATH, so give the full path.
+sed -i "s|^Exec=.*|Exec=$BIN_DIR/pichouse|" "$APP_DIR/pichouse.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
