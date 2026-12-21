@@ -240,6 +240,30 @@ pub fn encode_for_ai(src_path: &Path, rotation: i32, max_side: i32) -> Result<Ve
 ///
 /// The result is in the same coordinate space the face module expects: after
 /// `Photo::orientation`, before any non-destructive edit.
+pub fn decode_for_view(
+    src_path: &Path,
+    rotation: i32,
+    edit: &crate::model::PhotoEdit,
+    max_side: u32,
+) -> Result<RgbaImage> {
+    let src = rotate(decode(src_path)?, rotation);
+    let src = if edit.is_identity() {
+        src
+    } else {
+        crate::edit::apply_edits(src, edit)
+    };
+    let (w, h) = (src.width(), src.height());
+    let long = w.max(h);
+    if max_side > 0 && long > max_side {
+        let scale = max_side as f32 / long as f32;
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        Ok(image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle))
+    } else {
+        Ok(src)
+    }
+}
+
 pub fn decode_oriented_rgb(
     src_path: &Path,
     rotation: i32,

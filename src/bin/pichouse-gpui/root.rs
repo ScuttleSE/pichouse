@@ -1,0 +1,208 @@
+//! The main window: toolbar, sidebar, grid, status bar, and the viewer.
+
+use std::sync::Arc;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::grid::{Grid, GridEvent};
+use crate::sidebar::{Sidebar, SidebarEvent};
+use crate::viewer::{Viewer, ViewerEvent};
+use crate::Shared;
+
+pub const SIDEBAR_W: f32 = 300.0;
+
+pub fn cell_for(size: i32) -> f32 {
+    size as f32 + 8.0
+}
+
+pub struct Root {
+    shared: Arc<Shared>,
+    sidebar: Entity<Sidebar>,
+    grid: Entity<Grid>,
+    viewer: Entity<Viewer>,
+    search: Entity<InputState>,
+    viewer_open: bool,
+    title: String,
+    active: usize,
+    _subs: Vec<Subscription>,
+}
+
+impl Root {
+    pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sidebar = cx.new(|cx| Sidebar::new(shared.clone(), cx));
+        let grid = cx.new(|cx| {
+            let mut g = Grid::new(shared.clone(), cx);
+            g.cell = cell_for(shared.prefs.active_size());
+            g
+        });
+        let viewer = cx.new(|cx| Viewer::new(shared.clone(), cx));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
+
+        let subs = vec![
+            cx.subscribe_in(&sidebar, window, |this, _, ev: &SidebarEvent, window, cx| match ev {
+                SidebarEvent::Select(src, name) => {
+                    this.title = name.clone();
+                    this.close_viewer(window, cx);
+                    this.grid.update(cx, |g, cx| g.show(src.clone(), cx));
+                    let f = this.grid.read(cx).focus.clone();
+                    f.focus(window, cx);
+                }
+            }),
+            cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, window, cx| match ev {
+                GridEvent::Open(list, ix) => {
+                    let (list, ix) = (list.clone(), *ix);
+                    this.viewer.update(cx, |v, cx| v.open(list, ix, window, cx));
+                    this.viewer_open = true;
+                    let f = this.viewer.read(cx).focus.clone();
+                    f.focus(window, cx);
+                    cx.notify();
+                }
+                GridEvent::Changed => cx.notify(),
+            }),
+            cx.subscribe_in(&viewer, window, |this, _, ev: &ViewerEvent, window, cx| match ev {
+                ViewerEvent::Close => this.close_viewer(window, cx),
+            }),
+            cx.subscribe_in(&search, window, |this, state, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let text = state.read(cx).value().to_string();
+                    this.grid.update(cx, |g, cx| g.set_filter(&text, cx));
+                }
+            }),
+        ];
+        let active = shared.prefs.active;
+        Root {
+            shared,
+            sidebar,
+            grid,
+            viewer,
+            search,
+            viewer_open: false,
+            title: String::new(),
+            active,
+            _subs: subs,
+        }
+    }
+
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.viewer_open {
+            return;
+        }
+        self.viewer_open = false;
+        self.viewer.update(cx, |v, cx| v.close(window, cx));
+        let f = self.grid.read(cx).focus.clone();
+        f.focus(window, cx);
+        cx.notify();
+    }
+
+    fn set_size(&mut self, active: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&size) = self.shared.prefs.sizes.get(active) else { return };
+        if active == self.active {
+            return;
+        }
+        self.active = active;
+        self.shared.gen.set_size(size);
+        let _ = self
+            .shared
+            .lib
+            .set_setting(pichouse::prefs::KEY_THUMB_ACTIVE, &active.to_string());
+        self.grid.update(cx, |g, cx| g.set_cell(cell_for(size), window, cx));
+        cx.notify();
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut sizes = div().flex().flex_row().gap_1().items_center();
+        for (i, s) in self.shared.prefs.sizes.iter().enumerate() {
+            let on = i == self.active;
+            sizes = sizes.child(
+                div()
+                    .id(("size", i))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if on { rgb(0x2f4f7f) } else { rgb(0x2c2c33) })
+                    .hover(|d| d.bg(rgb(0x3a3a44)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_size(i, window, cx)))
+                    .child(s.to_string()),
+            );
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(rgb(0x303036))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("pichouse"))
+            .child(div().text_color(rgb(0xaaaaaa)).child(self.title.clone()))
+            .child(div().flex_1())
+            .child(div().text_xs().text_color(rgb(0x888888)).child("Size"))
+            .child(sizes)
+            .child(div().w(px(260.0)).child(Input::new(&self.search).cleanable(true)))
+    }
+
+    fn status(&self, cx: &App) -> impl IntoElement {
+        let g = self.grid.read(cx);
+        let text = if g.is_loading() {
+            "Loading…".to_string()
+        } else if g.source.is_none() {
+            String::new()
+        } else {
+            format!(
+                "{} photos   {} selected   query {} ms   {} thumbnails in memory",
+                g.photo_count(),
+                g.selected_count(),
+                g.load_ms,
+                g.cached_count()
+            )
+        };
+        div()
+            .px_3()
+            .py_1()
+            .text_xs()
+            .text_color(rgb(0xaaaaaa))
+            .border_t_1()
+            .border_color(rgb(0x303036))
+            .child(text)
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - 20.0;
+        self.grid.update(cx, |g, _| g.width = grid_w.max(100.0));
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1c1c1f))
+            .text_color(rgb(0xdddddd))
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w(px(SIDEBAR_W))
+                            .flex_none()
+                            .h_full()
+                            .bg(rgb(0x202024))
+                            .border_r_1()
+                            .border_color(rgb(0x303036))
+                            .child(self.sidebar.clone()),
+                    )
+                    .child(div().flex_1().min_w_0().h_full().child(self.grid.clone())),
+            )
+            .child(self.status(cx))
+            .when(self.viewer_open, |d| d.child(self.viewer.clone()))
+    }
+}

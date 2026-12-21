@@ -1,0 +1,388 @@
+//! The thumbnail grid. A `uniform_list` renders only the visible rows.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::model::{Photo, PhotoEdit};
+
+use crate::thumbs::{self, HasThumbs, Request, ThumbCache};
+use crate::Shared;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Folder(i64),
+    SquashedAlbum(i64),
+    VirtualAlbum(i64),
+    NewFiles,
+    Missing,
+}
+
+pub enum GridEvent {
+    Open(Vec<Photo>, usize),
+    Changed,
+}
+
+pub struct Grid {
+    shared: Arc<Shared>,
+    pub source: Option<Source>,
+    photos: Arc<Vec<Photo>>,
+    edits: HashMap<i64, PhotoEdit>,
+    filter: String,
+    visible: Arc<Vec<usize>>,
+    selected: HashSet<i64>,
+    anchor: Option<usize>,
+    cursor: Option<usize>,
+    pub cell: f32,
+    pub width: f32,
+    thumbs: ThumbCache,
+    scroll: UniformListScrollHandle,
+    pub focus: FocusHandle,
+    pub load_ms: u128,
+    loading: bool,
+    generation: u64,
+}
+
+impl EventEmitter<GridEvent> for Grid {}
+
+impl HasThumbs for Grid {
+    fn thumbs(&mut self) -> &mut ThumbCache {
+        &mut self.thumbs
+    }
+    fn generator(&self) -> Arc<pichouse::thumb::Generator> {
+        self.shared.gen.clone()
+    }
+}
+
+impl Grid {
+    pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
+        let cell = shared.prefs.active_size() as f32 * 0.75 + 8.0;
+        Grid {
+            shared,
+            source: None,
+            photos: Arc::new(Vec::new()),
+            edits: HashMap::new(),
+            filter: String::new(),
+            visible: Arc::new(Vec::new()),
+            selected: HashSet::new(),
+            anchor: None,
+            cursor: None,
+            cell,
+            width: 800.0,
+            thumbs: ThumbCache::default(),
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            load_ms: 0,
+            loading: false,
+            generation: 0,
+        }
+    }
+
+    pub fn photo_count(&self) -> usize {
+        self.visible.len()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.thumbs.len()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn show(&mut self, source: Source, cx: &mut Context<Self>) {
+        self.source = Some(source.clone());
+        self.generation += 1;
+        let generation = self.generation;
+        self.loading = true;
+        cx.notify();
+        let lib = self.shared.lib.clone();
+        let max_age = self.shared.prefs.new_max_age_secs();
+        let work = cx.background_executor().spawn(async move {
+            let t = Instant::now();
+            let photos = match source {
+                Source::Folder(id) => lib.photos_in_folder(id),
+                Source::SquashedAlbum(id) => lib.photos_in_album_tree(id),
+                Source::VirtualAlbum(id) => lib.photos_in_virtual_album(id),
+                Source::Missing => lib.photos_missing(),
+                Source::NewFiles => lib
+                    .new_photos_grouped(max_age)
+                    .map(|g| g.into_iter().flat_map(|(_, p)| p).collect()),
+            }
+            .unwrap_or_else(|e| {
+                log::warn!("grid query failed: {e}");
+                Vec::new()
+            });
+            let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
+            let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
+            (photos, edits, t.elapsed().as_millis())
+        });
+        cx.spawn(async move |this, cx| {
+            let (photos, edits, ms) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                this.load_ms = ms;
+                this.photos = Arc::new(photos);
+                this.edits = edits;
+                this.selected.clear();
+                this.anchor = None;
+                this.cursor = None;
+                this.refilter();
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.emit(GridEvent::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        let t = text.trim().to_lowercase();
+        if t == self.filter {
+            return;
+        }
+        self.filter = t;
+        self.refilter();
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.emit(GridEvent::Changed);
+        cx.notify();
+    }
+
+    fn refilter(&mut self) {
+        let f = &self.filter;
+        let v: Vec<usize> = self
+            .photos
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| f.is_empty() || p.filename.to_lowercase().contains(f.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        self.visible = Arc::new(v);
+    }
+
+    pub fn set_cell(&mut self, cell: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.cell = cell;
+        self.thumbs.clear(window, cx);
+        cx.notify();
+    }
+
+    fn columns(&self) -> usize {
+        ((self.width / self.cell).floor() as usize).max(1)
+    }
+
+    fn click(&mut self, vix: usize, ev: &ClickEvent, cx: &mut Context<Self>) {
+        let Some(&pix) = self.visible.get(vix) else { return };
+        let id = self.photos[pix].id;
+        let m = ev.modifiers();
+        if ev.click_count() >= 2 {
+            self.open(vix, cx);
+            return;
+        }
+        if m.shift {
+            let a = self.anchor.unwrap_or(vix);
+            let (lo, hi) = (a.min(vix), a.max(vix));
+            if !m.control {
+                self.selected.clear();
+            }
+            for i in lo..=hi {
+                self.selected.insert(self.photos[self.visible[i]].id);
+            }
+        } else if m.control {
+            if !self.selected.insert(id) {
+                self.selected.remove(&id);
+            }
+            self.anchor = Some(vix);
+        } else {
+            self.selected.clear();
+            self.selected.insert(id);
+            self.anchor = Some(vix);
+        }
+        self.cursor = Some(vix);
+        cx.emit(GridEvent::Changed);
+        cx.notify();
+    }
+
+    fn open(&mut self, vix: usize, cx: &mut Context<Self>) {
+        let list: Vec<Photo> = self.visible.iter().map(|i| self.photos[*i].clone()).collect();
+        if vix < list.len() {
+            cx.emit(GridEvent::Open(list, vix));
+        }
+    }
+
+    pub fn edit_of(&self, id: i64) -> PhotoEdit {
+        self.edits.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.visible.len();
+        if n == 0 {
+            return;
+        }
+        let cols = self.columns();
+        let cur = self.cursor.unwrap_or(0);
+        let next = match ev.keystroke.key.as_str() {
+            "left" => cur.saturating_sub(1),
+            "right" => (cur + 1).min(n - 1),
+            "up" => cur.saturating_sub(cols),
+            "down" => (cur + cols).min(n - 1),
+            "home" => 0,
+            "end" => n - 1,
+            "pageup" => cur.saturating_sub(cols * 4),
+            "pagedown" => (cur + cols * 4).min(n - 1),
+            "enter" => {
+                self.open(cur, cx);
+                return;
+            }
+            "a" if ev.keystroke.modifiers.control => {
+                self.selected = self.visible.iter().map(|i| self.photos[*i].id).collect();
+                cx.emit(GridEvent::Changed);
+                cx.notify();
+                return;
+            }
+            _ => return,
+        };
+        let id = self.photos[self.visible[next]].id;
+        if ev.keystroke.modifiers.shift {
+            let a = self.anchor.unwrap_or(cur);
+            self.selected.clear();
+            for i in a.min(next)..=a.max(next) {
+                self.selected.insert(self.photos[self.visible[i]].id);
+            }
+        } else {
+            self.selected.clear();
+            self.selected.insert(id);
+            self.anchor = Some(next);
+        }
+        self.cursor = Some(next);
+        self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+        cx.emit(GridEvent::Changed);
+        cx.notify();
+    }
+
+    fn request(&self, pix: usize) -> Request {
+        let p = &self.photos[pix];
+        Request {
+            id: p.id,
+            hash: p.hash.clone(),
+            path: p.path.clone().into(),
+            rotation: p.orientation,
+            edit: self.edit_of(p.id),
+        }
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let cols = self.columns();
+        let visible = self.visible.clone();
+        let n = visible.len();
+        let start = (range.start * cols).min(n);
+        let end = (range.end * cols).min(n);
+        let ahead = (range.end - range.start).max(1) * cols;
+        let pre_start = start.saturating_sub(ahead);
+        let pre_end = (end + ahead).min(n);
+
+        let mut want = Vec::new();
+        for vi in (start..end).chain(end..pre_end).chain((pre_start..start).rev()) {
+            let pix = visible[vi];
+            if self.thumbs.needs(self.photos[pix].id) {
+                want.push(self.request(pix));
+            }
+        }
+        self.thumbs.set_wanted(want);
+        for vi in start..end {
+            let id = self.photos[visible[vi]].id;
+            self.thumbs.touch(id);
+        }
+        let keep: HashSet<i64> = (pre_start..pre_end).map(|vi| self.photos[visible[vi]].id).collect();
+        self.thumbs.evict(&keep, window, cx);
+        thumbs::pump(self, cx);
+
+        let cell = px(self.cell);
+        let mut out = Vec::with_capacity(range.len());
+        for row in range {
+            let mut r = div().flex().flex_row().h(cell);
+            for c in 0..cols {
+                let vi = row * cols + c;
+                if vi >= n {
+                    break;
+                }
+                let p = &self.photos[visible[vi]];
+                let sel = self.selected.contains(&p.id);
+                let cur = self.cursor == Some(vi);
+                let mut inner = div()
+                    .size_full()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(rgb(0x26262b))
+                    .border_2()
+                    .border_color(if sel {
+                        rgb(0x4a90e2)
+                    } else if cur {
+                        rgb(0x555566)
+                    } else {
+                        rgb(0x1c1c1f)
+                    });
+                if p.missing {
+                    inner = inner.opacity(0.4);
+                }
+                let inner = match self.thumbs.get(p.id) {
+                    Some(image) => inner.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover)),
+                    None => inner,
+                };
+                r = r.child(
+                    div()
+                        .id(("cell", vi))
+                        .size(cell)
+                        .p(px(3.0))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(vi, ev, cx)))
+                        .child(inner),
+                );
+            }
+            out.push(r.into_any_element());
+        }
+        out
+    }
+}
+
+impl Render for Grid {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.visible.len().div_ceil(self.columns());
+        let body = if self.source.is_none() {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0x777777))
+                .child("Select a folder or an album")
+                .into_any_element()
+        } else {
+            uniform_list("grid", rows, cx.processor(Self::render_rows))
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+        };
+        div()
+            .id("grid-root")
+            .key_context("Grid")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .p_2()
+            .child(body)
+    }
+}

@@ -14,6 +14,10 @@ name = "pichouse"
 path = "src/main.rs"
 
 [[bin]]
+name = "pichouse-gpui"
+path = "src/bin/pichouse-gpui/main.rs"
+
+[[bin]]
 name = "ptr-sync"
 path = "src/bin/ptr-sync.rs"
 
@@ -78,6 +82,10 @@ hdbscan = "0.12"
 # low-latency optimization for local folders and is never required for
 # correctness (inotify does not see remote changes on NFS/SMB mounts).
 notify = "6"
+
+# GPUI front end (gpui branch). Needs Rust 1.100 or later.
+gpui-kit = "1"
+smallvec = "1"
 
 [profile.release]
 opt-level = 3

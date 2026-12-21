@@ -31,7 +31,7 @@ mod mosaic;
  mod nftree;
  mod people;
 mod photo_object;
-mod prefs;
+pub(crate) use pichouse::prefs;
 mod ptrui;
 mod properties;
 mod settings;

@@ -15,3 +15,4 @@ pub mod scan;
 pub mod styleface;
 pub mod thumb;
 pub mod version;
+pub mod prefs;
