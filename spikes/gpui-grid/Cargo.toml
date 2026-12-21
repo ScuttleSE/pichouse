@@ -1,0 +1,21 @@
+[package]
+name = "pichouse-gpui-spike"
+version = "0.0.0"
+edition = "2021"
+description = "Spike: the pichouse album tree and thumbnail grid in GPUI."
+license = "Unlicense"
+publish = false
+
+# A separate workspace. The main pichouse build and CI do not build this crate.
+[workspace]
+
+[dependencies]
+gpui-kit = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+dirs = "5"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+smallvec = "1"
+
+[profile.release]
+opt-level = 3
+strip = "debuginfo"
