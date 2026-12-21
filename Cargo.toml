@@ -5,6 +5,10 @@ edition = "2021"
 description = "A Picasa-like photo library GUI application for Linux."
 license = "Unlicense"
 
+[lib]
+name = "pichouse"
+path = "src/lib.rs"
+
 [[bin]]
 name = "pichouse"
 path = "src/main.rs"

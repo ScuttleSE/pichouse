@@ -1,20 +1,8 @@
 //! pichouse — a Picasa-like photo library GUI application for Linux.
 
-mod ai;
-mod db;
-mod edit;
-mod face;
-mod immich;
-mod dedup;
-mod model;
-mod phash;
-mod ptr;
-mod reconcile;
-mod scan;
-mod styleface;
-mod thumb;
+use pichouse::{ai, db, dedup, edit, face, immich, model, phash, ptr, reconcile, scan, styleface, thumb, version};
+
 mod ui;
-mod version;
 
 use log::LevelFilter;
 
