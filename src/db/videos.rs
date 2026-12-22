@@ -2,8 +2,34 @@ use super::{Library, Result};
 use crate::prefs::KEY_DISCOVER_VIDEOS;
 use pichouse_playback::VideoMetadata;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
 
 impl Library {
+    /// Read known durations in milliseconds. Skip the database for photo-only views.
+    pub fn video_durations<'a>(
+        &self,
+        photos: impl Iterator<Item = &'a crate::model::Photo>,
+    ) -> Result<HashMap<i64, i64>> {
+        let ids: Vec<_> = photos.filter(|p| p.is_video).map(|p| p.id).collect();
+        let mut durations = HashMap::new();
+        for chunk in ids.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let conn = self.read_lock();
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT photo_id, duration_ms FROM video_metadata
+                 WHERE photo_id IN ({placeholders}) AND duration_ms >= 0"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            for row in rows {
+                let (id, duration) = row?;
+                durations.insert(id, duration);
+            }
+        }
+        Ok(durations)
+    }
+
     pub fn discover_videos(&self) -> bool {
         self.get_setting(KEY_DISCOVER_VIDEOS, "1")
             .is_ok_and(|v| v == "1")
@@ -215,6 +241,11 @@ mod tests {
                 [id],
             )
             .unwrap();
+        let photo = lib.photo_by_id(42).unwrap().unwrap();
+        assert!(lib.video_durations([&photo].into_iter()).unwrap().is_empty());
+        let pending = crate::model::Photo { id: -1, is_video: true, ..Default::default() };
+        let items = std::iter::repeat_n(&pending, 900).chain([&photo, &v]);
+        assert_eq!(lib.video_durations(items).unwrap(), HashMap::from([(id, 100)]));
         lib.set_discover_videos(false).unwrap();
         fs::remove_file(&clip).unwrap();
         fs::write(root.join("other.mkv"), b"broken").unwrap();
@@ -227,6 +258,7 @@ mod tests {
         let r = reconcile_one_dir(&lib, &root);
         assert_eq!(r.reappeared, 1);
         assert_eq!(r.updated, vec![id]);
+        assert!(lib.video_durations([&v].into_iter()).unwrap().is_empty());
         assert_eq!(
             lib.lock()
                 .query_row("SELECT count(*) FROM video_metadata", [], |r| r

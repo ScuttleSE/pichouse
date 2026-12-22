@@ -6,7 +6,8 @@ Start with [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/mileston
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files.
 The user selected Alhazen and approved a separate video thumbnail database. The user confirmed video discovery for #18.
 The user wants local release builds for tests during development. Keep each test binary under `target/`.
-Issue #22 needs a GUI test. The next issue is #25. Discuss its implementation before you change files.
+The user confirmed that thumbnails work after the fix for #22. Issue #25 needs a GUI test.
+The next issue is #30. Discuss its implementation before you change files.
 
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
@@ -76,8 +77,9 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
    Run `cargo test --release --bin pichouse video_thumbs -- --include-ignored`.
 
 3. **[#25](https://git.hemmalab.se/scuttle/pichouse/issues/25) — Add grid badges and filters.**
-   Show a play icon and duration. Handle unknown duration. Combine All, Photos and Videos with album selection and search.
-   Check both `src/ui/grid.rs` and `src/ui/newfiles.rs`. Preserve the dark GPUI theme.
+   `Grid` owns the shared filter. `Root` sends changes to New Files. Both views use `grid_cell::video_badges`.
+   `Library::video_durations` reads cached durations in batches on a background thread.
+   Keep video requests in `PosterViewport`. GPUI calls `render_rows` to measure row zero. Those calls can cancel valid requests.
 
 4. **[#30](https://git.hemmalab.se/scuttle/pichouse/issues/30) — Verify mixed library operations.**
    Check normal albums, manual tags, search, applicable virtual album rules and mixed selections.

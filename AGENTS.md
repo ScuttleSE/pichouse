@@ -254,6 +254,8 @@ virtual albums when these tables are empty.
                          Only its Alhazen adapter imports alhazen_core. It owns VA-API and FFmpeg selection.
     src/db/video_thumbs.rs  One video-thumbs.db per profile. Use the library ID, size and modification time.
     src/ui/video_thumbs.rs  One worker serves the grid and New Files. Keep videos outside the photo queue.
+    src/ui/grid.rs          PosterViewport submits video requests. Do not submit them in render_rows.
+                            Grid and New Files use the same media filter and tag search results.
     alhazen-test/        Standalone playback client. Build it with NASM and ALSA development files.
                          Use cargo test --release --locked --manifest-path alhazen-test/Cargo.toml.
     video-test/          Separate OxideAV test app. Keep decoder dependencies in this package.

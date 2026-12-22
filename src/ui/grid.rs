@@ -10,7 +10,7 @@ use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::*;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt;
-use pichouse::model::{Photo, PhotoEdit};
+use pichouse::model::{MediaFilter, Photo, PhotoEdit};
 
 use pichouse::db::tags::TagState;
 use crate::grid_cell::{self, CellCfg, Focus};
@@ -48,6 +48,7 @@ impl Source {
 }
 
 pub enum GridEvent {
+    FilterChanged,
     Open(Vec<Photo>, usize),
     Changed,
     NeedEnrich(Vec<i64>),
@@ -60,13 +61,57 @@ pub enum GridEvent {
     Regroup(bool),
 }
 
+#[derive(Clone, Default)]
+pub struct Filter {
+    pub media: MediaFilter,
+    text: String,
+    tags: Arc<HashSet<i64>>,
+}
+
+impl Filter {
+    pub fn matches(&self, p: &Photo) -> bool {
+        self.media.accepts(p) && (self.text.is_empty()
+            || (p.id != 0 && self.tags.contains(&p.id))
+            || (!self.text.starts_with("tag:") && p.filename.to_lowercase().contains(&self.text)))
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::{Arc, Filter, HashSet, MediaFilter, Photo};
+
+    #[test]
+    fn media_and_search_use_the_same_album_items() {
+        let items = [
+            Photo { id: 1, filename: "Lake.jpg".into(), ..Default::default() },
+            Photo { id: 2, filename: "Lake.MKV".into(), is_video: true, ..Default::default() },
+            Photo { id: 3, filename: "trip.mp4".into(), is_video: true, ..Default::default() },
+        ];
+        let ids = |f: &Filter| items.iter().filter(|p| f.matches(p)).map(|p| p.id).collect::<Vec<_>>();
+        let mut f = Filter::default();
+        assert_eq!(ids(&f), [1, 2, 3]);
+        f.text = "lake".into();
+        f.media = MediaFilter::Videos;
+        assert_eq!(ids(&f), [2]);
+        f.tags = Arc::new(HashSet::from([3, 100]));
+        assert_eq!(ids(&f), [2, 3]);
+        f.text = "tag:lake".into();
+        assert_eq!(ids(&f), [3]);
+        f.media = MediaFilter::Photos;
+        assert!(ids(&f).is_empty());
+        f.text.clear();
+        assert_eq!(ids(&f), [1]);
+    }
+}
+
 pub struct Grid {
     motion: crate::smoothscroll::MotionRef,
     pub shared: Arc<Shared>,
     pub source: Option<Source>,
     photos: Arc<Vec<Photo>>,
     edits: HashMap<i64, PhotoEdit>,
-    filter: String,
+    pub filter: Filter,
+    durations: HashMap<i64, i64>,
     visible: Arc<Vec<usize>>,
     selected: HashSet<i64>,
     anchor: Option<usize>,
@@ -85,7 +130,6 @@ pub struct Grid {
     crop_focus: HashMap<i64, Focus>,
     /// Face crops: photo id to (thumbnail pointer, cropped image).
     crops: HashMap<i64, (usize, Arc<RenderImage>)>,
-    tag_matches: HashSet<i64>,
     /// The photos with a finished face or character scan.
     face_scanned: HashSet<i64>,
     /// True while the cells show the face boxes.
@@ -120,7 +164,8 @@ impl Grid {
             source: None,
             photos: Arc::new(Vec::new()),
             edits: HashMap::new(),
-            filter: String::new(),
+            filter: Filter::default(),
+            durations: HashMap::new(),
             visible: Arc::new(Vec::new()),
             selected: HashSet::new(),
             anchor: None,
@@ -138,7 +183,6 @@ impl Grid {
             tag_state: HashMap::new(),
             crop_focus: HashMap::new(),
             crops: HashMap::new(),
-            tag_matches: HashSet::new(),
             face_scanned: HashSet::new(),
             show_faces: false,
             face_boxes: HashMap::new(),
@@ -221,10 +265,11 @@ impl Grid {
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
             let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
             let boxes = face_kind.map(|k| crate::faceboxes::load(&lib, &ids, k)).unwrap_or_default();
-            (photos, edits, edits_failed, tag_state, focus, scanned, boxes, t.elapsed().as_millis())
+            let durations = lib.video_durations(photos.iter()).unwrap_or_default();
+            (photos, edits, edits_failed, tag_state, focus, scanned, boxes, durations, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, edits_failed, tag_state, focus, scanned, boxes, ms) = work.await;
+            let (photos, edits, edits_failed, tag_state, focus, scanned, boxes, durations, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
@@ -266,6 +311,7 @@ impl Grid {
                 }
                 this.photos = Arc::new(photos);
                 this.edits = edits;
+                this.durations = durations;
                 this.tag_state = tag_state;
                 this.crop_focus = focus;
                 this.face_scanned = scanned;
@@ -331,17 +377,26 @@ impl Grid {
         }
     }
 
-    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
-        let t = text.trim().to_lowercase();
-        if t == self.filter {
-            return;
-        }
-        self.filter = t.clone();
-        self.tag_matches.clear();
+    pub fn set_media(&mut self, media: MediaFilter, cx: &mut Context<Self>) {
+        if self.filter.media == media { return; }
+        self.filter.media = media;
+        self.filter_changed(cx);
+    }
+
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
         self.refilter();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.emit(GridEvent::FilterChanged);
         cx.emit(GridEvent::Changed);
         cx.notify();
+    }
+
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        let t = text.trim().to_lowercase();
+        if t == self.filter.text { return; }
+        self.filter.text = t.clone();
+        self.filter.tags = Arc::default();
+        self.filter_changed(cx);
         if t.is_empty() {
             return;
         }
@@ -357,13 +412,11 @@ impl Grid {
         cx.spawn(async move |this, cx| {
             let ids = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.filter != t {
+                if this.filter.text != t {
                     return;
                 }
-                this.tag_matches = ids;
-                this.refilter();
-                cx.emit(GridEvent::Changed);
-                cx.notify();
+                this.filter.tags = Arc::new(ids);
+                this.filter_changed(cx);
             });
         })
         .detach();
@@ -383,8 +436,8 @@ impl Grid {
         })
         .detach();
         // A tag change can change a `tag:` result too.
-        if !self.filter.is_empty() {
-            let t = std::mem::take(&mut self.filter);
+        if !self.filter.text.is_empty() {
+            let t = std::mem::take(&mut self.filter.text);
             self.set_filter(&t, cx);
         }
     }
@@ -412,25 +465,21 @@ impl Grid {
     }
 
     fn refilter(&mut self) {
-        let f = &self.filter;
-        let tag_only = f.starts_with("tag:");
         let v: Vec<usize> = self
             .photos
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                if f.is_empty() {
-                    return true;
-                }
-                let by_tag = p.id != 0 && self.tag_matches.contains(&p.id);
-                if tag_only {
-                    by_tag
-                } else {
-                    by_tag || p.filename.to_lowercase().contains(f.as_str())
-                }
-            })
+            .filter(|(_, p)| self.filter.matches(p))
             .map(|(i, _)| i)
             .collect();
+        if !self.selected.is_empty() {
+            self.selected = v.iter().map(|&i| self.photos[i].id)
+                .filter(|id| self.selected.contains(id)).collect();
+        }
+        if v != *self.visible {
+            self.anchor = None;
+            self.cursor = None;
+        }
         self.visible = Arc::new(v);
     }
 
@@ -735,6 +784,7 @@ impl Grid {
                     } else {
                         inner = inner.child(crate::video_thumbs::placeholder());
                     }
+                    inner = inner.child(grid_cell::video_badges(self.durations.get(&pid).copied(), inner_side));
                 } else if let (true, Some(image)) = (self.show_faces, self.thumbs.get(pid).cloned()) {
                     let size = image.size(0);
                     let rect = crate::faceboxes::fit(
@@ -839,6 +889,10 @@ impl Render for Grid {
                 .text_color(rgb(0x777777))
                 .child("Select a folder or an album")
                 .into_any_element()
+        } else if rows == 0 && !self.loading {
+            self.cancel_posters();
+            div().size_full().flex().items_center().justify_center().text_color(rgb(0x888888))
+                .child("No matching files.").into_any_element()
         } else {
             div()
                 .size_full()

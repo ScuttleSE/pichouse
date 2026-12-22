@@ -8,6 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::model::{Folder, Photo, PhotoEdit};
 
+use crate::grid::Filter;
 use crate::thumbs::{self, HasThumbs, Request, ThumbCache};
 use crate::Shared;
 
@@ -33,6 +34,10 @@ pub struct NewFilesView {
     folders: Vec<Folder>,
     /// Flat photo range of each folder.
     ranges: Vec<(usize, usize)>,
+    filter: Filter,
+    visible: Vec<usize>,
+    visible_ranges: Vec<(usize, usize)>,
+    durations: HashMap<i64, i64>,
     photos: Arc<Vec<Photo>>,
     edits: HashMap<i64, PhotoEdit>,
     items: Vec<Item>,
@@ -74,6 +79,10 @@ impl NewFilesView {
             shared,
             folders: Vec::new(),
             ranges: Vec::new(),
+            filter: Filter::default(),
+            visible: Vec::new(),
+            visible_ranges: Vec::new(),
+            durations: HashMap::new(),
             photos: Arc::new(Vec::new()),
             edits: HashMap::new(),
             items: Vec::new(),
@@ -113,14 +122,17 @@ impl NewFilesView {
             });
             let ids: Vec<i64> = groups.iter().flat_map(|(_, p)| p.iter().map(|p| p.id)).collect();
             let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
-            (groups, edits)
+            let durations = lib.video_durations(groups.iter().flat_map(|(_, ps)| ps)).unwrap_or_default();
+            (groups, edits, durations)
         });
         cx.spawn(async move |this, cx| {
-            let (groups, edits) = work.await;
+            let (groups, edits, durations) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 if this.generation == generation {
                     this.apply(groups, edits);
+                    this.durations = durations;
+                    this.refilter(cx);
                 }
                 if std::mem::take(&mut this.max_age_changed) {
                     this.reload(cx);
@@ -141,8 +153,6 @@ impl NewFilesView {
             self.folders.push(f);
             flat.extend(ps);
         }
-        let ids: HashSet<i64> = flat.iter().map(|p| p.id).collect();
-        self.selected.retain(|id| ids.contains(id));
         for p in &flat {
             if old.get(&p.id).is_some_and(|h| *h != p.hash) {
                 self.thumbs.forget(p.id);
@@ -150,7 +160,30 @@ impl NewFilesView {
         }
         self.photos = Arc::new(flat);
         self.edits = edits;
+    }
+
+    pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.refilter(cx);
+    }
+
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        (self.visible, self.visible_ranges) = filtered_groups(&self.photos, &self.ranges, &self.filter);
+        self.anchor = None;
+        if !self.selected.is_empty() {
+            self.selected = self.visible.iter().map(|&i| self.photos[i].id)
+                .filter(|id| self.selected.contains(id)).collect();
+        }
         self.items_cols = 0;
+        self.changed(cx);
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        (self.visible.len(), self.selected.len())
+    }
+
+    pub fn visible_photos(&self) -> Vec<Photo> {
+        self.visible.iter().map(|&i| self.photos[i].clone()).collect()
     }
 
     fn columns(&self) -> usize {
@@ -159,7 +192,8 @@ impl NewFilesView {
 
     fn rebuild_items(&mut self, cols: usize) {
         self.items.clear();
-        for (fi, &(s, e)) in self.ranges.iter().enumerate() {
+        for (fi, &(s, e)) in self.visible_ranges.iter().enumerate() {
+            if s == e { continue; }
             self.items.push(Item::Header(fi));
             let mut i = s;
             while i < e {
@@ -173,7 +207,8 @@ impl NewFilesView {
     }
 
     pub fn selected_photos(&self) -> Vec<Photo> {
-        self.photos.iter().filter(|p| self.selected.contains(&p.id)).cloned().collect()
+        if self.selected.is_empty() { return Vec::new(); }
+        self.visible.iter().map(|&i| &self.photos[i]).filter(|p| self.selected.contains(&p.id)).cloned().collect()
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -182,11 +217,12 @@ impl NewFilesView {
     }
 
     fn click(&mut self, ix: usize, ev: &ClickEvent, cx: &mut Context<Self>) {
-        let Some(p) = self.photos.get(ix) else { return };
+        let Some(&pix) = self.visible.get(ix) else { return };
+        let p = &self.photos[pix];
         let id = p.id;
         let m = ev.modifiers();
         if ev.click_count() >= 2 {
-            cx.emit(NewFilesEvent::Open((*self.photos).clone(), ix));
+            cx.emit(NewFilesEvent::Open(self.visible_photos(), ix));
             return;
         }
         if m.shift {
@@ -195,7 +231,7 @@ impl NewFilesView {
                 self.selected.clear();
             }
             for i in a.min(ix)..=a.max(ix) {
-                self.selected.insert(self.photos[i].id);
+                self.selected.insert(self.photos[self.visible[i]].id);
             }
         } else if m.control {
             if !self.selected.insert(id) {
@@ -229,7 +265,7 @@ impl NewFilesView {
         match item {
             Item::Header(fi) => {
                 let f = &self.folders[fi];
-                let (s, e) = self.ranges[fi];
+                let (s, e) = self.visible_ranges[fi];
                 div()
                     .h(px(HEADER_H))
                     .px_2()
@@ -251,13 +287,14 @@ impl NewFilesView {
             }
             Item::Row(s, e) => {
                 for i in s..e {
-                    let id = self.photos[i].id;
+                    let pix = self.visible[i];
+                    let id = self.photos[pix].id;
                     self.keep.insert(id);
                     self.thumbs.touch(id);
-                    if self.photos[i].is_video {
-                        self.video_rows.push(i);
+                    if self.photos[pix].is_video {
+                        self.video_rows.push(pix);
                     } else if self.thumbs.needs(id) {
-                        let r = self.request(i);
+                        let r = self.request(pix);
                         self.acc.push(r);
                     }
                 }
@@ -269,9 +306,10 @@ impl NewFilesView {
                 let cell = px(self.cell);
                 let mut r = div().flex().flex_row().h(cell).px_2();
                 for i in s..e {
-                    let p = &self.photos[i];
+                    let p = &self.photos[self.visible[i]];
                     let sel = self.selected.contains(&p.id);
                     let mut inner = div()
+                        .relative()
                         .size_full()
                         .rounded_md()
                         .overflow_hidden()
@@ -284,6 +322,7 @@ impl NewFilesView {
                         } else {
                             inner = inner.child(crate::video_thumbs::placeholder());
                         }
+                        inner = inner.child(crate::grid_cell::video_badges(self.durations.get(&p.id).copied(), self.cell - 10.0));
                     } else if let Some(image) = self.thumbs.get(p.id) {
                         inner = inner.child(img(image.clone()).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Cover));
                     }
@@ -299,6 +338,41 @@ impl NewFilesView {
                 r.into_any_element()
             }
         }
+    }
+}
+
+fn filtered_groups(photos: &[Photo], ranges: &[(usize, usize)], filter: &Filter) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut visible = Vec::new();
+    let mut groups = Vec::with_capacity(ranges.len());
+    for &(s, e) in ranges {
+        let start = visible.len();
+        visible.extend((s..e).filter(|&i| filter.matches(&photos[i])));
+        groups.push((start, visible.len()));
+    }
+    (visible, groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filtered_groups, Filter, Photo};
+    use pichouse::model::MediaFilter;
+
+    #[test]
+    fn filtered_rows_keep_folder_boundaries_and_original_indices() {
+        let photos = [false, true, false, true, true].map(|is_video| Photo {
+            is_video, ..Default::default()
+        });
+        let ranges = [(0, 2), (2, 3), (3, 5)];
+        let mut filter = Filter::default();
+        filter.media = MediaFilter::Videos;
+        let (indices, groups) = filtered_groups(&photos, &ranges, &filter);
+        assert_eq!(indices, [1, 3, 4]);
+        assert_eq!(groups, [(0, 1), (1, 1), (1, 3)]);
+        assert!(filtered_groups(&photos[0..1], &[(0, 1)], &filter).0.is_empty());
+        filter.media = MediaFilter::Photos;
+        assert_eq!(filtered_groups(&photos, &ranges, &filter).0, [0, 2]);
+        filter.media = MediaFilter::All;
+        assert_eq!(filtered_groups(&photos, &ranges, &filter).1, ranges);
     }
 }
 
@@ -318,9 +392,11 @@ impl Render for NewFilesView {
             });
         }).detach();
         self.keep.clear();
-        let body = if self.photos.is_empty() {
+        let body = if self.visible.is_empty() {
             let msg = if self.loading {
                 "Loading…"
+            } else if !self.photos.is_empty() {
+                "No matching files."
             } else {
                 "No new files. Files added after the first scan appear here."
             };

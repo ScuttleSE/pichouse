@@ -394,6 +394,13 @@ driver and a Wayland or X11 session.
 Pichouse indexes MP4 and MKV files by default. To disable discovery, clear **Settings → Library Folders → Discover MP4 and MKV videos**.
 Pichouse keeps the videos that it already indexed. When you enable discovery again, Pichouse checks existing folders for videos.
 
+Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New Files.
+The filter keeps the current album and search text. Search accepts file names and tags. Use `tag:name` for an exact tag.
+The filter starts at **All** when Pichouse starts.
+
+A play icon identifies videos. The duration shows minutes and seconds, with hours for longer videos.
+An unknown duration shows `–:––`. A positive duration shorter than one second shows `0:01`.
+
 Install `ffprobe` from the Debian `ffmpeg` package for video metadata. A background worker reads the metadata into `library.db`.
 If `ffprobe` is unavailable, Pichouse still lists the files. Restart Pichouse after you install `ffprobe`.
 

@@ -209,7 +209,11 @@ impl Root {
                     this.show_newfiles = *src == crate::grid::Source::NewFiles;
                     if this.show_newfiles {
                         this.grid.update(cx, |g, _| g.cancel_posters());
-                        this.newfiles.update(cx, |v, cx| v.reload(cx));
+                        let filter = this.grid.read(cx).filter.clone();
+                        this.newfiles.update(cx, |v, cx| {
+                            v.set_filter(filter, cx);
+                            v.reload(cx);
+                        });
                         cx.notify();
                         return;
                     }
@@ -303,7 +307,15 @@ impl Root {
                     f.focus(window, cx);
                     cx.notify();
                 }
+                GridEvent::FilterChanged => {
+                    if this.show_newfiles {
+                        let filter = this.grid.read(cx).filter.clone();
+                        this.newfiles.update(cx, |v, cx| v.set_filter(filter, cx));
+                    }
+                    cx.notify();
+                }
                 GridEvent::Changed => {
+                    if this.show_newfiles { return; }
                     let sel = this.grid.read(cx).selected_photos();
                     this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
                     cx.notify();
@@ -372,8 +384,10 @@ impl Root {
                     cx.notify();
                 }
                 NewFilesEvent::SelectionChanged(sel) => {
+                    if !this.show_newfiles { return; }
                     let sel = sel.clone();
                     this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
+                    cx.notify();
                 }
                 NewFilesEvent::LibraryChanged => {
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
@@ -491,7 +505,11 @@ impl Root {
         }
         self.viewer_open = false;
         self.viewer.update(cx, |v, cx| v.close(window, cx));
-        let sel = self.grid.read(cx).selected_photos();
+        let sel = if self.show_newfiles {
+            self.newfiles.read(cx).selected_photos()
+        } else {
+            self.grid.read(cx).selected_photos()
+        };
         self.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
         let f = self.grid.read(cx).focus.clone();
         f.focus(window, cx);
@@ -519,9 +537,15 @@ impl Root {
 
     /// Play the selection (two or more photos) or the whole view.
     fn play_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let g = self.grid.read(cx);
-        let sel = g.selected_photos();
-        let mut list = if sel.len() > 1 { sel } else { g.visible_photos() };
+        let mut list = if self.show_newfiles {
+            let v = self.newfiles.read(cx);
+            let sel = v.selected_photos();
+            if sel.len() > 1 { sel } else { v.visible_photos() }
+        } else {
+            let g = self.grid.read(cx);
+            let sel = g.selected_photos();
+            if sel.len() > 1 { sel } else { g.visible_photos() }
+        };
         list.retain(|p| !p.is_video);
         if list.is_empty() {
             self.message = "Nothing to play. Open a folder or album first.".into();
@@ -879,6 +903,20 @@ impl Root {
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use pichouse::model::MediaFilter::{All, Photos, Videos};
+        let active = self.grid.read(cx).filter.media;
+        let mut media = div().flex().flex_none().gap_1().items_center();
+        for (mode, label) in [(All, "All"), (Photos, "Photos"), (Videos, "Videos")] {
+            media = media.child(
+                div().id(label).px_2().py_0p5().rounded_sm().text_xs().cursor_pointer()
+                    .bg(if active == mode { rgb(0x2f4f7f) } else { rgb(0x2c2c33) })
+                    .hover(|d| d.bg(rgb(0x3a3a44)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.grid.update(cx, |g, cx| g.set_media(mode, cx));
+                    }))
+                    .child(label),
+            );
+        }
         let mut sizes = div().flex().flex_row().gap_1().items_center();
         let all_sizes = self.shared.prefs().sizes.clone();
         for (i, s) in all_sizes.iter().enumerate() {
@@ -900,8 +938,9 @@ impl Root {
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap_3()
+            .gap_2()
             .px_3()
             .py_1p5()
             .border_b_1()
@@ -910,8 +949,7 @@ impl Root {
             .when(self.back_to.is_some(), |d| {
                 d.child(tool_button("back", "← Back", cx.listener(|this, _, window, cx| this.go_back(window, cx))))
             })
-            .child(div().text_color(rgb(0xaaaaaa)).child(self.title.clone()))
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0().truncate().text_color(rgb(0xaaaaaa)).child(self.title.clone()))
             .child(tool_button("refresh", "Refresh library", cx.listener(|this, _, _, cx| {
                 this.bg.update(cx, |b, cx| b.reconcile(true, false, cx));
             })))
@@ -940,7 +978,8 @@ impl Root {
             })))
             .child(div().text_xs().text_color(rgb(0x888888)).child("Size"))
             .child(sizes)
-            .child(div().w(px(260.0)).child(Input::new(&self.search).cleanable(true)))
+            .child(media)
+            .child(div().w(px(210.0)).child(Input::new(&self.search).cleanable(true)))
     }
 
     fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -951,13 +990,16 @@ impl Root {
             || self.ptr.read(cx).is_running()
             || self.immich.read(cx).is_running();
         let g = self.grid.read(cx);
-        let text = if g.is_loading() {
+        let text = if self.show_newfiles {
+            let (count, selected) = self.newfiles.read(cx).counts();
+            format!("{count} files   {selected} selected")
+        } else if g.is_loading() {
             "Loading…".to_string()
         } else if g.source.is_none() {
             String::new()
         } else {
             format!(
-                "{} photos   {} selected   query {} ms   {} thumbnails in memory",
+                "{} files   {} selected   query {} ms   {} thumbnails in memory",
                 g.photo_count(),
                 g.selected_count(),
                 g.load_ms,

@@ -27,6 +27,24 @@ pub struct Folder {
     pub year: i32,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    Photos,
+    Videos,
+}
+
+impl MediaFilter {
+    pub fn accepts(self, photo: &Photo) -> bool {
+        match self {
+            Self::All => true,
+            Self::Photos => !photo.is_video,
+            Self::Videos => photo.is_video,
+        }
+    }
+}
+
 /// A local media file or a remote photo.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Photo {

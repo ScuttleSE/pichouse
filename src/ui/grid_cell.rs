@@ -73,6 +73,40 @@ fn style(state: Option<TagState>) -> (Rgba, &'static str) {
 /// The group name of a grid cell, for hover styles.
 pub const CELL_GROUP: &str = "thumb-cell";
 
+fn duration_label(ms: Option<i64>) -> String {
+    let Some(ms) = ms.filter(|v| *v >= 0) else { return "–:––".into() };
+    let seconds = (ms / 1000).max(i64::from(ms > 0));
+    if seconds >= 3600 {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+pub fn video_badges(ms: Option<i64>, side: f32) -> Div {
+    let label = duration_label(ms);
+    let narrow = side < 30.0 + label.chars().count() as f32 * 7.0;
+    let font = ((side - 8.0) / (label.chars().count() as f32 * 0.63)).clamp(7.0, 12.0);
+    let badge = || div().absolute().rounded_sm().bg(rgba(0x09090cdb))
+        .px(px(3.0)).text_size(px(font)).line_height(px(font + 3.0)).text_color(rgb(0xffffff));
+    div().absolute().inset_0()
+        .child(badge().left(px(2.0)).bottom(px(if narrow { font + 6.0 } else { 2.0 })).child("▶"))
+        .child(badge().right(px(2.0)).bottom(px(2.0)).child(label))
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::duration_label;
+
+    #[test]
+    fn formats_duration_and_distinguishes_unknown_from_zero() {
+        for (ms, text) in [(None, "–:––"), (Some(0), "0:00"), (Some(250), "0:01"),
+            (Some(222_000), "3:42"), (Some(3_599_999), "59:59"), (Some(5_076_000), "1:24:36")] {
+            assert_eq!(duration_label(ms), text);
+        }
+    }
+}
+
 /// How the tag icon shows: never, always, or only on hover.
 pub enum IconShow {
     Never,
