@@ -83,12 +83,14 @@ pub fn layer<H: ScrollbarHandle + Clone>(motion: &MotionRef, handle: &H) -> impl
     let motion = motion.clone();
     let handle = handle.clone();
     canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
+        // The hitbox tells if the pointer reaches this view. A dialog or a
+        // popup on top blocks it, so the wheel goes to the dialog.
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
             let motion = motion.clone();
             let handle = handle.clone();
             window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) {
+                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                     return;
                 }
                 let ScrollDelta::Lines(lines) = ev.delta else { return };
