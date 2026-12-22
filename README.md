@@ -407,6 +407,17 @@ Drag the timeline to seek. The arrow keys move five seconds in either direction.
 The program tests H.264 and HEVC video. It decodes AAC without sound.
 The preview assumes limited-range BT.709 color. It does not apply HDR tone mapping or rotation metadata.
 
+Use `--stats` or select **Stats** to display playback measurements. **Copy report** includes the measurements.
+Use `--preview 1080` to limit the preview height to 1080 pixels. The player preserves the aspect ratio.
+It samples the decoded frame before RGB conversion. **Save PNG** uses the preview resolution.
+Use `--software --threads 4` to limit the software decoder to four threads.
+
+The player averages frame submission rates and timings over the last 60 frames. **Play** resets the counters.
+A late frame trails the playback clock by at least one frame interval.
+A dropped frame leaves the display queue before the renderer draws it.
+The worker time includes file access, decoding, and conversion. VA-API readback can include a wait for the GPU.
+The upload time measures the OpenGL call on the CPU. The GPU can finish later.
+
 Select **Benchmark** to decode up to 30 seconds or 3,600 frames and test five seeks.
 Select **Copy report** to copy the results. Check error messages for private paths before you share them.
 CPU use includes all process threads. Peak memory covers the full process lifetime.

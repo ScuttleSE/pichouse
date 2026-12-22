@@ -19,7 +19,41 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Settings {
+    mode: Mode,
+    threads: Option<usize>,
+    preview: Option<usize>,
+    stats: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Hardware,
+            threads: None,
+            preview: None,
+            stats: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    decode: f64,
+    readback: f64,
+    layout: f64,
+    rgb: f64,
+    worker: f64,
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.
+}
+
+#[derive(Clone)]
 struct Picture {
+    timing: Timing,
     at: f64,
     size: [usize; 2],
     rgb: Vec<u8>,
@@ -120,14 +154,31 @@ fn benchmark(d: &mut dyn Decoder, cancel: &dyn Fn() -> bool) -> Result<String> {
 
 fn options(
     args: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<(Mode, bool, Vec<std::ffi::OsString>)> {
-    let mut mode = Mode::Hardware;
+) -> Result<(Settings, bool, Vec<std::ffi::OsString>)> {
+    let mut settings = Settings::default();
     let mut bench = false;
     let mut files = Vec::new();
     let mut flags = true;
-    for arg in args {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         if flags && arg == "--software" {
-            mode = Mode::Software;
+            settings.mode = Mode::Software;
+        } else if flags && arg == "--stats" {
+            settings.stats = true;
+        } else if flags && (arg == "--preview" || arg == "--threads") {
+            let value = args
+                .next()
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .with_context(|| {
+                    format!("{} requires a positive integer", arg.to_string_lossy())
+                })?;
+            if arg == "--preview" {
+                settings.preview = Some(value);
+            } else {
+                ensure!(value <= 256, "Maximum thread count: 256");
+                settings.threads = Some(value);
+            }
         } else if flags && arg == "--bench" {
             bench = true;
         } else if flags && arg == "--" {
@@ -142,7 +193,15 @@ fn options(
         }
     }
     ensure!(if bench {(1..=2).contains(&files.len())}else{files.len()<=1},"Usage: video-test [--software] [FILE] or video-test [--software] --bench FILE [SAMPLE.png]");
-    Ok((mode, bench, files))
+    ensure!(
+        settings.threads.is_none() || settings.mode == Mode::Software,
+        "Use --threads with --software"
+    );
+    ensure!(
+        !bench || (!settings.stats && settings.preview.is_none()),
+        "Use --stats and --preview in the GUI. The benchmark skips rendering."
+    );
+    Ok((settings, bench, files))
 }
 
 fn main() -> Result<()> {
@@ -168,15 +227,33 @@ fn main() -> Result<()> {
 
 #[test]
 fn decoder_selection() {
-    assert_eq!(options([]).unwrap().0, Mode::Hardware);
+    assert_eq!(options([]).unwrap().0.mode, Mode::Hardware);
     for args in [
         ["--software", "--bench", "file.mkv"],
         ["--bench", "file.mkv", "--software"],
     ] {
         let (mode, bench, files) = options(args.map(Into::into)).unwrap();
-        assert_eq!(mode, Mode::Software);
+        assert_eq!(mode.mode, Mode::Software);
         assert!(bench);
         assert_eq!(files.len(), 1);
     }
     assert!(options(["--sofware".into()]).is_err());
+    let (cfg, _, files) = options(
+        [
+            "--stats",
+            "--preview",
+            "1080",
+            "file.mkv",
+            "--software",
+            "--threads",
+            "4",
+        ]
+        .map(Into::into),
+    )
+    .unwrap();
+    assert!(cfg.stats);
+    assert_eq!(cfg.preview, Some(1080));
+    assert_eq!(cfg.threads, Some(4));
+    assert_eq!(files.len(), 1);
+    assert!(options(["--preview", "0"].map(Into::into)).is_err());
 }

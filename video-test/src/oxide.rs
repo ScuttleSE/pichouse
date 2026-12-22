@@ -1,10 +1,13 @@
 mod va;
+use crate::{ms, Settings, Timing};
 use crate::{Decoder, Mode, Picture};
 use anyhow::{bail, ensure, Context, Result};
 use oxideav_core::{self as av, MediaType, PixelFormat::*};
+use std::time::Instant;
 use std::{fs::File, io::BufReader, path::Path};
 
 struct Movie {
+    settings: Settings,
     ctx: av::RuntimeContext,
     input: Box<dyn av::Demuxer>,
     track: av::StreamInfo,
@@ -59,8 +62,12 @@ impl Video {
     }
 }
 
-fn video_decoder(ctx: &av::RuntimeContext, track: &av::StreamInfo, mode: Mode) -> Result<Video> {
-    if mode == Mode::Hardware {
+fn video_decoder(
+    ctx: &av::RuntimeContext,
+    track: &av::StreamInfo,
+    settings: Settings,
+) -> Result<Video> {
+    if settings.mode == Mode::Hardware {
         return Ok(Video::Gpu(Box::new(
             va::Gpu::open(&track.params)
                 .context("VA-API failed. Use --software for CPU decoding")?,
@@ -70,11 +77,14 @@ fn video_decoder(ctx: &av::RuntimeContext, track: &av::StreamInfo, mode: Mode) -
         .codecs
         .first_decoder(&track.params)
         .with_context(|| format!("Cannot decode {}", track.params.codec_id))?;
-    decoder.set_execution_context(&av::ExecutionContext::auto());
+    decoder.set_execution_context(&settings.threads.map_or_else(
+        av::ExecutionContext::auto,
+        av::ExecutionContext::with_threads,
+    ));
     Ok(Video::Cpu(decoder))
 }
 
-pub fn open(path: &Path, mode: Mode) -> Result<Box<dyn Decoder>> {
+pub fn open(path: &Path, settings: Settings) -> Result<Box<dyn Decoder>> {
     let mut ctx = av::RuntimeContext::new();
     oxideav_mp4::register(&mut ctx);
     oxideav_mkv::register(&mut ctx);
@@ -111,7 +121,7 @@ pub fn open(path: &Path, mode: Mode) -> Result<Box<dyn Decoder>> {
         .or_else(|| input.duration_micros().map(|d| d as f64 / 1e6))
         .unwrap_or_default()
         .max(0.);
-    let video = video_decoder(&ctx, &track, mode)?;
+    let video = video_decoder(&ctx, &track, settings)?;
     let mut audio_report = "none".to_string();
     let audio = find(MediaType::Audio).and_then(|s| {
         audio_report = format!(
@@ -128,6 +138,7 @@ pub fn open(path: &Path, mode: Mode) -> Result<Box<dyn Decoder>> {
         }
     });
     Ok(Box::new(Movie {
+        settings,
         ctx,
         input,
         track,
@@ -178,8 +189,14 @@ impl Decoder for Movie {
             .map(|r| format!("{:.2} fps", r.as_f64()))
             .unwrap_or_else(|| "unknown fps".into());
         let decoder = match &self.video {
-            Video::Cpu(_) => Mode::Software.label(),
-            Video::Gpu(g) => &g.label,
+            Video::Cpu(_) => format!(
+                "CPU software · threads: {}",
+                self.settings
+                    .threads
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "auto".into())
+            ),
+            Video::Gpu(g) => g.label.clone(),
         };
         format!(
             "{decoder}\n{} · {} · {}×{} · {} · {:.3} s\nAudio: {} · {} frames decoded (silent)",
@@ -196,11 +213,7 @@ impl Decoder for Movie {
     fn seek(&mut self, at: f64) -> Result<()> {
         let pts = self.track.time_base.ticks_of(at) + self.track.start_time.unwrap_or(0);
         self.input.seek_to(self.track.index, pts)?;
-        let mode = match self.video {
-            Video::Cpu(_) => Mode::Software,
-            Video::Gpu(_) => Mode::Hardware,
-        };
-        self.video = video_decoder(&self.ctx, &self.track, mode)?;
+        self.video = video_decoder(&self.ctx, &self.track, self.settings)?;
         if let Some((idx, a)) = &mut self.audio {
             let stream = self
                 .input
@@ -215,10 +228,15 @@ impl Decoder for Movie {
         Ok(())
     }
     fn next(&mut self, render: bool, cancelled: &dyn Fn() -> bool) -> Result<Option<Picture>> {
+        let started = Instant::now();
+        let mut timing = Timing::default();
         let mut fallback = None;
         let target = self.target.take();
         while !cancelled() {
-            match self.video.receive(&self.track, self.drained)? {
+            let t = Instant::now();
+            let decoded = self.video.receive(&self.track, self.drained)?;
+            timing.decode += ms(t);
+            match decoded {
                 Some(Decoded {
                     frame: v,
                     size,
@@ -229,33 +247,25 @@ impl Decoder for Movie {
                         .track
                         .time_base
                         .seconds_of(pts - self.track.start_time.unwrap_or(0));
+                    fallback = Some((at, size, v, fmt));
                     if target.is_some_and(|t| at + 0.000_001 < t) {
-                        fallback = Some((at, size, v, fmt));
                         continue;
                     }
-                    let rgb = if render {
-                        rgb(&v, size, fmt)?
-                    } else {
-                        Vec::new()
-                    };
-                    return Ok(Some(Picture { at, size, rgb }));
+                    break;
                 }
                 None if self.drained => {
-                    if let Some((at, size, v, fmt)) = fallback {
-                        return Ok(Some(Picture {
-                            at,
-                            size,
-                            rgb: rgb(&v, size, fmt)?,
-                        }));
-                    }
-                    return Ok(None);
+                    break;
                 }
                 None => (),
             }
             match self.input.next_packet() {
                 Ok(p) if p.stream_index == self.track.index => match &mut self.video {
-                    Video::Cpu(cpu) => cpu.send_packet(&p)?,
-                    Video::Gpu(gpu) => gpu.send(&p).context("VA-API decode failed")?,
+                    Video::Cpu(cpu) => {
+                        let t = Instant::now();
+                        cpu.send_packet(&p)?;
+                        timing.decode += ms(t);
+                    }
+                    Video::Gpu(gpu) => gpu.send(&p, &mut timing).context("VA-API decode failed")?,
                 },
                 Ok(p)
                     if self
@@ -276,12 +286,44 @@ impl Decoder for Movie {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(None)
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some((at, source, v, fmt)) = fallback else {
+            return Ok(None);
+        };
+        let size = preview_size(source, self.settings.preview);
+        let t = Instant::now();
+        let rgb = if render {
+            rgb(&v, source, fmt, size)?
+        } else {
+            Vec::new()
+        };
+        timing.rgb = ms(t);
+        timing.worker = ms(started);
+        Ok(Some(Picture {
+            at,
+            size,
+            rgb,
+            timing,
+        }))
     }
 }
 
-// Use limited-range BT.709 for the preview. Do not use it for color evaluation.
-fn rgb(v: &av::VideoFrame, [w, h]: [usize; 2], fmt: av::PixelFormat) -> Result<Vec<u8>> {
+fn preview_size([w, h]: [usize; 2], limit: Option<usize>) -> [usize; 2] {
+    match limit {
+        Some(height) if height < h => [((w * height + h / 2) / h).max(1), height],
+        _ => [w, h],
+    }
+}
+
+// Sample the source before the limited-range BT.709 conversion.
+fn rgb(
+    v: &av::VideoFrame,
+    [w, h]: [usize; 2],
+    fmt: av::PixelFormat,
+    [ow, oh]: [usize; 2],
+) -> Result<Vec<u8>> {
     let (sx, sy, bits) = match fmt {
         Yuv420P | YuvJ420P => (1, 1, 8),
         Yuv422P => (1, 0, 8),
@@ -320,9 +362,11 @@ fn rgb(v: &av::VideoFrame, [w, h]: [usize; 2], fmt: av::PixelFormat) -> Result<V
         }
     };
     let clip = |n: i32| ((n + 128) >> 8).clamp(0, 255) as u8;
-    let mut out = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        for x in 0..w {
+    let mut out = Vec::with_capacity(ow * oh * 3);
+    let columns: Vec<_> = (0..ow).map(|i| (2 * i + 1) * w / (2 * ow)).collect();
+    for row in 0..oh {
+        let y = (2 * row + 1) * h / (2 * oh);
+        for &x in &columns {
             let l = 298 * (sample(0, x, y) - 16);
             let u = sample(1, x >> sx, y >> sy) - 128;
             let r = sample(2, x >> sx, y >> sy) - 128;
@@ -350,8 +394,14 @@ mod tests {
                 plane(1, vec![128]),
             ],
         };
-        assert_eq!(rgb(&v, [1, 2], Yuv420P).unwrap(), [0, 0, 0, 255, 255, 255]);
+        assert_eq!(
+            rgb(&v, [1, 2], Yuv420P, [1, 2]).unwrap(),
+            [0, 0, 0, 255, 255, 255]
+        );
+        assert_eq!(rgb(&v, [1, 2], Yuv420P, [1, 1]).unwrap(), [255, 255, 255]);
+        assert_eq!(preview_size([3840, 2160], Some(1080)), [1920, 1080]);
+        assert_eq!(preview_size([640, 480], Some(1080)), [640, 480]);
         v.planes[0].data.clear();
-        assert!(rgb(&v, [1, 2], Yuv420P).is_err());
+        assert!(rgb(&v, [1, 2], Yuv420P, [1, 2]).is_err());
     }
 }

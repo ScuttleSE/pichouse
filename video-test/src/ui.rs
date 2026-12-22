@@ -1,6 +1,10 @@
-use crate::{benchmark, oxide, seek, Picture};
+use crate::{benchmark, ms, oxide, seek, Picture, Settings, Timing};
 use anyhow::{Context, Result};
-use eframe::egui::{self, Key, TextureHandle};
+use eframe::{
+    egui::{self, Key},
+    glow::{self, HasContext},
+};
+use std::collections::VecDeque;
 use std::{
     path::PathBuf,
     sync::{
@@ -28,7 +32,7 @@ type Request = (usize, PathBuf, Action);
 type Response = (usize, Action, Result<Reply>);
 
 fn worker(
-    mode: crate::Mode,
+    mode: Settings,
     ctx: egui::Context,
     version: Arc<AtomicUsize>,
     rx: mpsc::Receiver<Request>,
@@ -87,14 +91,108 @@ fn worker(
     }
 }
 
+struct Texture {
+    gl: Arc<glow::Context>,
+    handle: glow::Texture,
+    id: egui::TextureId,
+}
+
+impl Texture {
+    fn new(frame: &mut eframe::Frame) -> Result<Self> {
+        let gl = frame.gl().context("OpenGL unavailable")?.clone();
+        // SAFETY: eframe owns the current context on the UI thread.
+        let handle = unsafe { gl.create_texture() }.map_err(anyhow::Error::msg)?;
+        let id = frame.register_native_glow_texture(handle);
+        Ok(Self { gl, handle, id })
+    }
+    fn upload(&self, p: &Picture) {
+        let gl = &self.gl;
+        let [w, h] = p.size;
+        assert_eq!(p.rgb.len(), w * h * 3);
+        // SAFETY: The UI thread owns the current context. The input has exactly
+        // three bytes per pixel with no row padding. Restore the renderer state.
+        unsafe {
+            let old = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            let alignment = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.handle));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGB as i32,
+                w as i32,
+                h as i32,
+                0,
+                glow::RGB,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&p.rgb)),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, alignment);
+            gl.bind_texture(glow::TEXTURE_2D, old);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    samples: VecDeque<(f64, Timing, f64)>,
+    painted: Arc<AtomicUsize>,
+    dropped: usize,
+    late: usize,
+    count: usize,
+    lag: f64,
+}
+
+impl Stats {
+    fn record(&mut self, elapsed: f64, lag: f64, interval: f64, timing: Timing, upload: f64) {
+        if self.painted.load(Ordering::Relaxed) < self.count {
+            self.dropped += 1;
+        }
+        self.count += 1;
+        self.lag = lag.max(0.);
+        if interval > 0. && lag >= interval {
+            self.late += 1;
+        }
+        self.samples.push_back((elapsed, timing, upload));
+        if self.samples.len() > 60 {
+            self.samples.pop_front();
+        }
+    }
+    fn report(&self) -> String {
+        let n = self.samples.len() as f64;
+        let Some((first, _, _)) = self.samples.front() else {
+            return "Press Play to measure playback.".into();
+        };
+        let span = self.samples.back().unwrap().0 - first;
+        let fps = if span > 0. { (n - 1.) / span } else { 0. };
+        let avg =
+            |f: fn(&Timing) -> f64| self.samples.iter().map(|(_, t, _)| f(t)).sum::<f64>() / n;
+        let upload = self.samples.iter().map(|s| s.2).sum::<f64>() / n;
+        format!(concat!("{:.1} fps · late {}/{} · dropped {} · lag {:.1} ms\n",
+            "Mean ms: worker {:.2} (decode/submit {:.2} · readback {:.2} · layout {:.2} · RGB {:.2}) · upload call {:.2}"),
+            fps,self.late,self.count,self.dropped,self.lag*1000.,avg(|t|t.worker),avg(|t|t.decode),avg(|t|t.readback),avg(|t|t.layout),avg(|t|t.rgb),upload)
+    }
+}
+
 struct App {
-    mode: crate::Mode,
+    mode: Settings,
+    stats: Stats,
     responses: mpsc::Sender<Response>,
     tx: mpsc::Sender<Request>,
     rx: mpsc::Receiver<Response>,
     version: Arc<AtomicUsize>,
     path: Option<PathBuf>,
-    texture: Option<TextureHandle>,
+    texture: Option<Texture>,
     frame: Option<Picture>,
     info: String,
     message: String,
@@ -108,7 +206,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: egui::Context, path: Option<PathBuf>, mode: crate::Mode) -> Self {
+    fn new(ctx: egui::Context, path: Option<PathBuf>, mode: Settings) -> Self {
         let (tx, requests) = mpsc::channel();
         let (responses, rx) = mpsc::channel();
         let version = Arc::new(AtomicUsize::new(0));
@@ -116,6 +214,7 @@ impl App {
         let worker_tx = responses.clone();
         std::thread::spawn(move || worker(mode, ctx, counter, requests, worker_tx));
         let mut app = Self {
+            stats: Stats::default(),
             mode,
             tx,
             rx,
@@ -141,7 +240,7 @@ impl App {
     }
     fn open(&mut self, path: PathBuf) {
         self.path = Some(path);
-        self.texture = None;
+        self.stats = Stats::default();
         self.frame = None;
         self.info.clear();
         self.report.clear();
@@ -172,12 +271,21 @@ impl App {
         self.message = "Seeking…".into();
         self.request(Action::Seek(self.position));
     }
-    fn show(&mut self, ctx: &egui::Context, p: Picture) {
-        let image = egui::ColorImage::from_rgb(p.size, &p.rgb);
-        if let Some(t) = &mut self.texture {
-            t.set(image, egui::TextureOptions::LINEAR)
-        } else {
-            self.texture = Some(ctx.load_texture("frame", image, egui::TextureOptions::LINEAR));
+    fn show(&mut self, p: Picture) {
+        let t = Instant::now();
+        if let Some(texture) = &self.texture {
+            texture.upload(&p);
+        }
+        let upload = ms(t);
+        if let Some((start, at)) = self.clock {
+            let elapsed = start.elapsed().as_secs_f64();
+            self.stats.record(
+                elapsed,
+                elapsed + at - p.at,
+                p.at - self.position,
+                p.timing,
+                upload,
+            );
         }
         self.position = p.at.max(0.);
         self.frame = Some(p);
@@ -207,7 +315,7 @@ impl App {
                         if matches!(action, Action::Next) && self.clock.is_some() {
                             self.pending = Some(p);
                         } else {
-                            self.show(ctx, p);
+                            self.show(p);
                         }
                     } else {
                         self.clock = None;
@@ -225,7 +333,7 @@ impl App {
                     return;
                 }
                 let frame = self.pending.take().unwrap();
-                self.show(ctx, frame);
+                self.show(frame);
             }
             if self.busy.is_none() {
                 self.request(Action::Next);
@@ -237,11 +345,7 @@ impl App {
             return;
         };
         let output = path.with_extension(format!("frame-{}ms.png", (p.at * 1000.).round() as i64));
-        let pic = Picture {
-            at: p.at,
-            size: p.size,
-            rgb: p.rgb.clone(),
-        };
+        let pic = p.clone();
         self.busy = Some(Action::Save);
         self.clock = None;
         let id = self.version.fetch_add(1, Ordering::Relaxed) + 1;
@@ -271,7 +375,13 @@ fn time(t: f64) -> String {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.texture.is_none() {
+            match Texture::new(frame) {
+                Ok(t) => self.texture = Some(t),
+                Err(e) => self.message = e.to_string(),
+            }
+        }
         self.draw(ctx);
     }
 }
@@ -287,7 +397,8 @@ impl App {
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 ui.heading("OxideAV");
-                ui.label(self.mode.label());
+                ui.label(self.mode.mode.label());
+                ui.checkbox(&mut self.mode.stats, "Stats");
                 ui.separator();
                 if let Some(p) = &self.path {
                     ui.add(
@@ -300,6 +411,12 @@ impl App {
             });
             if !self.info.is_empty() {
                 ui.label(&self.info);
+            }
+            if self.mode.stats {
+                ui.monospace(self.stats.report());
+            }
+            if let Some(p) = &self.frame {
+                ui.label(format!("Preview {}×{}", p.size[0], p.size[1]));
             }
             ui.add_space(5.);
         });
@@ -335,6 +452,7 @@ impl App {
                         if self.end {
                             self.scrub(0.);
                         }
+                        self.stats = Stats::default();
                         self.clock = Some((Instant::now(), self.position));
                         ctx.request_repaint();
                     }
@@ -356,7 +474,7 @@ impl App {
                 {
                     self.clock = None;
                     if let Some(p) = self.pending.take() {
-                        self.show(ctx, p);
+                        self.show(p);
                     } else if self.busy.is_none() {
                         self.request(Action::Next);
                     }
@@ -386,9 +504,17 @@ impl App {
                     self.request(Action::Bench);
                 }
                 if ui.button("Copy report").clicked() {
+                    let preview = self
+                        .frame
+                        .as_ref()
+                        .map(|p| format!("{}×{}", p.size[0], p.size[1]))
+                        .unwrap_or_else(|| "unavailable".into());
                     ctx.copy_text(format!(
-                        "OxideAV\n{}\n{}\n{}",
-                        self.info, self.message, self.report
+                        "OxideAV\n{}\n{}\n{}\nPreview {preview}\n{}",
+                        self.info,
+                        self.message,
+                        self.report,
+                        self.stats.report()
                     ));
                 }
                 if !self.report.is_empty() && ui.button("Dismiss").clicked() {
@@ -412,9 +538,22 @@ impl App {
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(13, 16, 21)))
             .show(ctx, |ui| {
                 ui.centered_and_justified(|ui| {
-                    if let Some(t) = &self.texture {
-                        let scale = (ui.available_size() / t.size_vec2()).min_elem();
-                        ui.image((t.id(), t.size_vec2() * scale));
+                    if let (Some(t), Some(p)) = (&self.texture, &self.frame) {
+                        let size = egui::vec2(p.size[0] as f32, p.size[1] as f32);
+                        let scale = (ui.available_size() / size).min_elem();
+                        let image = ui.image((t.id, size * scale));
+                        let serial = self.stats.count;
+                        if self.stats.painted.load(Ordering::Relaxed) < serial {
+                            let painted = self.stats.painted.clone();
+                            ui.painter().add(egui::PaintCallback {
+                                rect: image.rect,
+                                callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                                    move |_, _| {
+                                        painted.fetch_max(serial, Ordering::Relaxed);
+                                    },
+                                )),
+                            });
+                        }
                     } else {
                         ui.heading("Drop an MP4 or MKV video here");
                     }
@@ -423,7 +562,7 @@ impl App {
     }
 }
 
-pub fn run(path: Option<PathBuf>, mode: crate::Mode) -> Result<()> {
+pub fn run(path: Option<PathBuf>, mode: Settings) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960., 680.])
@@ -442,9 +581,35 @@ pub fn run(path: Option<PathBuf>, mode: crate::Mode) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn playback_stats_track_late_and_unpainted_frames() {
+        let mut stats = Stats::default();
+        for i in 1..=70 {
+            stats.record(
+                i as f64 * 0.04,
+                if i == 5 { 0.05 } else { 0. },
+                0.04,
+                Timing::default(),
+                1.,
+            );
+            if i != 7 {
+                stats.painted.store(i, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(stats.samples.len(), 60);
+        assert_eq!((stats.late, stats.dropped), (1, 1));
+        assert!(stats.report().contains("25.0 fps"));
+    }
+    #[test]
     fn drop_selects_path_without_a_display() {
         let ctx = egui::Context::default();
-        let mut app = App::new(ctx.clone(), None, crate::Mode::Software);
+        let mut app = App::new(
+            ctx.clone(),
+            None,
+            Settings {
+                mode: crate::Mode::Software,
+                ..Settings::default()
+            },
+        );
         let mut input = egui::RawInput::default();
         let path = PathBuf::from("/nonexistent/clip.mkv");
         input.dropped_files.push(egui::DroppedFile {
@@ -458,7 +623,7 @@ mod tests {
     #[test]
     fn earlier_seek_cannot_replace_newer_position() {
         let ctx = egui::Context::default();
-        let mut app = App::new(ctx.clone(), None, crate::Mode::Hardware);
+        let mut app = App::new(ctx.clone(), None, Settings::default());
         app.version.store(2, Ordering::Relaxed);
         app.position = 9.;
         app.responses

@@ -1,4 +1,5 @@
 use super::{av, Decoded};
+use crate::{ms, Timing};
 use anyhow::{bail, ensure, Context, Result};
 use oxideav_vaapi::{
     display::Display,
@@ -6,6 +7,7 @@ use oxideav_vaapi::{
     hevc::HevcDecoder,
     session::{DecodeError, Planes},
 };
+use std::time::Instant;
 use std::{fs, path::PathBuf};
 
 enum Engine {
@@ -103,7 +105,8 @@ impl Gpu {
         })
     }
 
-    pub fn send(&mut self, packet: &av::Packet) -> Result<()> {
+    pub fn send(&mut self, packet: &av::Packet, timing: &mut Timing) -> Result<()> {
+        let start = Instant::now();
         let mut bytes = packet.data.as_slice();
         let mut units = vec![];
         while !bytes.is_empty() {
@@ -115,21 +118,35 @@ impl Gpu {
             Engine::Avc(dec) => {
                 let mut pictures = dec.decode(units)?;
                 pictures.extend(dec.flush()?);
+                timing.decode += ms(start);
                 for p in pictures {
+                    let t = Instant::now();
+                    let before = timing.readback;
                     self.pending
                         .push(read(packet.pts, p.crop, p.bit_depth, |planes| {
-                            dec.read(&p, planes)
+                            let copy = Instant::now();
+                            dec.read(&p, planes)?;
+                            timing.readback += ms(copy);
+                            Ok(())
                         })?);
+                    timing.layout += ms(t) - (timing.readback - before);
                 }
             }
             Engine::Hevc(dec) => {
                 let mut pictures = dec.decode(units)?;
                 pictures.extend(dec.flush()?);
+                timing.decode += ms(start);
                 for p in pictures.into_iter().filter(|p| p.output) {
+                    let t = Instant::now();
+                    let before = timing.readback;
                     self.pending
                         .push(read(packet.pts, p.crop, p.bit_depth, |planes| {
-                            dec.read(&p, planes)
+                            let copy = Instant::now();
+                            dec.read(&p, planes)?;
+                            timing.readback += ms(copy);
+                            Ok(())
                         })?);
+                    timing.layout += ms(t) - (timing.readback - before);
                 }
             }
         }
@@ -253,7 +270,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let rgb = super::super::rgb(&d.frame, d.size, d.format).unwrap();
+        let rgb = super::super::rgb(&d.frame, d.size, d.format, d.size).unwrap();
         assert_eq!(rgb[..6], [0, 0, 0, 255, 255, 255]);
     }
 
