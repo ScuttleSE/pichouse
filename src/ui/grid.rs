@@ -204,7 +204,10 @@ impl Grid {
                 Vec::new()
             });
             let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
-            let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
+            let edits = lib.photo_edits_for_photos(&ids).unwrap_or_else(|e| {
+                log::warn!("grid: edit query failed: {e}");
+                Default::default()
+            });
             let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
             let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
