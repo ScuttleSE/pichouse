@@ -358,6 +358,10 @@ impl Viewer {
                 if no_crop {
                     (edit.crop_x, edit.crop_y, edit.crop_w, edit.crop_h) = (0, 0, 0, 0);
                 }
+                if p.path.starts_with("immich://") {
+                    let bytes = crate::immich_media::preview(&lib, &p.path)?;
+                    return Some(to_render_image(image::load_from_memory(&bytes).ok()?.into_rgba8()));
+                }
                 pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, MAX_SIDE)
                     .ok()
                     .map(to_render_image)

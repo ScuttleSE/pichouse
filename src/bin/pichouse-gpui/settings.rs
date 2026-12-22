@@ -24,6 +24,15 @@ pub enum SettingsEvent {
     Status(String),
     /// Start a face or character job. The root runs it.
     FaceJob(FaceJob),
+    /// Make the missing thumbnails of all folders under a library root.
+    /// `after_reconcile` waits for the next reconcile first (a new root).
+    EnrichRoot { path: String, after_reconcile: bool },
+    /// Refresh the PTR database.
+    PtrRefresh,
+    /// Move the PTR database file to this path.
+    PtrMove(std::path::PathBuf),
+    /// Test an Immich connection: base URL and API key.
+    ImmichTest(String, String),
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -4,7 +4,7 @@
 //! each tag shows a count ("cat (3/5)"). An unconfirmed AI tag has a confirm
 //! button. Each tag has a remove button. The entry at the bottom adds a tag
 //! to all target photos.
-// TODO: port fill_ptr (the PTR tag list) when the PTR code exists.
+//! A PTR section lists the PTR tags that the photos do not have yet.
 
 use std::sync::Arc;
 
@@ -25,6 +25,8 @@ pub struct TagPopover {
     ids: Vec<i64>,
     tags: Vec<GroupTag>,
     entry: Entity<TagEntry>,
+    /// PTR tag name to the target photos with it. None when the PTR is off.
+    ptr: Option<Vec<(String, Vec<i64>)>>,
     _sub: Subscription,
 }
 
@@ -40,13 +42,38 @@ impl TagPopover {
             }
             this.changed(cx);
         });
-        let mut me = TagPopover { lib, ids, tags: Vec::new(), entry, _sub: sub };
+        let mut me = TagPopover { lib, ids, tags: Vec::new(), entry, ptr: None, _sub: sub };
         me.reload();
         me
     }
 
     fn reload(&mut self) {
         self.tags = self.lib.tags_for_photos(&self.ids).unwrap_or_default();
+        self.ptr = crate::ptrjobs::lookup(&self.lib, &self.ids).map(|map| {
+            let mut by_tag: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
+            for (id, tags) in &map {
+                for t in tags {
+                    by_tag.entry(t.clone()).or_default().push(*id);
+                }
+            }
+            by_tag
+                .into_iter()
+                .filter(|(name, pids)| {
+                    let on = self.tags.iter().find(|g| &g.name == name).map(|g| g.count).unwrap_or(0);
+                    (on as usize) < pids.len()
+                })
+                .collect()
+        });
+    }
+
+    /// Add PTR tags as user tags.
+    fn add_ptr(&mut self, items: Vec<(String, Vec<i64>)>, cx: &mut Context<Self>) {
+        for (name, pids) in items {
+            for id in pids {
+                let _ = self.lib.add_photo_tags(id, &[name.clone()], pichouse::model::TagSource::User);
+            }
+        }
+        self.changed(cx);
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -125,6 +152,54 @@ impl Render for TagPopover {
             );
             list = list.child(row);
         }
-        div().flex().flex_col().gap_2().py_2().child(list).child(self.entry.clone())
+        let mut out = div().flex().flex_col().gap_2().py_2().child(list).child(self.entry.clone());
+        if let Some(ptr) = &self.ptr {
+            let all = ptr.clone();
+            let mut sec = div().flex().flex_col().gap_1().max_h(px(200.0)).id("ptr-list").overflow_y_scroll();
+            let mut head = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().flex_1().child(format!("PTR tags ({})", ptr.len())));
+            if ptr.is_empty() {
+                head = head.child(div().text_xs().text_color(rgb(0x888888)).child("No PTR tags to add."));
+            } else {
+                head = head.child(
+                    div()
+                        .id("ptr-all")
+                        .px_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .hover(|d| d.bg(rgb(0x2c2c33)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.add_ptr(all.clone(), cx)))
+                        .child("Add all"),
+                );
+            }
+            for (i, (name, pids)) in ptr.iter().enumerate() {
+                let text = if n == 1 { name.clone() } else { format!("{name} ({}/{n})", pids.len()) };
+                let item = vec![(name.clone(), pids.clone())];
+                sec = sec.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .text_sm()
+                        .child(div().flex_1().text_color(rgb(0xb08a5a)).child(text))
+                        .child(
+                            div()
+                                .id(("ptr-add", i))
+                                .px_1()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgb(0x2c2c33)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.add_ptr(item.clone(), cx)))
+                                .child("+"),
+                        ),
+                );
+            }
+            out = out.child(head).child(sec);
+        }
+        out
     }
 }

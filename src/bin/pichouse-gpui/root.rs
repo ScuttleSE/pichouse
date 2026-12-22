@@ -22,6 +22,9 @@ use crate::facescan::{FaceScan, FaceScanEvent};
 use crate::stylefacescan::{StyleFaceScan, StyleScanEvent};
 use crate::aitag::{AiTagEvent, AiTagger};
 use crate::dedup::{DedupEvent, DedupView};
+use crate::ptrjobs::{PtrEvent, PtrJobs};
+use crate::immich::{Immich, ImmichEvent, UploadSource, UploadTarget};
+use crate::sidebar::ImmichAction;
 use crate::Shared;
 
 pub const SIDEBAR_W: f32 = 300.0;
@@ -57,8 +60,12 @@ pub struct Root {
     style_scan: Entity<StyleFaceScan>,
     ai: Entity<AiTagger>,
     dedup: Entity<DedupView>,
+    ptr: Entity<PtrJobs>,
+    immich: Entity<Immich>,
     /// The duplicate results show in the center.
     show_dedup: bool,
+    /// New library roots to enrich after the next reconcile.
+    pending_enrich: Vec<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -89,6 +96,12 @@ impl Root {
         let style_scan = cx.new(|cx| StyleFaceScan::new(shared.clone(), cx));
         let ai = cx.new(|cx| AiTagger::new(shared.clone(), cx));
         let dedup = cx.new(|cx| DedupView::new(shared.clone(), cx));
+        let ptr = cx.new(|cx| PtrJobs::new(shared.clone(), cx));
+        let immich = cx.new(|cx| Immich::new(shared.clone(), cx));
+        immich.update(cx, |i, cx| {
+            i.refresh_albums(cx);
+            i.sync_all_down(cx);
+        });
         let changes = crate::watcher::start(shared.lib.clone());
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
@@ -114,6 +127,32 @@ impl Root {
             cx.subscribe_in(&ai, window, |this, _, ev: &AiTagEvent, window, cx| match ev {
                 AiTagEvent::Status(m) => this.set_message(m.clone(), cx),
                 AiTagEvent::Refresh | AiTagEvent::Done => this.tags_changed(window, cx),
+            }),
+            cx.subscribe(&immich, |this, im, ev: &ImmichEvent, cx| match ev {
+                ImmichEvent::Status(m) => this.set_message(m.clone(), cx),
+                ImmichEvent::LibraryChanged => {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                }
+                ImmichEvent::AlbumsChanged => {
+                    let albums = im.read(cx).albums().clone();
+                    this.sidebar.update(cx, |s, cx| s.set_immich_albums(albums, cx));
+                }
+                ImmichEvent::Assets { title, photos } => {
+                    let (title, photos) = (title.clone(), photos.clone());
+                    this.show_dedup = false;
+                    this.face_view = None;
+                    this.show_newfiles = false;
+                    this.back_to = None;
+                    this.title = title.clone();
+                    this.grid.update(cx, |g, cx| g.show_remote(title, photos, cx));
+                    cx.notify();
+                }
+                ImmichEvent::Done => cx.notify(),
+            }),
+            cx.subscribe(&ptr, |this, _, ev: &PtrEvent, cx| match ev {
+                PtrEvent::Status(m) => this.set_message(m.clone(), cx),
+                PtrEvent::Done => cx.notify(),
             }),
             cx.subscribe(&dedup, |this, _, ev: &DedupEvent, cx| match ev {
                 DedupEvent::Status(m) => this.set_message(m.clone(), cx),
@@ -233,6 +272,7 @@ impl Root {
                     })
                     .detach();
                 }
+                SidebarEvent::Immich(a) => this.immich_action(a.clone(), window, cx),
                 SidebarEvent::FacesChanged => {
                     this.faces.update(cx, |v, cx| v.reload(cx));
                     this.chars.update(cx, |v, cx| v.reload(cx));
@@ -363,6 +403,9 @@ impl Root {
                     }
                 }
                 BgEvent::LibraryChanged => {
+                    for p in std::mem::take(&mut this.pending_enrich) {
+                        this.enrich_root(&p, cx);
+                    }
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
                     this.grid.update(cx, |g, cx| g.reload(cx));
                 }
@@ -404,7 +447,10 @@ impl Root {
             style_scan,
             ai,
             dedup,
+            ptr,
+            immich,
             show_dedup: false,
+            pending_enrich: Vec::new(),
             _subs: subs,
         }
     }
@@ -549,6 +595,22 @@ impl Root {
                 cx.notify();
             }
             SettingsEvent::FaceJob(job) => self.run_face_job(*job, cx),
+            SettingsEvent::ImmichTest(url, key) => {
+                let (url, key) = (url.clone(), key.clone());
+                self.immich.update(cx, |i, cx| i.test_connection(url, key, cx));
+            }
+            SettingsEvent::PtrRefresh => self.ptr.update(cx, |p, cx| p.refresh(cx)),
+            SettingsEvent::PtrMove(dir) => {
+                let dir = dir.clone();
+                self.ptr.update(cx, |p, cx| p.move_to(dir, cx));
+            }
+            SettingsEvent::EnrichRoot { path, after_reconcile } => {
+                if *after_reconcile {
+                    self.pending_enrich.push(path.clone());
+                } else {
+                    self.enrich_root(path, cx);
+                }
+            }
         }
     }
 
@@ -743,6 +805,48 @@ impl Root {
         })
     }
 
+    fn immich_action(&mut self, a: ImmichAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_viewer(window, cx);
+        self.immich.update(cx, |i, cx| match a {
+            ImmichAction::Timeline(sid) => i.show_timeline(sid, "Timeline".into(), cx),
+            ImmichAction::Album(sid, uuid, name) => i.show_album(sid, uuid, name, cx),
+            ImmichAction::RefreshAlbums => i.refresh_albums(cx),
+            ImmichAction::AlbumToLocal(sid, uuid, name) => i.open_album_to_local_dialog(sid, uuid, name, window, cx),
+            ImmichAction::SyncDialog(fid, name) => i.open_sync_dialog(fid, name, window, cx),
+            ImmichAction::SyncNow(fid) => {
+                i.sync_folder_down(fid, cx);
+                // Upload the local photos too, as the GTK UI does.
+                let link = i.shared_lib().immich_folder_link(fid).ok().flatten();
+                if let Some(link) = link {
+                    i.upload_to(link.server_id, UploadSource::Folder(fid), UploadTarget::ExistingAlbum(link.immich_album_id), cx);
+                }
+            }
+            ImmichAction::UploadFolder(fid, name) => i.open_upload_dialog(UploadSource::Folder(fid), name, window, cx),
+            ImmichAction::UploadAlbum(aid, name) => i.open_upload_dialog(UploadSource::Album(aid), name, window, cx),
+        });
+    }
+
+    /// Queue the thumbnails of all folders under a library root.
+    fn enrich_root(&mut self, root: &str, cx: &mut Context<Self>) {
+        let prefix = format!("{}{}", root.trim_end_matches('/'), std::path::MAIN_SEPARATOR);
+        let ids: Vec<i64> = self
+            .shared
+            .lib
+            .folders()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.path == root || f.path.starts_with(&prefix))
+            .map(|f| f.id)
+            .collect();
+        log::debug!("root: enrich {} folders under {root}", ids.len());
+        self.bg.update(cx, |b, _| {
+            for id in &ids {
+                b.enqueue_folder(*id);
+            }
+        });
+        self.set_message(format!("Generating thumbnails in {} folders…", ids.len()), cx);
+    }
+
     fn open_dedup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = match self.grid.read(cx).source {
             Some(Source::Folder(fid)) => Some(fid),
@@ -834,7 +938,9 @@ impl Root {
         let scanning = self.face_scan.read(cx).is_running()
             || self.style_scan.read(cx).is_running()
             || self.ai.read(cx).is_running()
-            || self.dedup.read(cx).is_running();
+            || self.dedup.read(cx).is_running()
+            || self.ptr.read(cx).is_running()
+            || self.immich.read(cx).is_running();
         let g = self.grid.read(cx);
         let text = if g.is_loading() {
             "Loading…".to_string()
@@ -875,6 +981,8 @@ impl Root {
                             this.style_scan.update(cx, |s, _| s.cancel());
                             this.ai.update(cx, |s, _| s.cancel());
                             this.dedup.update(cx, |s, _| s.cancel());
+                            this.ptr.update(cx, |s, _| s.cancel());
+                            this.immich.update(cx, |s, _| s.cancel());
                             this.set_message("Cancelling…".into(), cx);
                         }))
                         .child("Cancel"),

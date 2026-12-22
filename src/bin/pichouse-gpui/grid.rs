@@ -29,6 +29,8 @@ pub enum Source {
     StyleCluster(i64),
     /// Photos with ignored faces. True means stylised faces.
     Ignored(bool),
+    /// Remote photos from Immich, with this title. `Grid::remote` holds them.
+    Remote(String),
 }
 
 impl Source {
@@ -87,6 +89,8 @@ pub struct Grid {
     /// True while the cells show the face boxes.
     pub show_faces: bool,
     face_boxes: HashMap<i64, Vec<crate::faceboxes::FaceBox>>,
+    /// The photos of a `Source::Remote`.
+    remote: Arc<Vec<Photo>>,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
@@ -132,6 +136,7 @@ impl Grid {
             face_scanned: HashSet::new(),
             show_faces: false,
             face_boxes: HashMap::new(),
+            remote: Arc::new(Vec::new()),
         }
     }
 
@@ -174,6 +179,7 @@ impl Grid {
         let lib = self.shared.lib.clone();
         let max_age = self.shared.prefs().new_max_age_secs();
         let face_kind = if self.show_faces { Some(source.face_kind()) } else { None };
+        let remote = self.remote.clone();
         let work = cx.background_executor().spawn(async move {
             let t = Instant::now();
             let photos = match source {
@@ -191,6 +197,7 @@ impl Grid {
                 Source::StyleCluster(id) => lib.photos_in_style_cluster(id),
                 Source::Ignored(false) => lib.photos_with_ignored_faces(),
                 Source::Ignored(true) => lib.photos_with_ignored_style_faces(),
+                Source::Remote(_) => Ok((*remote).clone()),
             }
             .unwrap_or_else(|e| {
                 log::warn!("grid query failed: {e}");
@@ -252,6 +259,22 @@ impl Grid {
             });
         })
         .detach();
+    }
+
+    /// Show remote photos (Immich). Each photo gets a negative id, so the
+    /// caches and the selection can tell them apart.
+    pub fn show_remote(&mut self, title: String, photos: Vec<Photo>, cx: &mut Context<Self>) {
+        let photos: Vec<Photo> = photos
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut p)| {
+                p.id = -(i as i64) - 1;
+                p
+            })
+            .collect();
+        self.remote = Arc::new(photos);
+        self.thumbs.clear_remote();
+        self.show(Source::Remote(title), cx);
     }
 
     /// Select the photos with these ids.
@@ -603,6 +626,7 @@ impl Grid {
             path: p.path.clone().into(),
             rotation: p.orientation,
             edit: self.edit_of(p.id),
+            lib: p.path.starts_with("immich://").then(|| self.shared.lib.clone()),
         }
     }
 
@@ -631,7 +655,7 @@ impl Grid {
         self.thumbs.set_wanted(want);
         let enrich: Vec<i64> = (start..end)
             .map(|vi| &self.photos[visible[vi]])
-            .filter(|p| p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
+            .filter(|p| p.id > 0 && p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
             .map(|p| p.id)
             .filter(|id| self.enrich_asked.insert(*id))
             .collect();
@@ -706,7 +730,7 @@ impl Grid {
                 }
                 let state = self.tag_state.get(&pid).copied();
                 let show = grid_cell::icon_show(&self.cfg, state);
-                if pid != 0 && !matches!(show, grid_cell::IconShow::Never) {
+                if pid > 0 && !matches!(show, grid_cell::IconShow::Never) {
                     let hover_only = matches!(show, grid_cell::IconShow::Hover);
                     inner = inner.child(
                         div()

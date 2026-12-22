@@ -132,6 +132,74 @@ impl ThumbsPane {
         .detach();
     }
 
+    /// Ask which empty albums and gone folders to remove, then remove them.
+    fn remove_empty_albums(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::button::{Button, ButtonVariants};
+        use gpui_kit::component::checkbox::Checkbox;
+        use gpui_kit::component::Disableable;
+        use gpui_kit::component::WindowExt;
+        use std::cell::Cell;
+        let lib = &self.shared.lib;
+        let n_emptied = lib.empty_albums(true, false).map(|v| v.len()).unwrap_or(0);
+        let n_never = lib.empty_albums(false, true).map(|v| v.len()).unwrap_or(0);
+        let n_folders = lib.empty_gone_folders().map(|v| v.len()).unwrap_or(0);
+        if n_emptied + n_never + n_folders == 0 {
+            cx.emit(SettingsEvent::Status("No empty albums or folders to remove.".into()));
+            return;
+        }
+        let picks = Rc::new([Cell::new(n_emptied > 0), Cell::new(false), Cell::new(n_folders > 0)]);
+        let me = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .py_2()
+                .child("Remove these empty items from the library? Files on disk are not touched.");
+            let rows = [
+                (format!("Albums with no photos left ({n_emptied})"), n_emptied),
+                (format!("Albums that never had folders ({n_never})"), n_never),
+                (format!("Folders with no photos that are gone from disk ({n_folders})"), n_folders),
+            ];
+            for (i, (label, n)) in rows.into_iter().enumerate() {
+                let picks = picks.clone();
+                body = body.child(
+                    Checkbox::new(("empty-pick", i))
+                        .label(label)
+                        .checked(picks[i].get())
+                        .disabled(n == 0)
+                        .on_click(move |v, window, _| {
+                            picks[i].set(*v);
+                            window.refresh();
+                        }),
+                );
+            }
+            let any = picks.iter().any(|c| c.get());
+            let picks = picks.clone();
+            let me = me.clone();
+            dialog.title("Remove Empty Albums").w(px(440.0)).child(body).footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("remove").danger().label("Remove").disabled(!any).on_click(move |_, window, cx| {
+                        let (a, b, c) = (picks[0].get(), picks[1].get(), picks[2].get());
+                        window.close_dialog(cx);
+                        let _ = me.update(cx, |this, cx| {
+                            let msg = match this.shared.lib.delete_empty_albums_and_folders(a, b, c) {
+                                Ok((na, nf)) => format!("Removed {na} albums and {nf} folders."),
+                                Err(e) => format!("Remove failed: {e}"),
+                            };
+                            cx.emit(SettingsEvent::LibraryChanged);
+                            cx.emit(SettingsEvent::Status(msg));
+                        });
+                    })),
+            )
+        });
+    }
+
     fn cleanup_missing(&mut self, cx: &mut Context<Self>) {
         let shared = self.shared.clone();
         let work = cx
@@ -303,9 +371,7 @@ impl Render for ThumbsPane {
         .child(s::button(
             "empty-albums",
             "Remove Empty Albums…",
-            cx.listener(|_, _, _, cx| {
-                cx.emit(SettingsEvent::Status("Remove Empty Albums: not yet ported to GPUI".into()))
-            }),
+            cx.listener(|this, _, window, cx| this.remove_empty_albums(window, cx)),
         ))
         .child(s::button(
             "recount-faces",

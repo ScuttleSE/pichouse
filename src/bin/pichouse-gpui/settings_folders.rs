@@ -112,11 +112,10 @@ impl FoldersPane {
                 match res {
                     Ok(p) => {
                         cx.emit(SettingsEvent::LibraryChanged);
-                        let msg = if this.autoscan {
-                            format!("Added {p}. Scanning after adding: not yet ported to GPUI")
-                        } else {
-                            format!("Added {p}")
-                        };
+                        if this.autoscan {
+                            cx.emit(SettingsEvent::EnrichRoot { path: p.clone(), after_reconcile: true });
+                        }
+                        let msg = format!("Added {p}");
                         cx.emit(SettingsEvent::Status(msg));
                     }
                     Err(e) => cx.emit(SettingsEvent::Status(format!("Cannot add folder: {e}"))),
@@ -200,8 +199,10 @@ impl Render for FoldersPane {
             _ => String::new(),
         };
         let can_scan = self.pending.unwrap_or(0) > 0;
-        let mut scan = s::button("scan-now", "Scan Thumbnails Now", cx.listener(|_, _, _, cx| {
-            cx.emit(SettingsEvent::Status("Scan Thumbnails Now: not yet ported to GPUI".into()));
+        let mut scan = s::button("scan-now", "Scan Thumbnails Now", cx.listener(|this, _, _, cx| {
+            if let Some(path) = this.selected.and_then(|i| this.folders.get(i).cloned()) {
+                cx.emit(SettingsEvent::EnrichRoot { path, after_reconcile: false });
+            }
         }));
         if !can_scan {
             scan = scan.opacity(0.5);

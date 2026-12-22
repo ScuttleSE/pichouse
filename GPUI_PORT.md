@@ -132,6 +132,19 @@ Phase 4: faces and characters.
 - [x] Alt-hover preview on face tiles (`altpreview.rs`). Untested.
 - [ ] Face crops load for all tiles in an open section, not only visible ones.
       Low priority. The user sees no problem.
-Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,
-virtual album rules, mosaic, path tooltip.
+Phase 5 (all written, untested):
+- [x] AI tagging (`aitag.rs`, Tools menu), tag manager (`tagmanager.rs`)
+- [x] Rules editor (`vrules.rs`, virtual album menu "Edit Rules…")
+- [x] Duplicate finder (`dedup.rs`, Tools menu, results in the center)
+- [x] Folder watcher (`watcher.rs`), album and folder face scan (sidebar)
+- [x] Path tooltip with Shift (`pathtip.rs`)
+- [x] PTR jobs and lookup (`ptrjobs.rs`), PTR tags in the tag dialog and
+      the grid menu
+- [x] Immich (`immich.rs`, `immich_media.rs`): sidebar section, remote grid
+      source (`Source::Remote`, negative photo ids), upload, sync, album to
+      local, connection test
+- [x] Settings leftovers: Scan Thumbnails Now, scan after adding a root,
+      Remove Empty Albums
+- [ ] Not ported: progress bars (status text only), autoupload of files
+      that the watcher finds, AI tag button in the properties panel.
 Phase 6: remove GTK and prepare CI for the merge.

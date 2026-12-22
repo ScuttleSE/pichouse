@@ -17,6 +17,8 @@ mod faceboxes;
 mod facescan;
 mod stylefacescan;
 mod grid;
+mod immich;
+mod immich_media;
 mod grid_cell;
 mod newfiles;
 #[allow(dead_code)]
@@ -29,6 +31,7 @@ mod gridmenu;
 mod gridmenu_faces;
 mod pathtip;
 mod properties;
+mod ptrjobs;
 mod root;
 #[allow(dead_code)]
 mod settings;

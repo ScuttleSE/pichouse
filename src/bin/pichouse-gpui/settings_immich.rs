@@ -183,10 +183,12 @@ impl Render for ImmichPane {
                     .child(s::button(
                         "immich-test",
                         "Test Connection",
-                        cx.listener(|_, _, _, cx| {
-                            cx.emit(SettingsEvent::Status(
-                                "Immich connection test: not yet ported to GPUI".into(),
-                            ))
+                        cx.listener(|this, _, _, cx| {
+                            let url = this.url.read(cx).value().trim().to_string();
+                            let key = this.key.read(cx).value().trim().to_string();
+                            this.status = "Testing… The result shows in the main window status bar.".into();
+                            cx.notify();
+                            cx.emit(SettingsEvent::ImmichTest(url, key))
                         }),
                     )),
             )

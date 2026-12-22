@@ -22,6 +22,8 @@ pub struct Request {
     pub path: PathBuf,
     pub rotation: i32,
     pub edit: PhotoEdit,
+    /// The library, for Immich assets. None for local photos.
+    pub lib: Option<Arc<pichouse::db::Library>>,
 }
 
 #[derive(Default)]
@@ -70,6 +72,15 @@ impl ThumbCache {
         self.lru.clear();
         self.failed.clear();
         self.want.clear();
+    }
+
+    /// Drop the images of remote photos (negative ids). A new remote list
+    /// reuses the same ids for other assets.
+    pub fn clear_remote(&mut self) {
+        self.images.retain(|id, _| *id > 0);
+        self.lru.retain(|id| *id > 0);
+        self.failed.retain(|id| *id > 0);
+        self.stale.retain(|id| *id > 0);
     }
 
     /// Drop the failed mark for a photo, so the next view loads it again.
@@ -154,6 +165,11 @@ pub fn pump<T: HasThumbs>(this: &mut T, cx: &mut Context<T>) {
 }
 
 fn load(gen: &Generator, r: &Request) -> Option<Arc<RenderImage>> {
+    if let Some(lib) = &r.lib {
+        let bytes = crate::immich_media::thumbnail(lib, &r.path.to_string_lossy())?;
+        let rgba = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        return Some(to_render_image(rgba));
+    }
     let jpeg = match gen.get_edited(&r.hash, &r.path, r.rotation, &r.edit) {
         Ok(b) => b,
         Err(e) => {

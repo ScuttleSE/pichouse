@@ -21,6 +21,8 @@ GTK and merge to `main`.
   `characters.rs`), `groupsort.rs`.
 - Phase 4 part 2 is tested. Phase 4 part 3 (scans, downloads, regroup) is
   written and builds. The user did not test it yet.
+- Phases 4 and 5 are written and build. The user tests them next and
+  reports bugs. Then phase 6 (remove GTK, CI) follows.
 - The UI is dark. The user wants it to stay dark. `main.rs` sets the
   gpui-component theme to dark.
 

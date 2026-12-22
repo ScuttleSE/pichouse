@@ -146,7 +146,9 @@ impl PtrPane {
         }
         // Moving an existing database needs a job with progress.
         if old.exists() && !new.exists() {
-            cx.emit(SettingsEvent::Status("Move PTR database: not yet ported to GPUI".into()));
+            if let Some(dir) = new.parent() {
+                cx.emit(SettingsEvent::PtrMove(dir.to_path_buf()));
+            }
             return;
         }
         let value = if new == default_path() { String::new() } else { new.to_string_lossy().to_string() };
@@ -230,7 +232,7 @@ impl Render for PtrPane {
             .child(s::button(
                 "ptr-refresh",
                 "Refresh now",
-                cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Status("PTR refresh: not yet ported to GPUI".into()))),
+                cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::PtrRefresh)),
             ))
     }
 }

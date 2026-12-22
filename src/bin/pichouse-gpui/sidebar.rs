@@ -40,6 +40,9 @@ enum Key {
     CharGroup(i64),
     IgnoredFaces,
     IgnoredChars,
+    ImmichServer(i64),
+    ImmichTimeline(i64),
+    ImmichAlbum(i64, String),
 }
 
 impl Key {
@@ -47,6 +50,10 @@ impl Key {
     fn id(&self) -> String {
         match self {
             Key::Header("Albums") => "albumsheader".into(),
+            Key::Header("Immich") => "immichheader".into(),
+            Key::ImmichServer(i) => format!("immichserver:{i}"),
+            Key::ImmichTimeline(i) => format!("immichtimeline:{i}"),
+            Key::ImmichAlbum(i, u) => format!("immichalbum:{i}:{u}"),
             Key::Header("New folders") => "newfolders".into(),
             Key::Header("People") => "peopleheader".into(),
             Key::Header("Characters") => "charactersheader".into(),
@@ -76,6 +83,7 @@ impl Key {
             "peopleheader" => return Some(Key::Header("People")),
             "charactersheader" => return Some(Key::Header("Characters")),
             "ignoredheader" => return Some(Key::Header("Ignored")),
+            "immichheader" => return Some(Key::Header("Immich")),
             _ => {}
         }
         if id == "virtualheader" {
@@ -88,6 +96,9 @@ impl Key {
             return Some(Key::NfParent(p.to_string()));
         }
         let num = |p: &str| id.strip_prefix(p).and_then(|s| s.parse::<i64>().ok());
+        if let Some(i) = num("immichserver:") {
+            return Some(Key::ImmichServer(i));
+        }
         if let Some(i) = num("album:") {
             return Some(Key::Album(i));
         }
@@ -186,6 +197,9 @@ struct TreeData {
     face_scan: HashMap<i64, (i64, i64)>,
     /// The folders with an unassigned, not-ignored face.
     unassigned_faces: HashSet<i64>,
+    immich_servers: Vec<(i64, String)>,
+    /// The folders that sync with an Immich album.
+    immich_linked: HashSet<i64>,
 }
 
 pub enum SidebarEvent {
@@ -209,6 +223,23 @@ pub enum SidebarEvent {
     ScanFaces { album: Option<i64>, folders: Vec<i64>, rescan: bool },
     /// Quick assignment of the one-face photos in an album tree.
     QuickAssign { album: i64, style: bool },
+    Immich(ImmichAction),
+}
+
+/// An Immich request from the sidebar. The root runs it.
+#[derive(Clone)]
+pub enum ImmichAction {
+    Timeline(i64),
+    /// Server id, album id, album name.
+    Album(i64, String, String),
+    RefreshAlbums,
+    AlbumToLocal(i64, String, String),
+    /// Folder id and name.
+    SyncDialog(i64, String),
+    SyncNow(i64),
+    UploadFolder(i64, String),
+    /// Album id and name.
+    UploadAlbum(i64, String),
 }
 
 /// Where a drop lands.
@@ -225,6 +256,8 @@ enum Target {
 }
 
 pub struct Sidebar {
+    /// The Immich albums per server. The root sets them.
+    immich_albums: HashMap<i64, Vec<pichouse::model::ImmichAlbum>>,
     motion: crate::smoothscroll::MotionRef,
     shared: Arc<Shared>,
     data: TreeData,
@@ -239,6 +272,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 impl Sidebar {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let mut s = Sidebar {
+            immich_albums: HashMap::new(),
             motion: Default::default(),
             shared,
             data: TreeData::default(),
@@ -363,6 +397,8 @@ impl Sidebar {
         }
         d.face_scan = lib.folder_face_scan_counts().unwrap_or_default();
         d.unassigned_faces = lib.folders_with_unassigned_faces().unwrap_or_default();
+        d.immich_servers = lib.immich_servers().unwrap_or_default().into_iter().map(|s| (s.id, s.name)).collect();
+        d.immich_linked = lib.linked_immich_folders().unwrap_or_default();
         self.data = d;
         self.rebuild();
         cx.notify();
@@ -482,6 +518,50 @@ impl Sidebar {
             rows.push(self.header_row("New folders", Some(d.unassigned.len() as i64)));
             if self.expanded.contains(&Key::Header("New folders")) {
                 self.push_nf(&d.nf_tree, 1, &mut rows);
+            }
+        }
+
+        if !d.immich_servers.is_empty() {
+            rows.push(self.header_row("Immich", None));
+            if self.expanded.contains(&Key::Header("Immich")) {
+                for (sid, name) in &d.immich_servers {
+                    let albums = self.immich_albums.get(sid);
+                    rows.push(Row {
+                        key: Key::ImmichServer(*sid),
+                        depth: 1,
+                        label: name.clone(),
+                        count: albums.map(|a| a.len() as i64),
+                        has_children: true,
+                        source: None,
+                        dir: None,
+                        nav: None,
+                    });
+                    if !self.expanded.contains(&Key::ImmichServer(*sid)) {
+                        continue;
+                    }
+                    rows.push(Row {
+                        key: Key::ImmichTimeline(*sid),
+                        depth: 2,
+                        label: "Timeline".into(),
+                        count: None,
+                        has_children: false,
+                        source: None,
+                        dir: None,
+                        nav: None,
+                    });
+                    for a in albums.into_iter().flatten() {
+                        rows.push(Row {
+                            key: Key::ImmichAlbum(*sid, a.id.clone()),
+                            depth: 2,
+                            label: a.name.clone(),
+                            count: Some(a.asset_count),
+                            has_children: false,
+                            source: None,
+                            dir: None,
+                            nav: None,
+                        });
+                    }
+                }
             }
         }
 
@@ -705,7 +785,15 @@ impl Sidebar {
         let Some(row) = self.rows.get(ix) else { return };
         let key = row.key.clone();
         let label = row.label.clone();
-        if let Some(nav) = row.nav.clone() {
+        if let Key::ImmichTimeline(sid) = key {
+            self.selected = Some(key);
+            cx.emit(SidebarEvent::Immich(ImmichAction::Timeline(sid)));
+            cx.notify();
+        } else if let Key::ImmichAlbum(sid, uuid) = key.clone() {
+            self.selected = Some(key);
+            cx.emit(SidebarEvent::Immich(ImmichAction::Album(sid, uuid, label)));
+            cx.notify();
+        } else if let Some(nav) = row.nav.clone() {
             self.selected = Some(key);
             cx.emit(SidebarEvent::Faces(nav));
             cx.notify();
@@ -792,6 +880,12 @@ impl Sidebar {
                 }
             });
         }));
+    }
+
+    pub fn set_immich_albums(&mut self, albums: HashMap<i64, Vec<pichouse::model::ImmichAlbum>>, cx: &mut Context<Self>) {
+        self.immich_albums = albums;
+        self.rebuild();
+        cx.notify();
     }
 
     /// A change to persons, characters, or their groups.
@@ -1217,6 +1311,18 @@ impl Sidebar {
                 menu = menu.item(mi(&sb, "New Group…", move |s, w, cx| s.prompt_create_face_group(style, 0, w, cx)));
             }
             Key::Header("Ignored") => {}
+            Key::Header("Immich") | Key::ImmichServer(_) => {
+                menu = menu.item(mi(&sb, "Refresh Immich albums", |_, _, cx| {
+                    cx.emit(SidebarEvent::Immich(ImmichAction::RefreshAlbums))
+                }));
+            }
+            Key::ImmichTimeline(_) => {}
+            Key::ImmichAlbum(sid, uuid) => {
+                let name = this.read(cx).immich_albums.get(&sid).and_then(|v| v.iter().find(|a| a.id == uuid)).map(|a| a.name.clone()).unwrap_or_default();
+                menu = menu.item(mi(&sb, "Copy to a local folder…", move |_, _, cx| {
+                    cx.emit(SidebarEvent::Immich(ImmichAction::AlbumToLocal(sid, uuid.clone(), name.clone())))
+                }));
+            }
             Key::PersonGroup(id) | Key::CharGroup(id) => {
                 let style = matches!(key, Key::CharGroup(_));
                 menu = menu
@@ -1328,6 +1434,12 @@ impl Sidebar {
                     .item(mi(&sb, "Assign to Person (one-face photos)…", move |_, _, cx| {
                         cx.emit(SidebarEvent::QuickAssign { album: id, style: false })
                     }));
+                if !this.read(cx).data.immich_servers.is_empty() {
+                    let name = this.read(cx).album_name(id);
+                    menu = menu.item(mi(&sb, "Upload to Immich…", move |_, _, cx| {
+                        cx.emit(SidebarEvent::Immich(ImmichAction::UploadAlbum(id, name.clone())))
+                    }));
+                }
             }
             Key::Folder(_) | Key::NfDir(_) | Key::NfParent(_) => {
                 let drag = key.drag().unwrap();
@@ -1347,6 +1459,35 @@ impl Sidebar {
                     });
                 }
                 if let Key::Folder(fid) = key {
+                    let (has_immich, linked, fname) = {
+                        let s = this.read(cx);
+                        (
+                            !s.data.immich_servers.is_empty(),
+                            s.data.immich_linked.contains(&fid),
+                            s.data.folders.get(&fid).map(|f| f.name.clone()).unwrap_or_default(),
+                        )
+                    };
+                    if has_immich {
+                        let n1 = fname.clone();
+                        let n2 = fname.clone();
+                        menu = menu.item(mi(&sb, "Upload to Immich…", move |_, _, cx| {
+                            cx.emit(SidebarEvent::Immich(ImmichAction::UploadFolder(fid, n1.clone())))
+                        }));
+                        if linked {
+                            menu = menu
+                                .item(mi(&sb, "Sync with Immich now", move |_, _, cx| {
+                                    cx.emit(SidebarEvent::Immich(ImmichAction::SyncNow(fid)))
+                                }))
+                                .item(mi(&sb, "Stop syncing with Immich", move |s, _, cx| {
+                                    let _ = s.shared.lib.delete_immich_folder_link(fid);
+                                    s.changed(cx);
+                                }));
+                        } else {
+                            menu = menu.item(mi(&sb, "Sync with Immich album…", move |_, _, cx| {
+                                cx.emit(SidebarEvent::Immich(ImmichAction::SyncDialog(fid, n2.clone())))
+                            }));
+                        }
+                    }
                     let in_album = !this.read(cx).data.unassigned.contains(&fid);
                     if in_album {
                         menu = menu.item(mi(&sb, "Remove from Album", move |s, _, cx| s.remove_from_album(fid, cx)));

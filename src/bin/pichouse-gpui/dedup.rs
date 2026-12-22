@@ -446,6 +446,7 @@ impl DedupView {
             path: p.path.clone().into(),
             rotation: p.orientation,
             edit: self.edits.get(&p.id).cloned().unwrap_or_default(),
+            lib: None,
         }
     }
 

@@ -24,6 +24,9 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
     if photos.is_empty() {
         return menu.item(PopupMenuItem::new("No photo selected").disabled(true));
     }
+    if photos.iter().any(|p| p.id <= 0) {
+        return menu.item(PopupMenuItem::new("Immich photo: no local actions").disabled(true));
+    }
     let n = photos.len();
     let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
     let mut menu = menu;
@@ -67,7 +70,23 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
 
     {
         let shared = g.read(cx).shared.clone();
-        menu = crate::gridmenu_faces::append(&grid, shared, ids.clone(), source.clone(), menu);
+        menu = crate::gridmenu_faces::append(&grid, shared.clone(), ids.clone(), source.clone(), menu);
+        if crate::ptrjobs::available(&shared.lib) {
+            let gw = grid.clone();
+            let ids = ids.clone();
+            menu = menu.separator().item(PopupMenuItem::new("Add PTR tags").on_click(move |_, _, cx| {
+                let Some(g) = gw.upgrade() else { return };
+                g.update(cx, |g, cx| {
+                    let msg = match crate::ptrjobs::import(&g.shared.lib, &ids) {
+                        Ok(n) => format!("Added {n} PTR tags."),
+                        Err(e) => format!("PTR import failed: {e}"),
+                    };
+                    g.refresh_tag_state(cx);
+                    cx.emit(GridEvent::TagsChanged);
+                    cx.emit(GridEvent::Status(msg));
+                });
+            }));
+        }
     }
 
     menu = menu.separator();
