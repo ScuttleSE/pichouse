@@ -693,9 +693,10 @@ impl Library {
     pub fn remove_library_folder(&self, path: &str) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let prefix = format!("{}{}%", path, std::path::MAIN_SEPARATOR);
+        // Not LIKE: it treats `_` and `%` as wildcards and ignores case.
+        let prefix = descendant_prefix(path);
         tx.execute(
-            "DELETE FROM folders WHERE path = ?1 OR path LIKE ?2",
+            "DELETE FROM folders WHERE path = ?1 OR instr(path, ?2) = 1",
             params![path, prefix],
         )?;
         tx.execute("DELETE FROM library_folders WHERE path = ?1", params![path])?;
@@ -1470,8 +1471,7 @@ impl Library {
     /// no folder row of their own. When `unassigned_only` is true, the query
     /// skips folders that are in an album.
     pub fn photos_under_dir(&self, dir: &str, unassigned_only: bool) -> Result<Vec<Photo>> {
-        let sep = std::path::MAIN_SEPARATOR.to_string();
-        let prefix = format!("{}{}%", dir, sep);
+        let prefix = descendant_prefix(dir);
         let filter = if unassigned_only {
             " AND NOT EXISTS (SELECT 1 FROM album_folders af WHERE af.folder_id = f.id)"
         } else {
@@ -1481,7 +1481,7 @@ impl Library {
         let mut stmt = conn.prepare(&format!(
             "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan
              FROM photos p JOIN folders f ON f.id = p.folder_id
-             WHERE (f.path = ?1 OR f.path LIKE ?2) AND p.missing = 0{filter}
+             WHERE (f.path = ?1 OR instr(f.path, ?2) = 1) AND p.missing = 0{filter}
              ORDER BY p.taken_at ASC, p.filename ASC"
         ))?;
         let rows = stmt.query_map(params![dir, prefix], map_photo)?;
@@ -1698,6 +1698,12 @@ impl Library {
     }
 }
 
+/// The text that starts the path of every descendant of `dir`.
+fn descendant_prefix(dir: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    format!("{}{sep}", dir.trim_end_matches(sep))
+}
+
 /// Map a photo row (16 columns, in schema order) to a `Photo`.
 pub(super) fn map_photo(r: &rusqlite::Row) -> rusqlite::Result<Photo> {
     Ok(Photo {
@@ -1739,6 +1745,54 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         (Library::open_at(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn root_removal_and_under_dir_match_paths_literally() {
+        let (lib, path) = temp_lib();
+        let dirs = ["Trip_2025", "Trip-2025", "trip_2025", "Trip%2025", "Trip_2026"];
+        let mut ids = Vec::new();
+        for d in dirs {
+            let dir = format!("/pics/{d}/day1");
+            let fid = lib
+                .upsert_folder(&Folder {
+                    path: dir.clone(),
+                    name: "day1".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let id = lib
+                .upsert_photo_structure(&Photo {
+                    folder_id: fid,
+                    path: format!("{dir}/a.jpg"),
+                    filename: "a.jpg".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            lib.set_photo_edit(&crate::model::PhotoEdit {
+                photo_id: id,
+                brightness: 10,
+                ..Default::default()
+            })
+            .unwrap();
+            ids.push(id);
+        }
+
+        let under = lib.photos_under_dir("/pics/Trip_2025", false).unwrap();
+        assert_eq!(under.iter().map(|p| p.id).collect::<Vec<_>>(), vec![ids[0]]);
+        assert_eq!(lib.photos_under_dir("/pics/Trip%2025", false).unwrap().len(), 1);
+
+        lib.remove_library_folder("/pics/Trip_2025").unwrap();
+        assert!(lib.photo_by_id(ids[0]).unwrap().is_none());
+        let edits = lib.photo_edits_for_photos(&ids).unwrap();
+        assert_eq!(edits.len(), 4);
+        for id in &ids[1..] {
+            assert_eq!(edits[id].brightness, 10);
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]
