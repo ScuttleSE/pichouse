@@ -2,8 +2,8 @@
 
 ## Current task: local video support, 22 December 2026
 
-**Next: [#17 — Render video frames in the GPUI viewer](https://git.hemmalab.se/scuttle/pichouse/issues/17).**
-[Video milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39) has four open issues. No viewer implementation started in this session.
+**[Video milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39): #17 is complete.**
+The user confirmed playback. FFmpeg showed the same unexpected frames in the source files. Commit `5b3b4a3` removes the diagnostics.
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files on a NAS.
 The user selected Alhazen. Do not repeat the engine evaluation.
 
@@ -24,9 +24,27 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
    Test the viewer and thumbnails with a substitute backend. Verify that a backend change requires no viewer, scanner or database changes.
    Record remaining dependencies and failures.
 
-### Start with #17
+### Audio tests for #21
 
-- Review `GridEvent::Open` and `NewFilesEvent::Open` in `src/ui/root.rs`. Both handlers reject videos and remove them from the navigation list.
+The viewer uses the default output. The playback adapter selects the audio clock when output is available.
+The test uses 44.1 kHz mono AAC and a simulated 48 kHz stereo device. It consumes 10 ms of audio per callback.
+It checks pause, resume and a seek from a tone to silence. It compares the first and last 250 offsets after the seek interval.
+Use this command in a temporary directory:
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=160x90:rate=25:duration=180' -f lavfi -i 'sine=frequency=440:sample_rate=44100:duration=180' -af "volume=enable='between(t,8,11)':volume=0" -c:v libx264 -preset ultrafast -g 25 -bf 0 -c:a aac -ac 1 sync.mp4
+```
+
+Set `PICHOUSE_SYNC_CLIP` to the absolute path of `sync.mp4`. Run this command in the repository:
+
+    cargo test --release --locked --manifest-path playback/Cargo.toml audio_clock -- --ignored --nocapture
+
+On a machine without an audio device, repeat the command with `unavailable_output` instead of `audio_clock`.
+Check audible synchronization separately on the target machine.
+
+### Original scope of #17
+
+- `GridEvent::Open` and `NewFilesEvent::Open` in `src/ui/root.rs` pass the mixed list to the viewer.
   Review `play_slideshow` separately. Preserve the photo-only slideshow unless the user requests a change.
 - Review `src/ui/viewer.rs`. Keep videos outside image decoding, edits, rotation and face processing. Preserve the existing photo shortcuts.
   Check the current file, index and properties when navigation changes the media type.

@@ -70,12 +70,14 @@ impl Request {
             return Ok(());
         }
         let config = Config {
-            disable_audio: true,
             max_output_size: self.size(rotation),
             ..Default::default()
         };
         let mut player = pichouse_playback::open(path.into(), config).map_err(|e| e.to_string())?;
-        self.play(&mut *player, rotation, config.max_output_size)
+        let result = self.play(&mut *player, rotation, config.max_output_size);
+        // Silence the output before the decoder threads finish.
+        player.command(Command::Mute(true));
+        result
     }
 
     fn play(

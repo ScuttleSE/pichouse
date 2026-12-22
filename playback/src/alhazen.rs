@@ -34,7 +34,10 @@ fn config(options: Config) -> PlayerConfig {
 }
 
 pub fn open(path: PathBuf, options: Config) -> Result<Box<dyn Playback>> {
-    let mut cfg = config(options);
+    open_config(path, config(options))
+}
+
+fn open_config(path: PathBuf, mut cfg: PlayerConfig) -> Result<Box<dyn Playback>> {
     let adapter = hevc::Hevc::install(&mut cfg);
     let player = Player::open(Source::File(path), cfg).map_err(|e| {
         let error = anyhow::Error::new(e);
@@ -56,6 +59,9 @@ struct Alhazen {
     warning: Option<String>,
     last: Option<(Duration, u32, u32)>,
 }
+
+#[cfg(test)]
+mod audio_tests;
 
 impl Playback for Alhazen {
     fn command(&self, command: Command) {
