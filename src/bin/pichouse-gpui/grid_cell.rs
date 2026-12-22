@@ -155,13 +155,13 @@ pub fn thumb(
     _a: f32,
     key: usize,
 ) -> AnyElement {
-    let whole = |image: &Arc<RenderImage>| img(image.clone()).size_full().object_fit(ObjectFit::Contain);
+    let whole = |image: &Arc<RenderImage>| img(image.clone()).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain);
     if !cfg.crop {
         return whole(image).into_any_element();
     }
     let cropped: AnyElement = match crop {
-        Some(c) => img(c.clone()).size_full().object_fit(ObjectFit::Fill).into_any_element(),
-        None => img(image.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+        Some(c) => img(c.clone()).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Fill).into_any_element(),
+        None => img(image.clone()).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Cover).into_any_element(),
     };
     // The whole photo is the bottom layer. The crop is the top layer. On
     // hover the top layer turns transparent, so the whole photo shows. GPUI

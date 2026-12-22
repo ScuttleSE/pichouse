@@ -268,7 +268,7 @@ impl NewFilesView {
                         .border_2()
                         .border_color(if sel { rgb(0x4a90e2) } else { rgb(0x1c1c1f) });
                     if let Some(image) = self.thumbs.get(p.id) {
-                        inner = inner.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover));
+                        inner = inner.child(img(image.clone()).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Cover));
                     }
                     r = r.child(
                         div()

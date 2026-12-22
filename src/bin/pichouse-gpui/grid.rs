@@ -588,9 +588,7 @@ impl Grid {
                         rgb(0x555566)
                     } else {
                         rgb(0x1c1c1f)
-                    })
-                    // DEBUG: red border while the pointer is on the cell.
-                    .group_hover(grid_cell::CELL_GROUP, |st| st.border_color(rgb(0xff0000)));
+                    });
                 if p.missing {
                     inner = inner.opacity(0.4);
                 }
