@@ -223,7 +223,8 @@ virtual albums when these tables are empty.
                            and the photos.skip_face_scan flag), style_face_thumbs.rs
                           (stylised face-crop cache), edits.rs
                           (non-destructive per-photo edits), presets.rs
-                          (levels presets) and duplicates.rs (duplicate-finder
+                          (levels presets), videos.rs (video metadata)
+                          and duplicates.rs (duplicate-finder
                           queries: in-scope photos, phash backfill, hard delete)
     src/scan.rs          filesystem scanner (Phase 1 structure walk + Phase 2
                          per-file enrich helper; also computes the dHash)
@@ -248,6 +249,8 @@ virtual albums when these tables are empty.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
     HANDOFF.md           Current video decisions, milestone 2 work order and tests. Read before video work.
     playback/            Shared playback interface. Keep engine types and dependencies inside this crate.
+                         The library uses the metadata interface without the playback feature.
+                         The metadata worker needs ffprobe at run time.
                          Only its Alhazen adapter imports alhazen_core. It owns VA-API and FFmpeg selection.
     alhazen-test/        Standalone playback client. Build it with NASM and ALSA development files.
                          Use cargo test --release --locked --manifest-path alhazen-test/Cargo.toml.

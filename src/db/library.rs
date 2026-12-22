@@ -115,6 +115,16 @@ fn migrate(conn: &Connection) -> Result<()> {
             have.insert(name?);
         }
     }
+    if !have.contains("media_type") {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("ALTER TABLE photos ADD COLUMN media_type INTEGER NOT NULL DEFAULT 0;
+            DELETE FROM scan_dirs;
+            DELETE FROM scan_state;
+            DROP TRIGGER IF EXISTS trg_photos_face_stats_ins;
+            DROP TRIGGER IF EXISTS trg_photos_face_stats_del;
+            DROP TRIGGER IF EXISTS trg_photos_face_stats_upd;")?;
+        tx.commit()?;
+    }
     if !have.contains("scan_state") {
         conn.execute_batch(
             "ALTER TABLE photos ADD COLUMN scan_state INTEGER NOT NULL DEFAULT 0;",
@@ -348,6 +358,13 @@ fn migrate(conn: &Connection) -> Result<()> {
              WHERE id = NEW.id;
          END;",
     )?;
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS video_changed AFTER UPDATE OF size, mod_time ON photos
+        WHEN NEW.media_type = 1 AND (NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time)
+        BEGIN
+            DELETE FROM video_metadata WHERE photo_id = NEW.id;
+            UPDATE photos SET width = 0, height = 0 WHERE id = NEW.id;
+        END;
+        CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
     migrate_face_stats(conn)?;
     migrate_unassigned_faces(conn)?;
     Ok(())
@@ -393,7 +410,7 @@ fn migrate_face_stats(conn: &Connection) -> Result<()> {
              INSERT INTO folder_face_stats(folder_id, total, done) \
                  SELECT folder_id, COUNT(*), \
                         SUM(CASE WHEN face_status = 2 OR style_face_status = 2 THEN 1 ELSE 0 END) \
-                 FROM photos WHERE missing = 0 GROUP BY folder_id;",
+                 FROM photos WHERE missing = 0 AND media_type = 0 GROUP BY folder_id;",
         )?;
         create_face_stats_triggers(conn)?;
         conn.execute(
@@ -412,7 +429,7 @@ fn migrate_face_stats(conn: &Connection) -> Result<()> {
 fn create_face_stats_triggers(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS trg_photos_face_stats_ins AFTER INSERT ON photos
-         WHEN NEW.missing = 0
+         WHEN NEW.media_type = 0 AND NEW.missing = 0
          BEGIN
              INSERT INTO folder_face_stats(folder_id, total, done)
                  VALUES(NEW.folder_id, 1,
@@ -422,7 +439,7 @@ fn create_face_stats_triggers(conn: &Connection) -> Result<()> {
                      done = done + excluded.done;
          END;
          CREATE TRIGGER IF NOT EXISTS trg_photos_face_stats_del AFTER DELETE ON photos
-         WHEN OLD.missing = 0
+         WHEN OLD.media_type = 0 AND OLD.missing = 0
          BEGIN
              UPDATE folder_face_stats SET
                  total = total - 1,
@@ -431,10 +448,10 @@ fn create_face_stats_triggers(conn: &Connection) -> Result<()> {
          END;
          CREATE TRIGGER IF NOT EXISTS trg_photos_face_stats_upd
          AFTER UPDATE OF folder_id, missing, face_status, style_face_status ON photos
-         WHEN OLD.folder_id IS NOT NEW.folder_id
+         WHEN NEW.media_type = 0 AND (OLD.folder_id IS NOT NEW.folder_id
            OR OLD.missing IS NOT NEW.missing
            OR (OLD.face_status = 2 OR OLD.style_face_status = 2)
-              IS NOT (NEW.face_status = 2 OR NEW.style_face_status = 2)
+              IS NOT (NEW.face_status = 2 OR NEW.style_face_status = 2))
          BEGIN
              UPDATE folder_face_stats SET
                  total = total - 1,
@@ -874,7 +891,7 @@ impl Library {
     pub fn photos_missing(&self) -> Result<Vec<Photo>> {
         let conn = self.read_lock();
         let mut stmt = conn.prepare(
-            "SELECT id, folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan
+            "SELECT id, folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type
              FROM photos WHERE missing = 1 ORDER BY folder_id ASC, filename ASC",
         )?;
         let rows = stmt.query_map([], map_photo)?;
@@ -958,8 +975,8 @@ impl Library {
     pub fn upsert_photo(&self, p: &Photo) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO photos(folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, scan_state, missing, added_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, 0, ?12)
+            "INSERT INTO photos(folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, scan_state, missing, added_at, media_type)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, 0, ?12, ?13)
              ON CONFLICT(path) DO UPDATE SET
                folder_id=excluded.folder_id, filename=excluded.filename, size=excluded.size,
                mod_time=excluded.mod_time, taken_at=excluded.taken_at, width=excluded.width,
@@ -967,7 +984,7 @@ impl Library {
                missing=0",
             params![
                 p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at,
-                p.width, p.height, p.hash, p.thumb_ready as i64, p.scan_state.as_i64(), now()
+                p.width, p.height, p.hash, p.thumb_ready as i64, p.scan_state.as_i64(), now(), p.is_video
             ],
         )?;
         let id =
@@ -986,12 +1003,12 @@ impl Library {
     pub fn upsert_photo_structure(&self, p: &Photo) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO photos(folder_id, path, filename, size, mod_time, scan_state, missing, added_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+            "INSERT INTO photos(folder_id, path, filename, size, mod_time, scan_state, missing, added_at, media_type)
+             VALUES(?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET
                folder_id=excluded.folder_id, filename=excluded.filename,
                size=excluded.size, mod_time=excluded.mod_time, missing=0",
-            params![p.folder_id, p.path, p.filename, p.size, p.mod_time, now()],
+            params![p.folder_id, p.path, p.filename, p.size, p.mod_time, now(), p.is_video],
         )?;
         let id =
             conn.query_row("SELECT id FROM photos WHERE path = ?1", params![p.path], |r| {
@@ -1067,8 +1084,8 @@ impl Library {
             // 4. New photos: insert a Phase-1 structure row, collect its id.
             {
                 let mut ins = tx.prepare(
-                    "INSERT INTO photos(folder_id, path, filename, size, mod_time, scan_state, missing, added_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+                    "INSERT INTO photos(folder_id, path, filename, size, mod_time, scan_state, missing, added_at, media_type)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)
                      ON CONFLICT(path) DO UPDATE SET
                        folder_id=excluded.folder_id, filename=excluded.filename,
                        size=excluded.size, mod_time=excluded.mod_time, missing=0",
@@ -1078,7 +1095,7 @@ impl Library {
                     let Some(fid) = folder_ids.get(&p.dir) else {
                         continue; // folder upsert failed; skip
                     };
-                    ins.execute(params![fid, p.path, p.filename, p.size, p.mod_time, ts])?;
+                    ins.execute(params![fid, p.path, p.filename, p.size, p.mod_time, ts, p.is_video])?;
                     let id: i64 = sel.query_row(params![p.path], |r| r.get(0))?;
                     added.push(id);
                 }
@@ -1133,14 +1150,14 @@ impl Library {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO photos(folder_id, path, filename, size, mod_time, scan_state, missing, added_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+                "INSERT INTO photos(folder_id, path, filename, size, mod_time, scan_state, missing, added_at, media_type)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)
                  ON CONFLICT(path) DO UPDATE SET
                    folder_id=excluded.folder_id, filename=excluded.filename,
                    size=excluded.size, mod_time=excluded.mod_time, missing=0",
             )?;
             for p in photos {
-                stmt.execute(params![p.folder_id, p.path, p.filename, p.size, p.mod_time, ts])?;
+                stmt.execute(params![p.folder_id, p.path, p.filename, p.size, p.mod_time, ts, p.is_video])?;
             }
         }
         tx.commit()?;
@@ -1159,13 +1176,13 @@ impl Library {
     pub fn reset_folder_enrichment(&self, folder_id: i64) -> Result<Vec<i64>> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE photos SET scan_state = 0 WHERE folder_id = ?1 AND missing = 0",
+            "UPDATE photos SET scan_state = 0 WHERE media_type = 0 AND folder_id = ?1 AND missing = 0",
             params![folder_id],
         )?;
         let mut out = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id FROM photos WHERE folder_id = ?1 AND missing = 0 ORDER BY filename ASC",
+                "SELECT id FROM photos WHERE media_type = 0 AND folder_id = ?1 AND missing = 0 ORDER BY filename ASC",
             )?;
             let rows = stmt.query_map(params![folder_id], |r| r.get::<_, i64>(0))?;
             for row in rows {
@@ -1181,7 +1198,7 @@ impl Library {
         match folder_id {
             Some(fid) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id FROM photos WHERE scan_state <> 2 AND missing = 0 AND folder_id = ?1
+                    "SELECT id FROM photos WHERE media_type = 0 AND scan_state <> 2 AND missing = 0 AND folder_id = ?1
                      ORDER BY filename ASC",
                 )?;
                 let rows = stmt.query_map(params![fid], |r| r.get::<_, i64>(0))?;
@@ -1191,7 +1208,7 @@ impl Library {
             }
             None => {
                 let mut stmt = conn.prepare(
-                    "SELECT id FROM photos WHERE scan_state <> 2 AND missing = 0
+                    "SELECT id FROM photos WHERE media_type = 0 AND scan_state <> 2 AND missing = 0
                      ORDER BY folder_id ASC, filename ASC",
                 )?;
                 let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
@@ -1209,7 +1226,7 @@ impl Library {
         let conn = self.read_lock();
         let b: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM photos \
-             WHERE folder_id = ?1 AND (scan_state < 2 OR scan_state > 2) AND missing = 0)",
+             WHERE media_type = 0 AND folder_id = ?1 AND (scan_state < 2 OR scan_state > 2) AND missing = 0)",
             params![folder_id],
             |r| r.get(0),
         )?;
@@ -1225,7 +1242,7 @@ impl Library {
         let prefix = format!("{}{}%", root_path, std::path::MAIN_SEPARATOR);
         let mut stmt = conn.prepare(
             "SELECT p.id FROM photos p JOIN folders f ON f.id = p.folder_id
-             WHERE p.scan_state <> 2 AND p.missing = 0 AND (f.path = ?1 OR f.path LIKE ?2)
+             WHERE p.media_type = 0 AND p.scan_state <> 2 AND p.missing = 0 AND (f.path = ?1 OR f.path LIKE ?2)
              ORDER BY f.path ASC, p.filename ASC",
         )?;
         let rows = stmt.query_map(params![root_path, prefix], |r| r.get::<_, i64>(0))?;
@@ -1247,7 +1264,7 @@ impl Library {
         let conn = self.lock();
         let placeholders = folder_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT id FROM photos WHERE scan_state <> 2 AND missing = 0 AND folder_id IN ({placeholders})
+            "SELECT id FROM photos WHERE media_type = 0 AND scan_state <> 2 AND missing = 0 AND folder_id IN ({placeholders})
              ORDER BY folder_id ASC, filename ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1344,7 +1361,7 @@ impl Library {
         let mut stmt = conn.prepare(
             "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at,
                     p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status,
-                    p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan,
+                    p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type,
                     f.id, f.path, f.name, f.mtime, f.year
              FROM photos p JOIN folders f ON f.id = p.folder_id
              WHERE p.missing = 0 AND p.added_at >= ?1
@@ -1353,11 +1370,11 @@ impl Library {
         let rows = stmt.query_map(params![age_threshold], |r| {
             let photo = map_photo(r)?;
             let folder = Folder {
-                id: r.get(18)?,
-                path: r.get(19)?,
-                name: r.get(20)?,
-                mtime: r.get(21)?,
-                year: r.get(22)?,
+                id: r.get(19)?,
+                path: r.get(20)?,
+                name: r.get(21)?,
+                mtime: r.get(22)?,
+                year: r.get(23)?,
             };
             Ok((photo, folder))
         })?;
@@ -1487,7 +1504,7 @@ impl Library {
     pub fn photos_in_folder(&self, folder_id: i64) -> Result<Vec<Photo>> {
         let conn = self.read_lock();
         let mut stmt = conn.prepare(
-            "SELECT id, folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan
+            "SELECT id, folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type
              FROM photos WHERE folder_id = ?1 ORDER BY taken_at ASC, filename ASC",
         )?;
         let rows = stmt.query_map(params![folder_id], map_photo)?;
@@ -1507,7 +1524,7 @@ impl Library {
         };
         let conn = self.read_lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan
+            "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type
              FROM photos p JOIN folders f ON f.id = p.folder_id
              WHERE (f.path = ?1 OR instr(f.path, ?2) = 1) AND p.missing = 0{filter}
              ORDER BY p.taken_at ASC, p.filename ASC"
@@ -1521,7 +1538,7 @@ impl Library {
         let conn = self.lock();
         let p = conn
             .query_row(
-                "SELECT id, folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan
+                "SELECT id, folder_id, path, filename, size, mod_time, taken_at, width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type
                  FROM photos WHERE id = ?1",
                 params![id],
                 map_photo,
@@ -1743,6 +1760,7 @@ fn descendant_prefix(dir: &str) -> String {
 /// Map a photo row (16 columns, in schema order) to a `Photo`.
 pub(super) fn map_photo(r: &rusqlite::Row) -> rusqlite::Result<Photo> {
     Ok(Photo {
+        is_video: r.get(18)?,
         id: r.get(0)?,
         folder_id: r.get(1)?,
         path: r.get(2)?,

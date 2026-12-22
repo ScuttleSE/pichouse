@@ -376,7 +376,7 @@ fn scan_worker(
 
 fn scan_one_photo(lib: &Library, pipeline: &StyleFacePipeline, id: i64) -> bool {
     let p = match lib.photo_by_id(id) {
-        Ok(Some(p)) => p,
+        Ok(Some(p)) if !p.is_video => p,
         _ => return false,
     };
     let (rgb, w, h) = match pichouse::thumb::decode_oriented_rgb(

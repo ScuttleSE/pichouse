@@ -374,7 +374,7 @@ fn new_photo_counts(
 /// Detect and store faces for one photo. Returns whether it succeeded.
 fn scan_one_photo(lib: &Library, pipeline: &FacePipeline, id: i64) -> bool {
     let p = match lib.photo_by_id(id) {
-        Ok(Some(p)) => p,
+        Ok(Some(p)) if !p.is_video => p,
         _ => return false,
     };
     // Detect on the oriented image, capped to 1600 px on the long side.

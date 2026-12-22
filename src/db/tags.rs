@@ -210,7 +210,7 @@ impl Library {
     /// unless `include_done` is true.
     pub fn photos_needing_tags(&self, folder_id: i64, include_done: bool) -> Result<Vec<i64>> {
         let conn = self.lock();
-        let mut sql = String::from("SELECT id FROM photos WHERE 1=1");
+        let mut sql = String::from("SELECT id FROM photos WHERE media_type = 0");
         if folder_id > 0 {
             sql.push_str(" AND folder_id = ?1");
         }

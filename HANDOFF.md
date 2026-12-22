@@ -4,7 +4,9 @@
 
 Start with [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41).
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files.
-The user selected Alhazen and approved a separate video thumbnail database. This handoff contains no implementation of milestone 2.
+The user selected Alhazen and approved a separate video thumbnail database. Issue #18 now has a local implementation.
+The user wants local release builds for tests during development. Keep each test binary under `target/`.
+The next issue is #22. Discuss its implementation before you change files.
 
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
@@ -20,7 +22,7 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 
 ### What works today
 
-- `playback/` contains `pichouse-playback`. The root Pichouse application does not yet depend on it.
+- `playback/` contains `pichouse-playback`. The root application uses its metadata interface with default features disabled.
   `playback/src/lib.rs` defines `Playback`, `Command`, `Status`, `Update`, `Config` and timestamped BGRA `Frame` values.
   Open a player on a worker. `poll()` returns warnings and a frame when due. The engine owns audio, buffering and timing.
 - Keep engine imports inside `playback/src/alhazen.rs` and `playback/src/alhazen/`.
@@ -31,7 +33,7 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 - The user verified seeking on a Radeon RX 7900 XTX. A 4K HEVC MKV played at 24 fps with 2478×1394 output and audio disabled.
   At full resolution with audio, Alhazen switched to `ffmpeg-cli` and maintained 23.9 fps. The player reported four dropped frames.
   These runs used different settings. See [#27](https://git.hemmalab.se/scuttle/pichouse/issues/27) for the measurements.
-- The shared API lacks a metadata probe and a dedicated poster extraction operation. Extend the interface as needed.
+- `playback/src/metadata.rs` uses the system `ffprobe` for metadata. The shared API still needs a poster operation.
   Keep Alhazen types out of the scanner, database, cache and UI. Avoid a second playback engine in Pichouse.
 
 ### Approved video thumbnail design
@@ -50,7 +52,9 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 ### Work order and implementation notes
 
 1. **[#18](https://git.hemmalab.se/scuttle/pichouse/issues/18) — Index local videos and store metadata.**
-   Start here. The proposed schema adds a media type to `photos` with an image default for existing rows.
+   `photos.media_type` uses 0 for images and 1 for videos. `Photo.is_video` exposes this value.
+   `src/db/videos.rs` stores metadata. `src/ui/bg.rs` starts one worker. A missing `ffprobe` leaves the work pending.
+   Videos can have `scan_state = 2` and an empty hash. Do not use an empty hash as a cache key.
    Use a separate `video_metadata` table keyed by photo ID. Store duration, dimensions, rotation, frame rate and codecs when available.
    Keep unknown values distinct from zero. Choose explicit units. Preserve existing IDs, memberships and settings.
    Inspect `src/model.rs`, `src/db/schema.sql`, `src/db/library.rs` (`migrate`, `map_photo`, `photos_content_changed`) and shared query columns.
@@ -85,8 +89,18 @@ Defer custom posters, timeline previews, video AI and video duplicate detection.
 
 ### Open decisions and acceptance checks
 
-- **Unresolved:** Should video discovery default to enabled or disabled? Automatic discovery with a Settings switch was a recommendation.
-  The user approved the cache design. Confirm the scanning default before changing existing profiles.
+- The user approved automatic discovery. Settings → Library Folders has a switch. Disabling discovery preserves indexed videos.
+- Local tests passed for migration, mixed folders, video-only folders, replacement, return, corrupt files and metadata reuse.
+  The GUI and NAS still need tests on the user machine.
+  To repeat the clip tests, use a temporary folder. Set `PICHOUSE_VIDEO_TEST_DIR` to its absolute path.
+  Run these commands in that folder:
+
+      ffmpeg -f lavfi -i color=size=64x96:rate=24 -t 0.25 -c:v mpeg4 metadata-test.mp4
+      ffmpeg -display_rotation:v:0 90 -i metadata-test.mp4 -c copy metadata-rotated.mp4
+      ffmpeg -f lavfi -i color=size=96x64:rate=25 -f lavfi -i anullsrc -t 0.5 -c:v mpeg4 -c:a aac metadata-test.mkv
+
+  Run `cargo test --release --lib db::videos -- --include-ignored` from the repository.
+  Run `cargo test --release --manifest-path playback/Cargo.toml -- --include-ignored` there too.
 - Verify build dependencies before adding the playback dependency to the root crate. The standalone Linux build needs NASM and ALSA development files.
   The previous build used a temporary NASM installation. Check the local machine and CI runner separately.
 - Use temporary profiles and database copies. Test migration twice, unchanged directories, mixed folders, missing files, replacement and return.

@@ -251,7 +251,7 @@ impl Library {
             "{ALBUM_KIND_CTE} \
              SELECT p.id FROM photos p \
              LEFT JOIN {scan} fs ON fs.photo_id = p.id \
-             WHERE p.scan_state = 2 AND p.missing = 0 \
+             WHERE p.media_type = 0 AND p.scan_state = 2 AND p.missing = 0 \
                AND (fs.state IS NULL OR fs.state <> 2) \
                AND p.folder_id {op} ({ART_FOLDERS_SQL}) \
              ORDER BY p.added_at DESC LIMIT ?1"
@@ -350,7 +350,7 @@ impl Library {
         let mut stmt = conn.prepare(
             "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, \
                     p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, \
-                    p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan \
+                    p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type \
              FROM photos p \
              JOIN album_folders af ON af.folder_id = p.folder_id \
              WHERE af.album_id = ?1 AND p.missing = 0 \
@@ -372,7 +372,7 @@ impl Library {
              ) \
              SELECT DISTINCT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, \
                     p.taken_at, p.width, p.height, p.hash, p.thumb_ready, p.orientation, \
-                    p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan \
+                    p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type \
              FROM photos p \
              JOIN album_folders af ON af.folder_id = p.folder_id \
              WHERE af.album_id IN (SELECT id FROM tree) AND p.missing = 0 \

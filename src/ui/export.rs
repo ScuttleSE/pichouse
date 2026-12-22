@@ -48,7 +48,7 @@ pub fn export_photos(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let photos: Vec<Photo> = photos.into_iter().filter(|p| p.id != 0).collect();
+    let photos: Vec<Photo> = photos.into_iter().filter(|p| p.id != 0 && !p.is_video).collect();
     if photos.is_empty() {
         return;
     }

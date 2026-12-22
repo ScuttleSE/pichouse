@@ -27,9 +27,10 @@ pub struct Folder {
     pub year: i32,
 }
 
-/// A single image file recorded in the library.
+/// A local media file or a remote photo.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Photo {
+    pub is_video: bool,
     pub id: i64,
     pub folder_id: i64,
     pub path: String,

@@ -22,6 +22,12 @@ pub fn is_image(name: &str) -> bool {
     }
 }
 
+pub fn is_video(name: &str) -> bool {
+    Path::new(name).extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv")
+    })
+}
+
 /// Wall-clock milliseconds since the Unix epoch.
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -61,6 +67,7 @@ fn wait_while_paused(
 /// Records photos from library folders into the library database.
 pub struct Scanner<'a> {
     lib: &'a Library,
+    videos: bool,
 }
 
 /// Rolling diagnostic counters for the Phase 1 walk. The walk is metadata-bound
@@ -136,7 +143,7 @@ impl ScanMetrics {
 impl<'a> Scanner<'a> {
     /// Create a scanner backed by the given library.
     pub fn new(lib: &'a Library) -> Scanner<'a> {
-        Scanner { lib }
+        Scanner { lib, videos: lib.discover_videos() }
     }
 
     /// Walk `root` recursively, recording folders and photo *structure* only
@@ -248,7 +255,7 @@ impl<'a> Scanner<'a> {
             };
             if file_type.is_dir() {
                 subdirs.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(is_image) {
+            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_image(n) || (self.videos && file_type.is_file() && is_video(n))) {
                 // Capture the metadata now, from the `DirEntry` the directory
                 // listing just returned, instead of a later fresh
                 // `std::fs::metadata(path)` call. On a network mount (NFS with
@@ -378,6 +385,7 @@ impl<'a> Scanner<'a> {
 /// see the comment where `files` is built in `scan_dir`).
 fn structure_photo(folder_id: i64, path: &Path, meta: &std::fs::Metadata) -> Photo {
     Photo {
+        is_video: path.to_str().is_some_and(is_video),
         folder_id,
         path: path.to_string_lossy().into_owned(),
         filename: path

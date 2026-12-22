@@ -106,6 +106,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
                 let ok = this.update(cx, |this, cx| {
+                    this.bg.read(cx).probe_videos();
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
                     this.grid.update(cx, |g, cx| g.reload(cx));
                 });
@@ -291,7 +292,9 @@ impl Root {
             }),
             cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, window, cx| match ev {
                 GridEvent::Open(list, ix) => {
-                    let (list, ix) = (list.clone(), *ix);
+                    if list.get(*ix).is_none_or(|p| p.is_video) { return; }
+                    let ix = list[..*ix].iter().filter(|p| !p.is_video).count();
+                    let list = list.iter().filter(|p| !p.is_video).cloned().collect();
                     this.viewer.update(cx, |v, cx| v.open(list, ix, window, cx));
                     this.viewer_open = true;
                     let f = this.viewer.read(cx).focus.clone();
@@ -357,7 +360,9 @@ impl Root {
             }),
             cx.subscribe_in(&newfiles, window, |this, _, ev: &NewFilesEvent, window, cx| match ev {
                 NewFilesEvent::Open(list, ix) => {
-                    let (list, ix) = (list.clone(), *ix);
+                    if list.get(*ix).is_none_or(|p| p.is_video) { return; }
+                    let ix = list[..*ix].iter().filter(|p| !p.is_video).count();
+                    let list = list.iter().filter(|p| !p.is_video).cloned().collect();
                     this.viewer.update(cx, |v, cx| v.open(list, ix, window, cx));
                     this.viewer_open = true;
                     let f = this.viewer.read(cx).focus.clone();
@@ -514,7 +519,8 @@ impl Root {
     fn play_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let g = self.grid.read(cx);
         let sel = g.selected_photos();
-        let list = if sel.len() > 1 { sel } else { g.visible_photos() };
+        let mut list = if sel.len() > 1 { sel } else { g.visible_photos() };
+        list.retain(|p| !p.is_video);
         if list.is_empty() {
             self.message = "Nothing to play. Open a folder or album first.".into();
             cx.notify();

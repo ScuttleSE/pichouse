@@ -57,7 +57,15 @@ CREATE TABLE IF NOT EXISTS photos (
     -- 1 when the user marks this photo unimportant. A skipped photo is excluded
     -- from every future face scan (human faces and stylised faces). Setting this
     -- also removes the photo from all face groups.
-    skip_face_scan INTEGER NOT NULL DEFAULT 0
+    skip_face_scan INTEGER NOT NULL DEFAULT 0,
+    media_type INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS video_metadata (
+    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    duration_ms INTEGER, width INTEGER, height INTEGER, rotation_cw INTEGER,
+    fps REAL, video_codec TEXT, audio_codec TEXT,
+    failed INTEGER NOT NULL DEFAULT 0
 );
 
 -- Folder lookups. scan_state lets the "folder needs enrichment" check

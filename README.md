@@ -389,6 +389,15 @@ driver and a Wayland or X11 session.
     cargo build
     cargo run
 
+## Local video discovery
+
+Pichouse indexes MP4 and MKV files by default. To disable discovery, clear **Settings → Library Folders → Discover MP4 and MKV videos**.
+Pichouse keeps the videos that it already indexed. When you enable discovery again, Pichouse checks existing folders for videos.
+
+Install `ffprobe` from the Debian `ffmpeg` package for video metadata. A background worker reads the metadata into `library.db`.
+If `ffprobe` is unavailable, Pichouse still lists the files. Restart Pichouse after you install `ffprobe`.
+This version does not display video thumbnails or play videos in the library.
+
 ## Alhazen playback test
 
 We selected Alhazen 0.9.1 for playback, audio, seeking and synchronization. The standalone `alhazen-test` program uses the `pichouse-playback` library in `playback/`.

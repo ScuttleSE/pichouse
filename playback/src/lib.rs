@@ -1,5 +1,7 @@
 //! Playback interface for local video. The client owns the window and rendering.
 use anyhow::Result;
+mod metadata;
+pub use metadata::{probe, VideoMetadata};
 use std::{sync::Arc, time::Duration};
 
 #[cfg(feature = "alhazen")]

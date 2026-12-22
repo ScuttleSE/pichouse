@@ -240,6 +240,7 @@ impl AiTagger {
 
     /// Tag one photo in the background (the per-photo "Tag now").
     pub fn tag_photo(&mut self, photo: Photo, cx: &mut Context<Self>) {
+        if photo.is_video { return; }
         let Some(cfg) = self.config(cx) else { return };
         Self::say(cx, &format!("Tagging {}…", photo.filename));
         let lib = self.shared.lib.clone();
@@ -276,6 +277,7 @@ fn tag_one_photo(
         _ => return false,
     };
     let _ = lib.set_ai_status(id, AiStatus::Queued);
+    if p.is_video { return false; }
     let img = match thumb::encode_for_ai(std::path::Path::new(&p.path), p.orientation, cfg.max_side)
     {
         Ok(b) => b,

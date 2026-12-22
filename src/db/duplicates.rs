@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const PHOTO_COLS: &str = "id, folder_id, path, filename, size, mod_time, taken_at, \
-     width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan";
+     width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type";
 
 impl Library {
     /// Load the non-missing photos in a set of folders, ready for the duplicate
@@ -32,7 +32,7 @@ impl Library {
             .join(",");
         let sql = format!(
             "SELECT {PHOTO_COLS} FROM photos \
-             WHERE missing = 0 AND folder_id IN ({placeholders}) \
+             WHERE media_type = 0 AND missing = 0 AND folder_id IN ({placeholders}) \
              ORDER BY id ASC"
         );
         let conn = self.lock();

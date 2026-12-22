@@ -202,6 +202,7 @@ impl EditPanel {
 
     /// Bind the panel to a photo. The same photo again does nothing.
     pub fn set_photo(&mut self, photo: Option<Photo>, _window: &mut Window, cx: &mut Context<Self>) {
+        let photo = photo.filter(|p| !p.is_video);
         match (&self.photo, &photo) {
             (Some(a), Some(b)) if a.id == b.id && a.path == b.path => return,
             (None, None) => return,

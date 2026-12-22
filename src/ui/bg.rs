@@ -22,6 +22,7 @@ const NICE_SLEEP_MS: u64 = 40;
 const PERIODIC: Duration = Duration::from_secs(15 * 60);
 
 enum Msg {
+    VideosChanged,
     Progress { done: usize, total: usize },
     FolderDone(i64),
     EnrichFinished,
@@ -37,6 +38,7 @@ pub enum BgEvent {
 }
 
 pub struct Background {
+    videos: std::sync::mpsc::SyncSender<()>,
     shared: Arc<Shared>,
     tx: async_channel::Sender<Msg>,
     queue: Arc<Mutex<VecDeque<i64>>>,
@@ -72,7 +74,20 @@ impl Background {
                 break;
             }
         });
+        let (videos, work) = std::sync::mpsc::sync_channel(1);
+        let lib = shared.lib.clone();
+        let events = tx.clone();
+        std::thread::spawn(move || {
+            while work.recv().is_ok() {
+                match lib.probe_videos() {
+                    Ok(0) => (),
+                    Ok(_) => { let _ = events.send_blocking(Msg::VideosChanged); }
+                    Err(e) => log::warn!("Video metadata: {e}"),
+                }
+            }
+        });
         Background {
+            videos,
             shared,
             tx,
             queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -85,8 +100,13 @@ impl Background {
         }
     }
 
+    pub fn probe_videos(&self) {
+        let _ = self.videos.try_send(());
+    }
+
     fn handle(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
+            Msg::VideosChanged => cx.emit(BgEvent::PhotosChanged),
             Msg::Progress { done, total } => {
                 self.since_refresh += 1;
                 if self.since_refresh >= REFRESH_EVERY {
@@ -125,6 +145,7 @@ impl Background {
                     cx.emit(BgEvent::Status("Library scan cancelled.".into()));
                     return;
                 }
+                self.probe_videos();
                 if !report.updated.is_empty() {
                     self.append(report.updated.clone());
                 }
@@ -310,7 +331,7 @@ fn enrich_one(lib: &Library, gen: &Generator, id: i64) -> i64 {
         Ok(Some(p)) => p,
         _ => return 0,
     };
-    if p.scan_state != PhotoScanState::Structured {
+    if p.is_video || p.scan_state != PhotoScanState::Structured {
         return p.folder_id;
     }
     let _ = lib.set_photo_scan_state(id, PhotoScanState::Enriching);

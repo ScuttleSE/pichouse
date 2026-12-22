@@ -248,7 +248,7 @@ impl NewFilesView {
                     let id = self.photos[i].id;
                     self.keep.insert(id);
                     self.thumbs.touch(id);
-                    if self.thumbs.needs(id) {
+                    if !self.photos[i].is_video && self.thumbs.needs(id) {
                         let r = self.request(i);
                         self.acc.push(r);
                     }

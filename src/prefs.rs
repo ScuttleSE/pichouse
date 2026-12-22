@@ -23,6 +23,7 @@ pub const KEY_LAST_LIB_DIR: &str = "ui.last_lib_dir";
 /// When "1", scan a folder into the library right after it is added. When "0",
 /// add the folder to the DB only. Default "1".
 pub const KEY_AUTOSCAN_ON_ADD: &str = "ui.autoscan_on_add";
+pub const KEY_DISCOVER_VIDEOS: &str = "library.discover_videos";
 /// Deprecated. Enrichment no longer runs automatically, so this setting has no
 /// effect. Kept only so an old stored value does not error. Enrichment now
 /// follows the viewport, or the user runs Tools > Generate Thumbnails.

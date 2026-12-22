@@ -31,7 +31,7 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
     let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
     let mut menu = menu;
 
-    if n == 1 {
+    if n == 1 && !photos[0].is_video {
         let p = photos[0].clone();
         let gw = grid.clone();
         menu = menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
@@ -48,6 +48,8 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
                 g.update(cx, |g, cx| copy_image(g, p.clone(), true, cx));
             }
         }));
+    }
+    if n == 1 {
         let folder_id = photos[0].folder_id;
         let gw = grid.clone();
         menu = menu.item(PopupMenuItem::new("Show source folder").on_click(move |_, _, cx| {
@@ -57,9 +59,11 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
             }
         }));
     }
-    {
+    let images: Vec<_> = photos.iter().filter(|p| !p.is_video).collect();
+    if !images.is_empty() {
         let gw = grid.clone();
-        let ids = ids.clone();
+        let ids: Vec<_> = images.iter().map(|p| p.id).collect();
+        let n = images.len();
         let label = if n == 1 { "Rotate 90°".to_string() } else { format!("Rotate {n} photos 90°") };
         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
             if let Some(g) = gw.upgrade() {
@@ -67,17 +71,19 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
             }
         }));
     }
-    {
+    if !images.is_empty() {
         let shared = g.read(cx).shared.clone();
-        let photos = photos.clone();
+        let n = images.len();
+        let photos: Vec<_> = images.iter().copied().cloned().collect();
         let label = if n == 1 { "Export…".to_string() } else { format!("Export {n} photos…") };
         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
             crate::export::export_photos(shared.clone(), photos.clone(), window, cx);
         }));
     }
 
-    {
+    if !images.is_empty() {
         let shared = g.read(cx).shared.clone();
+        let ids: Vec<_> = images.iter().map(|p| p.id).collect();
         menu = crate::gridmenu_faces::append(&grid, shared.clone(), ids.clone(), source.clone(), menu);
         if crate::ptrjobs::available(&shared.lib) {
             let gw = grid.clone();

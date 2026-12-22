@@ -16,6 +16,7 @@ pub struct FoldersPane {
     pending: Option<usize>,
     confirm_remove: bool,
     autoscan: bool,
+    videos: bool,
 }
 
 impl EventEmitter<SettingsEvent> for FoldersPane {}
@@ -23,6 +24,7 @@ impl EventEmitter<SettingsEvent> for FoldersPane {}
 impl FoldersPane {
     pub fn new(shared: Arc<Shared>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut pane = FoldersPane {
+            videos: shared.lib.discover_videos(),
             autoscan: s::get_bool(&shared, prefs::KEY_AUTOSCAN_ON_ADD, true),
             shared,
             folders: Vec::new(),
@@ -226,6 +228,25 @@ impl Render for FoldersPane {
                         cx.listener(|this, _, _, cx| this.remove_selected(cx)),
                     )),
             )
+            .child(s::checkbox(
+                "videos", "Discover MP4 and MKV videos", self.videos,
+                cx.listener(|this, v: &bool, _, cx| {
+                    let lib = this.shared.lib.clone();
+                    let enabled = *v;
+                    let bg = cx.background_executor().clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = bg.spawn(async move { lib.set_discover_videos(enabled) }).await;
+                        let _ = this.update(cx, |this, cx| match result {
+                            Ok(()) => {
+                                this.videos = enabled;
+                                cx.emit(SettingsEvent::LibraryChanged);
+                                cx.notify();
+                            }
+                            Err(e) => cx.emit(SettingsEvent::Status(e.to_string())),
+                        });
+                    }).detach();
+                }),
+            ))
             .child(s::checkbox(
                 "autoscan",
                 "Scan folders immediately after adding",

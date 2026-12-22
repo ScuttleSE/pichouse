@@ -26,7 +26,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::db::Library;
 use crate::model::{Folder, IndexRow};
-use crate::scan::is_image;
+use crate::scan::{is_image, is_video};
 
 /// A summary of what a reconciliation changed. `added` photo ids are the ones
 /// that now need Phase 2 enrichment.
@@ -141,6 +141,7 @@ pub struct ReconcilePlan {
 /// A new image file to insert. `dir` is its parent directory path, used to
 /// resolve the folder id inside the apply transaction.
 pub struct PhotoInsert {
+    pub is_video: bool,
     pub dir: String,
     pub path: String,
     pub filename: String,
@@ -177,7 +178,7 @@ struct DbSnapshot {
 impl DbSnapshot {
     /// Read the folder rows. Read the photo index only for the folder paths
     /// that `need` accepts. Each read takes the lock briefly.
-    fn read(lib: &Library, need: impl Fn(&str) -> bool) -> DbSnapshot {
+    fn read(lib: &Library, videos: bool, need: impl Fn(&str) -> bool) -> DbSnapshot {
         let mut folder_id_by_path = HashMap::new();
         let mut ids = Vec::new();
         for f in lib.folders().unwrap_or_default() {
@@ -187,6 +188,11 @@ impl DbSnapshot {
             folder_id_by_path.insert(f.path, f.id);
         }
         let mut index_by_folder = lib.photo_index_for_folders(&ids).unwrap_or_default();
+        if !videos {
+            for index in index_by_folder.values_mut() {
+                index.retain(|path, _| !is_video(path));
+            }
+        }
         for id in ids {
             index_by_folder.entry(id).or_default();
         }
@@ -209,6 +215,7 @@ const MTIME_SLACK_NS: i64 = 2_000_000_000;
 
 /// The state of one recursive walk over all roots.
 struct Walk<'a> {
+    videos: bool,
     /// The `scan_dirs` rows from the last walk: path -> mtime in ns.
     known: &'a HashMap<String, i64>,
     /// Parent path -> child paths, built from `known`.
@@ -242,6 +249,7 @@ impl<'a> Walk<'a> {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         Walk {
+            videos: false,
             known,
             children,
             full,
@@ -302,7 +310,7 @@ impl<'a> Walk<'a> {
             if ft.is_dir() {
                 self.walk(&path);
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if is_image(name) {
+                if is_image(name) || (self.videos && ft.is_file() && is_video(name)) {
                     progress::FILES.fetch_add(1, Ordering::Relaxed);
                     self.by_dir.entry(dir.to_path_buf()).or_default().push(path);
                 }
@@ -348,6 +356,7 @@ pub fn reconcile_all_with(lib: &Library, cancel: &Arc<AtomicBool>, full: bool) -
     // 1. Walk every root. No DB lock.
     progress::PHASE.store(progress::WALK, Ordering::Relaxed);
     let mut walk = Walk::new(&known, full, cancel);
+    walk.videos = lib.discover_videos();
     for root in &roots {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -375,7 +384,7 @@ pub fn reconcile_all_with(lib: &Library, cancel: &Arc<AtomicBool>, full: bool) -
     progress::PHASE.store(progress::SNAPSHOT, Ordering::Relaxed);
     let snap_start = Instant::now();
     let root_paths: Vec<&str> = roots.iter().map(|r| r.path.as_str()).collect();
-    let snapshot = DbSnapshot::read(lib, |p| {
+    let snapshot = DbSnapshot::read(lib, walk.videos, |p| {
         walk.by_dir.contains_key(Path::new(p))
             || (!walk.is_live(p) && root_paths.iter().any(|r| under_root(p, r)))
     });
@@ -490,7 +499,7 @@ fn plan_dir(
                     plan.reappeared.push(row.id);
                     report.reappeared += 1;
                     changes += 1;
-                } else if !full {
+                } else if !full && !is_video(&path_str) {
                     // Present and known. Do not stat it. The walk found it.
                     continue;
                 }
@@ -536,6 +545,7 @@ fn plan_dir(
             report.moved += 1;
         } else {
             plan.photo_inserts.push(PhotoInsert {
+                is_video: is_video(&name),
                 dir: dir_str.clone(),
                 path: path_str,
                 filename: name,
@@ -607,7 +617,7 @@ fn dir_has_images(dir: &Path) -> bool {
                 if path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(is_image)
+                    .map(|name| is_image(name) || is_video(name))
                     .unwrap_or(false)
                 {
                     return true;
@@ -626,6 +636,7 @@ fn take_move_candidate(
     size: i64,
     path: &str,
 ) -> Option<i64> {
+    if is_video(path) { return None; }
     let rows = missing_by_size.get_mut(&size)?;
     if rows.is_empty() {
         return None;
@@ -702,6 +713,7 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 /// inotify fast-path to react to a change in one folder without walking the
 /// whole tree. Returns the photo ids that now need enrichment.
 pub fn reconcile_one_dir(lib: &Library, dir: &Path) -> Report {
+    let videos = lib.discover_videos();
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -709,7 +721,7 @@ pub fn reconcile_one_dir(lib: &Library, dir: &Path) -> Report {
             let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
             if is_file {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if is_image(name) {
+                    if is_image(name) || (videos && is_video(name)) {
                         files.push(path);
                     }
                 }
@@ -718,7 +730,7 @@ pub fn reconcile_one_dir(lib: &Library, dir: &Path) -> Report {
     }
     // Build a one-directory plan against a fresh snapshot, then apply it.
     let dir_key = dir.to_string_lossy().into_owned();
-    let snapshot = DbSnapshot::read(lib, |p| p == dir_key);
+    let snapshot = DbSnapshot::read(lib, videos, |p| p == dir_key);
     let mut plan = ReconcilePlan::default();
     let mut report = Report::default();
     plan_dir(&snapshot, dir, &files, false, &mut plan, &mut report);

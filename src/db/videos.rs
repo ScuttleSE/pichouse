@@ -1,0 +1,240 @@
+use super::{Library, Result};
+use crate::prefs::KEY_DISCOVER_VIDEOS;
+use pichouse_playback::VideoMetadata;
+use rusqlite::{params, OptionalExtension};
+
+impl Library {
+    pub fn discover_videos(&self) -> bool {
+        self.get_setting(KEY_DISCOVER_VIDEOS, "1")
+            .is_ok_and(|v| v == "1")
+    }
+
+    pub fn set_discover_videos(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
+            params![KEY_DISCOVER_VIDEOS, if enabled { "1" } else { "0" }],
+        )?;
+        if enabled {
+            tx.execute_batch("DELETE FROM scan_dirs; DELETE FROM scan_state;")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Use one worker per profile. Release the database lock before each probe.
+    pub fn probe_videos(&self) -> Result<usize> {
+        let mut count = 0;
+        while self.discover_videos() {
+            let next = self
+                .read_lock()
+                .query_row(
+                    "SELECT id,path,size,mod_time FROM photos INDEXED BY pending_video
+                 WHERE media_type = 1 AND missing = 0 AND scan_state = 0 ORDER BY id LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, path, size, mtime)) = next else {
+                break;
+            };
+            let result = pichouse_playback::probe(path.as_ref());
+            if let Err(e) = &result {
+                if e.downcast_ref::<std::io::Error>().is_some() {
+                    log::warn!("Video metadata: {e:#}");
+                    break;
+                }
+                log::debug!("Video {id}: {e}");
+            }
+            let failed = result.is_err();
+            let m: VideoMetadata = result.unwrap_or_default();
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            if tx.execute(
+                "UPDATE photos SET scan_state=2,width=?1,height=?2 WHERE id=?3 AND path=?4
+                    AND size=?5 AND mod_time=?6 AND media_type=1 AND missing=0 AND scan_state=0",
+                params![
+                    m.width.unwrap_or_default(),
+                    m.height.unwrap_or_default(),
+                    id,
+                    path,
+                    size,
+                    mtime
+                ],
+            )? == 0
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO video_metadata
+                (photo_id,duration_ms,width,height,rotation_cw,fps,video_codec,audio_codec,failed)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    id,
+                    m.duration_ms,
+                    m.width,
+                    m.height,
+                    m.rotation_cw,
+                    m.fps,
+                    m.video_codec,
+                    m.audio_codec,
+                    failed
+                ],
+            )?;
+            tx.commit()?;
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reconcile::{reconcile_all, reconcile_one_dir};
+    use std::{
+        fs,
+        sync::{atomic::AtomicBool, Arc},
+    };
+
+    #[test]
+    #[ignore = "Requires ffprobe and the two test clips"]
+    fn probe_once_per_file_version() {
+        let source = std::path::PathBuf::from(std::env::var_os("PICHOUSE_VIDEO_TEST_DIR").unwrap());
+        let base = std::env::temp_dir().join(format!("pichouse-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("videos");
+        fs::create_dir_all(&root).unwrap();
+        let clip = root.join("a.mp4");
+        fs::copy(source.join("metadata-rotated.mp4"), &clip).unwrap();
+        fs::write(root.join("bad.mkv"), b"broken").unwrap();
+        let lib = Library::open_at(base.join("library.db")).unwrap();
+        let scanner = crate::scan::Scanner::new(&lib);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let n = scanner
+            .scan_folder(&root, &cancel, &Default::default(), |_, _| {}, |_, _| {})
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(lib.probe_videos().unwrap(), 2);
+        assert_eq!(lib.probe_videos().unwrap(), 0);
+        let read = || {
+            lib.read_lock().query_row("SELECT width, height, rotation_cw, duration_ms FROM video_metadata WHERE failed=0", [],
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?))).unwrap()
+        };
+        assert_eq!(read(), (64, 96, Some(270), 250));
+        assert_eq!(
+            lib.read_lock()
+                .query_row(
+                    "SELECT count(*) FROM video_metadata WHERE failed=1 AND duration_ms IS NULL",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        fs::copy(source.join("metadata-test.mkv"), &clip).unwrap();
+        assert_eq!(reconcile_one_dir(&lib, &root).updated.len(), 1);
+        assert_eq!(lib.probe_videos().unwrap(), 1);
+        assert_eq!(read().0, 96);
+        assert_eq!(lib.probe_videos().unwrap(), 0);
+        drop(lib);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn migrate_twice_and_discover_existing_videos() {
+        let base = std::env::temp_dir().join(format!("pichouse-video-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("mixed");
+        let sub = root.join("videos");
+        fs::create_dir_all(&sub).unwrap();
+        let photo = root.join("a.png");
+        fs::write(&photo, b"photo").unwrap();
+        let clip = root.join("clip.MP4");
+        fs::write(&clip, b"broken").unwrap();
+        fs::write(sub.join("silent.MkV"), b"broken").unwrap();
+        let db = base.join("library.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE video_metadata; ALTER TABLE photos DROP COLUMN media_type;
+            INSERT INTO settings VALUES('example','saved');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders VALUES(1,?1,'mixed',0,0)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO photos(id,folder_id,path,filename,size,mod_time,hash,scan_state) VALUES(42,1,?1,'a.png',5,0,'original',2)",[photo.to_str().unwrap()]).unwrap();
+        conn.execute(
+            "INSERT INTO scan_dirs VALUES(?1,123)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let lib = Library::open_at(&db).unwrap();
+            assert!(lib.scan_dirs().unwrap().is_empty());
+            assert_eq!(lib.get_setting("example", "").unwrap(), "saved");
+            let p = lib.photo_by_id(42).unwrap().unwrap();
+            assert!(!p.is_video);
+            assert_eq!(p.hash, "original");
+        }
+        let lib = Library::open_at(&db).unwrap();
+        lib.add_library_folder(root.to_str().unwrap()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let added = reconcile_all(&lib, &cancel).added;
+        assert_eq!(added.len(), 2);
+        assert!(!reconcile_all(&lib, &cancel).changed());
+        let id = added
+            .into_iter()
+            .find(|id| lib.photo_by_id(*id).unwrap().unwrap().filename == "clip.MP4")
+            .unwrap();
+        let v = lib.photo_by_id(id).unwrap().unwrap();
+        assert!(v.is_video && v.hash.is_empty());
+        assert!(lib.photos_needing_enrichment(None).unwrap().is_empty());
+        assert_eq!(lib.photos_needing_tags(0, true).unwrap(), vec![42]);
+        assert_eq!(lib.photos_in_folders(&[1]).unwrap().len(), 1);
+        lib.lock()
+            .execute_batch("UPDATE photos SET scan_state=2 WHERE media_type=1;")
+            .unwrap();
+        assert_eq!(lib.photos_needing_face_scan(100).unwrap(), vec![42]);
+        assert_eq!(lib.photos_needing_style_face_scan(100).unwrap(), vec![42]);
+        lib.lock()
+            .execute(
+                "INSERT INTO video_metadata(photo_id,duration_ms) VALUES(?1,100)",
+                [id],
+            )
+            .unwrap();
+        lib.set_discover_videos(false).unwrap();
+        fs::remove_file(&clip).unwrap();
+        fs::write(root.join("other.mkv"), b"broken").unwrap();
+        assert!(!reconcile_one_dir(&lib, &root).changed());
+        assert!(!reconcile_all(&lib, &cancel).changed());
+        lib.set_discover_videos(true).unwrap();
+        let r = reconcile_all(&lib, &cancel);
+        assert_eq!((r.missing, r.added.len()), (1, 1));
+        fs::write(&clip, b"changed clip").unwrap();
+        let r = reconcile_one_dir(&lib, &root);
+        assert_eq!(r.reappeared, 1);
+        assert_eq!(r.updated, vec![id]);
+        assert_eq!(
+            lib.lock()
+                .query_row("SELECT count(*) FROM video_metadata", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(lib);
+        fs::remove_dir_all(base).unwrap();
+    }
+}

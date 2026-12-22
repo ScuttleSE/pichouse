@@ -499,7 +499,7 @@ impl Grid {
         let set: HashSet<i64> = ids.iter().copied().collect();
         let mut photos = (*self.photos).clone();
         let mut work = Vec::new();
-        for p in photos.iter_mut().filter(|p| set.contains(&p.id)) {
+        for p in photos.iter_mut().filter(|p| !p.is_video && set.contains(&p.id)) {
             p.orientation = (p.orientation + 90) % 360;
             work.push((p.id, p.orientation, p.hash.clone()));
         }
@@ -664,14 +664,14 @@ impl Grid {
         let mut want = Vec::new();
         for vi in (start..end).chain(end..pre_end).chain((pre_start..start).rev()) {
             let pix = visible[vi];
-            if self.thumbs.needs(self.photos[pix].id) {
+            if !self.photos[pix].is_video && self.thumbs.needs(self.photos[pix].id) {
                 want.push(self.request(pix));
             }
         }
         self.thumbs.set_wanted(want);
         let enrich: Vec<i64> = (start..end)
             .map(|vi| &self.photos[visible[vi]])
-            .filter(|p| p.id > 0 && p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
+            .filter(|p| !p.is_video && p.id > 0 && p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
             .map(|p| p.id)
             .filter(|id| self.enrich_asked.insert(*id))
             .collect();
