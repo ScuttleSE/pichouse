@@ -19,7 +19,8 @@ GTK and merge to `main`.
   (`facesview.rs`, `charactersview.rs`), sidebar People, Characters and
   Ignored sections, face grid sources, dialogs (`people.rs`,
   `characters.rs`), `groupsort.rs`.
-- Phase 4 part 2 is written and builds. The user did not test it yet.
+- Phase 4 part 2 is tested. Phase 4 part 3 (scans, downloads, regroup) is
+  written and builds. The user did not test it yet.
 - The UI is dark. The user wants it to stay dark. `main.rs` sets the
   gpui-component theme to dark.
 

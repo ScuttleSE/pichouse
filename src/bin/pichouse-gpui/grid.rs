@@ -52,6 +52,8 @@ pub enum GridEvent {
     Status(String),
     /// The tags of some photos changed. The root must refresh the properties panel.
     TagsChanged,
+    /// Faces left the ignored state. Regroup them (true means stylised faces).
+    Regroup(bool),
 }
 
 pub struct Grid {

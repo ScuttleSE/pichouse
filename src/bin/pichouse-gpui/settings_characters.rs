@@ -28,6 +28,7 @@ pub struct CharactersPane {
     min_samples: Entity<InputState>,
     min_size: Entity<InputState>,
     confirm_delete: bool,
+    confirm_full: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -104,6 +105,7 @@ impl CharactersPane {
             min_samples,
             min_size,
             confirm_delete: false,
+            confirm_full: false,
             shared,
             _subs: subs,
         }
@@ -162,7 +164,13 @@ impl Render for CharactersPane {
                 id,
                 label,
                 cx.listener(move |_, _, _, cx| {
-                    cx.emit(SettingsEvent::Status(format!("{label}: not yet ported to GPUI")))
+                    use crate::settings::FaceJob;
+                    let job = match id {
+                        "sf-download" => FaceJob::StyleDownload,
+                        "sf-scan" => FaceJob::StyleScan,
+                        _ => FaceJob::StyleRegroup,
+                    };
+                    cx.emit(SettingsEvent::FaceJob(job))
                 }),
             )
         };
@@ -238,7 +246,24 @@ impl Render for CharactersPane {
                     .flex_row()
                     .gap_2()
                     .child(status_btn("sf-regroup", "Regroup now", cx))
-                    .child(status_btn("sf-full", "Full regroup", cx)),
+                    .child(s::button(
+                        "sf-full",
+                        if self.confirm_full {
+                            "Click again to run a full regroup (can take hours)"
+                        } else {
+                            "Full regroup…"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            if !this.confirm_full {
+                                this.confirm_full = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.confirm_full = false;
+                            cx.notify();
+                            cx.emit(SettingsEvent::FaceJob(crate::settings::FaceJob::StyleFullRegroup))
+                        }),
+                    )),
             )
             .child(s::checkbox(
                 "sf-show-ignored",

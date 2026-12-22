@@ -124,7 +124,8 @@ Phase 4: faces and characters.
       `gridmenu_faces.rs`). Untested. Un-ignore does not regroup yet.
 - [x] Face boxes in grid and viewer, scan badges (part 2,
       `faceboxes.rs`). Untested.
-- [ ] Scans, model downloads, regroup (part 3)
+- [x] Scans, model downloads, regroup (part 3, `facescan.rs`,
+      `stylefacescan.rs`). Untested. No auto scan after enrichment yet.
 - [ ] Sidebar menus and drag for person and character groups
 - [ ] Alt-hover preview on face tiles
 - [ ] Face crops load for all tiles in an open section, not only visible ones

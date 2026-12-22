@@ -11,6 +11,8 @@ mod dnd;
 mod editor;
 mod export;
 mod faceboxes;
+mod facescan;
+mod stylefacescan;
 mod grid;
 mod grid_cell;
 mod newfiles;

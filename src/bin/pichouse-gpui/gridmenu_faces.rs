@@ -238,8 +238,9 @@ fn unignore(c: &Ctx, style: bool, cx: &mut App) {
     let lib = &c.shared.lib;
     let r = if style { lib.unignore_style_faces_in_photos(&c.ids) } else { lib.unignore_faces_in_photos(&c.ids) };
     if !c.failed(r, cx) {
-        // TODO(phase 4 part 3): run a regroup here, as the GTK UI does.
-        c.status(format!("Un-ignored the faces in {} photos. Regroup to put them in groups.", c.ids.len()), cx);
+        if let Some(g) = c.grid.upgrade() {
+            g.update(cx, |_, cx| cx.emit(GridEvent::Regroup(style)));
+        }
     }
     c.changed(cx);
 }

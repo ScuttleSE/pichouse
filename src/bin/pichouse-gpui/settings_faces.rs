@@ -182,18 +182,14 @@ impl Render for FacesPane {
                         "face-download",
                         "Download models",
                         cx.listener(|_, _, _, cx| {
-                            cx.emit(SettingsEvent::Status(
-                                "Download models: not yet ported to GPUI".into(),
-                            ))
+                            cx.emit(SettingsEvent::FaceJob(crate::settings::FaceJob::Download))
                         }),
                     ))
                     .child(s::button(
                         "face-scan",
                         "Scan for faces now",
                         cx.listener(|_, _, _, cx| {
-                            cx.emit(SettingsEvent::Status(
-                                "Scan for faces: not yet ported to GPUI".into(),
-                            ))
+                            cx.emit(SettingsEvent::FaceJob(crate::settings::FaceJob::Scan))
                         }),
                     )),
             )
@@ -213,7 +209,7 @@ impl Render for FacesPane {
                 "face-regroup",
                 "Regroup now",
                 cx.listener(|_, _, _, cx| {
-                    cx.emit(SettingsEvent::Status("Regroup now: not yet ported to GPUI".into()))
+                    cx.emit(SettingsEvent::FaceJob(crate::settings::FaceJob::Regroup))
                 }),
             ))
             .child(s::checkbox(

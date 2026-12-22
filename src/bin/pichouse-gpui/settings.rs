@@ -22,6 +22,19 @@ pub enum SettingsEvent {
     LibraryChanged,
     /// Show a message in the main status bar.
     Status(String),
+    /// Start a face or character job. The root runs it.
+    FaceJob(FaceJob),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FaceJob {
+    Download,
+    Scan,
+    Regroup,
+    StyleDownload,
+    StyleScan,
+    StyleRegroup,
+    StyleFullRegroup,
 }
 
 pub struct SettingsWindow {

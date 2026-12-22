@@ -18,6 +18,8 @@ use crate::sidebar::FacesNav;
 use crate::properties::{Properties, PropertiesEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
+use crate::facescan::{FaceScan, FaceScanEvent};
+use crate::stylefacescan::{StyleFaceScan, StyleScanEvent};
 use crate::Shared;
 
 pub const SIDEBAR_W: f32 = 300.0;
@@ -49,6 +51,8 @@ pub struct Root {
     title: String,
     active: usize,
     settings_win: Option<AnyWindowHandle>,
+    face_scan: Entity<FaceScan>,
+    style_scan: Entity<StyleFaceScan>,
     _subs: Vec<Subscription>,
 }
 
@@ -74,7 +78,21 @@ impl Root {
 
         let faces = cx.new(|cx| FacesView::new(shared.clone(), window, cx));
         let chars = cx.new(|cx| CharactersView::new(shared.clone(), window, cx));
+        let face_scan = cx.new(|cx| FaceScan::new(shared.clone(), cx));
+        let style_scan = cx.new(|cx| StyleFaceScan::new(shared.clone(), cx));
         let subs = vec![
+            cx.subscribe(&face_scan, |this, _, ev: &FaceScanEvent, cx| match ev {
+                FaceScanEvent::Status(m) => this.set_message(m.clone(), cx),
+                FaceScanEvent::Refresh | FaceScanEvent::Done => this.faces_changed(cx),
+                FaceScanEvent::NewCounts(c) => {
+                    let c = c.clone();
+                    this.faces.update(cx, |v, cx| v.set_new_counts(c, cx));
+                }
+            }),
+            cx.subscribe(&style_scan, |this, _, ev: &StyleScanEvent, cx| match ev {
+                StyleScanEvent::Status(m) => this.set_message(m.clone(), cx),
+                StyleScanEvent::Refresh | StyleScanEvent::Done => this.faces_changed(cx),
+            }),
             cx.subscribe_in(&faces, window, |this, _, ev: &FacesViewEvent, _, cx| match ev {
                 FacesViewEvent::OpenPerson(id, name) => this.open_face_source(Source::Person(*id), name, false, cx),
                 FacesViewEvent::OpenCluster(id, name) => this.open_face_source(Source::Cluster(*id), name, false, cx),
@@ -194,6 +212,10 @@ impl Root {
                     this.message = m.clone();
                     cx.notify();
                 }
+                GridEvent::Regroup(style) => {
+                    use crate::settings::FaceJob;
+                    this.run_face_job(if *style { FaceJob::StyleRegroup } else { FaceJob::Regroup }, cx);
+                }
                 GridEvent::NeedEnrich(ids) => {
                     let ids = ids.clone();
                     this.bg.update(cx, |b, _| b.enqueue_visible(ids));
@@ -307,6 +329,8 @@ impl Root {
             title: String::new(),
             active,
             settings_win: None,
+            face_scan,
+            style_scan,
             _subs: subs,
         }
     }
@@ -449,7 +473,37 @@ impl Root {
                 self.message = m.clone();
                 cx.notify();
             }
+            SettingsEvent::FaceJob(job) => self.run_face_job(*job, cx),
         }
+    }
+
+    pub fn run_face_job(&mut self, job: crate::settings::FaceJob, cx: &mut Context<Self>) {
+        use crate::settings::FaceJob;
+        log::debug!("root: face job {job:?}");
+        match job {
+            FaceJob::Download => self.face_scan.update(cx, |s, cx| s.download_models(cx)),
+            FaceJob::Scan => self.face_scan.update(cx, |s, cx| s.scan(false, cx)),
+            FaceJob::Regroup => self.face_scan.update(cx, |s, cx| s.regroup(cx)),
+            FaceJob::StyleDownload => self.style_scan.update(cx, |s, cx| s.download_models(cx)),
+            FaceJob::StyleScan => self.style_scan.update(cx, |s, cx| s.scan(false, cx)),
+            FaceJob::StyleRegroup => self.style_scan.update(cx, |s, cx| s.regroup(cx)),
+            FaceJob::StyleFullRegroup => self.style_scan.update(cx, |s, cx| s.full_regroup(cx)),
+        }
+        cx.notify();
+    }
+
+    fn set_message(&mut self, m: String, cx: &mut Context<Self>) {
+        self.message = m;
+        cx.notify();
+    }
+
+    /// Faces changed in a scan or a regroup. Reload all views that show faces.
+    fn faces_changed(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |s, cx| s.reload(cx));
+        self.grid.update(cx, |g, cx| g.reload(cx));
+        self.faces.update(cx, |v, cx| v.refresh(cx));
+        self.chars.update(cx, |v, cx| v.refresh(cx));
+        cx.notify();
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -516,7 +570,8 @@ impl Root {
             .child(div().w(px(260.0)).child(Input::new(&self.search).cleanable(true)))
     }
 
-    fn status(&self, cx: &App) -> impl IntoElement {
+    fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scanning = self.face_scan.read(cx).is_running() || self.style_scan.read(cx).is_running();
         let g = self.grid.read(cx);
         let text = if g.is_loading() {
             "Loading…".to_string()
@@ -542,6 +597,24 @@ impl Root {
             .border_color(rgb(0x303036))
             .child(div().flex_1().child(text))
             .child(self.message.clone())
+            .when(scanning, |d| {
+                d.child(
+                    div()
+                        .id("scan-cancel")
+                        .ml_2()
+                        .px_2()
+                        .rounded_sm()
+                        .bg(rgb(0x2c2c33))
+                        .hover(|d| d.bg(rgb(0x3a3a44)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.face_scan.update(cx, |s, _| s.cancel());
+                            this.style_scan.update(cx, |s, _| s.cancel());
+                            this.set_message("Cancelling…".into(), cx);
+                        }))
+                        .child("Cancel"),
+                )
+            })
     }
 }
 
