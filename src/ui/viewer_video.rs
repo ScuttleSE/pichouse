@@ -10,15 +10,26 @@ use pichouse_playback::{Command, Config, Frame, Playback, State};
 use std::{
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+mod controls;
+use controls::{Controls, Pending, Progress};
+pub use controls::{Fullscreen, Sound};
 
 type Size = (u32, u32);
 type Viewport = Arc<Mutex<Option<Size>>>;
 type Image = Arc<RenderImage>;
-type Output = Result<Image, String>;
+type Output = Result<Presentation, String>;
+
+struct Presentation {
+    generation: u64,
+    image: Option<Image>,
+    progress: Progress,
+}
 
 struct Request {
+    pending: Arc<Mutex<Pending>>,
     key: Key,
     viewport: Viewport,
     frames: Sender<Output>,
@@ -89,9 +100,17 @@ impl Request {
         if self.frames.is_closed() {
             return Ok(());
         }
-        player.command(Command::Play);
-        let mut displayed = false;
+        let mut generation = 0;
+        let mut image = None;
+        let mut last_state = State::Loading;
+        let mut last_update = Instant::now();
+        let mut last_audio = false;
         while !self.frames.is_closed() {
+            let commands = std::mem::take(&mut *self.pending.lock().unwrap());
+            if let Some((id, _)) = commands.apply(player) {
+                generation = id;
+                image = None;
+            }
             let current = self.size(rotation);
             if size != current {
                 size = current;
@@ -101,21 +120,51 @@ impl Request {
             for warning in update.warnings {
                 log::warn!("Video {}: {warning}", self.key.id);
             }
+            let new_frame = update.frame.is_some();
             if let Some(frame) = update.frame {
                 if self.frames.is_closed() {
                     break;
                 }
-                let image = prepare(&frame, rotation)?;
-                if self.frames.force_send(Ok(image)).is_err() {
+                image = Some(prepare(&frame, rotation)?);
+            }
+            let status = player.status();
+            if status.state == State::Failed
+                || (status.state == State::Ended && image.is_none() && generation == 0)
+            {
+                return Err("Video playback failed".into());
+            }
+            if new_frame
+                || status.state != last_state
+                || status.audio_active != last_audio
+                || (status.state == State::Playing
+                    && last_update.elapsed() >= Duration::from_millis(250))
+            {
+                last_state = status.state;
+                last_audio = status.audio_active;
+                last_update = Instant::now();
+                let progress = Progress {
+                    state: status.state,
+                    position: if status.state == State::Ended {
+                        status.duration.unwrap_or(status.position)
+                    } else {
+                        status.position
+                    },
+                    duration: status.duration,
+                    seekable: status.seekable,
+                    audio: status.audio_active,
+                };
+                let message = Presentation {
+                    generation,
+                    image: image.clone(),
+                    progress,
+                };
+                if self.frames.force_send(Ok(message)).is_err() {
                     break;
                 }
-                displayed = true;
             }
-            match player.status().state {
-                State::Ended if displayed => break,
-                State::Ended | State::Failed => return Err("Video playback failed".into()),
-                _ => thread::sleep(Duration::from_millis(4)),
-            }
+            // Retain the player at the end so that replay needs no new file open.
+            let idle = matches!(status.state, State::Paused | State::Ended);
+            thread::sleep(Duration::from_millis(if idle { 20 } else { 4 }));
         }
         Ok(())
     }
@@ -143,6 +192,9 @@ fn prepare(frame: &Frame, rotation: i32) -> Result<Image, String> {
 }
 
 pub struct Video {
+    controls: Controls,
+    focus: FocusHandle,
+    pub fullscreen: bool,
     viewport: Viewport,
     frames: Receiver<Output>,
     image: Option<Image>,
@@ -154,9 +206,13 @@ impl Video {
     pub fn new(
         worker: &Worker,
         photo: &Photo,
+        sound: Sound,
+        focus: FocusHandle,
+        fullscreen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let controls = Controls::new(sound, window, cx);
         let viewport = Viewport::default();
         let (tx, frames) = bounded(1);
         let key = Key {
@@ -167,6 +223,7 @@ impl Video {
         let failed = worker
             .0
             .force_send(Request {
+                pending: controls.pending.clone(),
                 key,
                 viewport: viewport.clone(),
                 frames: tx,
@@ -177,9 +234,24 @@ impl Video {
             while let Ok(result) = rx.recv().await {
                 if this
                     .update_in(cx, |video, window, cx| {
-                        video.release_image(window, cx);
-                        video.failed = result.is_err();
-                        video.image = result.ok();
+                        match result {
+                            Ok(message) => {
+                                if message.generation != video.controls.generation {
+                                    return;
+                                }
+                                video.controls.update(message.progress, window, cx);
+                                if let Some(image) = message.image {
+                                    if video.image.as_ref().is_none_or(|old| old.id != image.id) {
+                                        video.release_image(window, cx);
+                                        video.image = Some(image);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                video.release_image(window, cx);
+                                video.failed = true;
+                            }
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -189,6 +261,9 @@ impl Video {
             }
         });
         Self {
+            controls,
+            focus,
+            fullscreen,
             viewport,
             frames,
             image: None,
@@ -203,17 +278,19 @@ impl Video {
         }
     }
 
-    pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Sound {
         self.frames.close();
         self.release_image(window, cx);
+        self.controls.sound
     }
 }
 
 impl Render for Video {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = self.viewport.clone();
         let scale = window.scale_factor();
         div()
+            .on_mouse_move(cx.listener(Self::motion))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -245,6 +322,7 @@ impl Render for Video {
                 .absolute()
                 .inset_0(),
             )
+            .children(self.bar(cx))
     }
 }
 
@@ -285,6 +363,10 @@ mod tests {
         let viewport = Arc::new(Mutex::new(Some((640, 360))));
         (
             Request {
+                pending: Arc::new(Mutex::new(super::Pending {
+                    playing: Some(true),
+                    ..Default::default()
+                })),
                 key,
                 viewport,
                 frames,
@@ -303,16 +385,95 @@ mod tests {
         let (old, rx) = request(key);
         assert_eq!(old.size(90), Some((360, 640)));
         let send = |rotation| {
-            old.frames
-                .force_send(Ok(prepare(&frame(), rotation).unwrap()))
+            old.frames.force_send(Ok(super::Presentation {
+                generation: 0,
+                image: Some(prepare(&frame(), rotation).unwrap()),
+                progress: Default::default(),
+            }))
         };
         assert!(matches!(send(0), Ok(None)));
         assert!(matches!(send(90), Ok(Some(_))));
-        assert_eq!(rx.try_recv().unwrap().unwrap().size(0).height.0, 2);
+        assert_eq!(
+            rx.try_recv()
+                .unwrap()
+                .unwrap()
+                .image
+                .unwrap()
+                .size(0)
+                .height
+                .0,
+            2
+        );
         rx.close();
         let (_new, next) = request(key);
         assert!(send(180).is_err());
         assert!(next.is_empty());
+    }
+
+    #[test]
+    #[ignore = "Set PICHOUSE_VIEWER_CLIP to a seekable clip of at least four seconds"]
+    fn repeated_seeks_and_replay() {
+        use super::{Pending, State};
+        use std::{thread, time::Instant};
+        let path = std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap();
+        let (job, rx) = request(Key {
+            id: 1,
+            size: 1,
+            mtime: 1,
+        });
+        let pending = job.pending.clone();
+        let thread = thread::spawn(move || {
+            let size = job.size(0);
+            let mut player = pichouse_playback::open(
+                path.into(),
+                super::Config {
+                    max_output_size: size,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            job.play(&mut *player, 0, size).unwrap();
+        });
+        let wait = |generation, state| {
+            let start = Instant::now();
+            loop {
+                if let Ok(message) = rx.try_recv() {
+                    let message = message.unwrap();
+                    if message.generation == generation
+                        && message.progress.state == state
+                        && message.image.is_some()
+                    {
+                        return message.progress;
+                    }
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "Timeout: {generation} {state:?}"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let duration = wait(0, State::Playing).duration.unwrap();
+        assert!(duration >= Duration::from_secs(4));
+        for (generation, seconds) in [(1, 2), (2, 1), (3, 3)] {
+            let target = Duration::from_secs(seconds);
+            *pending.lock().unwrap() = Pending {
+                playing: Some(false),
+                seek: Some((generation, target)),
+                sound: None,
+            };
+            assert_eq!(wait(generation, State::Paused).position, target);
+        }
+        *pending.lock().unwrap() = Pending {
+            playing: Some(true),
+            seek: Some((4, duration - Duration::from_millis(500))),
+            sound: None,
+        };
+        assert_eq!(wait(4, State::Ended).position, duration);
+        pending.lock().unwrap().playing = Some(true);
+        assert!(wait(4, State::Playing).position < Duration::from_secs(1));
+        rx.close();
+        thread.join().unwrap();
     }
 
     #[test]
@@ -343,19 +504,33 @@ mod tests {
         let cancelled = submit();
         cancelled.close();
         let playing = submit();
-        assert!(playing.recv_blocking().unwrap().is_ok());
+        while playing.recv_blocking().unwrap().unwrap().image.is_none() {}
         playing.close();
         let start = Instant::now();
         let rx = submit();
         let mut count = 0;
-        while let Ok(frame) = rx.recv_blocking() {
-            let size = frame.unwrap().size(0);
+        let mut previous = None;
+        loop {
+            let message = rx.recv_blocking().unwrap().unwrap();
+            let ended = message.progress.state == super::State::Ended;
+            let Some(frame) = message.image.filter(|f| Some(f.id) != previous) else {
+                if ended {
+                    break;
+                }
+                continue;
+            };
+            previous = Some(frame.id);
+            let size = frame.size(0);
             assert!(size.width.0 <= 640 && size.height.0 <= 360);
             if count == 0 {
                 eprintln!("Rotation: {rotation}, size: {size:?}");
             }
             count += 1;
+            if ended {
+                break;
+            }
         }
+        rx.close();
         eprintln!("{count} frames in {:?}", start.elapsed());
         assert!(count > 1);
         fs::remove_dir_all(dir).unwrap();

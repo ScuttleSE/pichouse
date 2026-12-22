@@ -423,16 +423,31 @@ If you replace a video with a file of the same size and modification time, clear
 Use **Settings → Thumbnails → Show Video Cache Size** to see the count and JPEG data size.
 **Clear Video Thumbnail Cache** preserves the photo caches and library metadata. Visible videos can generate new thumbnails immediately.
 
+## Video viewer
+
 Open a video from the grid or New Files. The viewer uses the default audio device.
 If the device is unavailable, the viewer plays the video without sound. Video thumbnails always use silent decoding.
-Use the left and right arrow keys to move between photos and videos. Press Escape to close the viewer.
+The controls show elapsed time and duration. Drag the timeline to select a time. Release it to seek.
+The controls hide after three seconds of playback without input. Move the pointer to show them again.
+The viewer keeps the volume and mute settings between videos until you exit Pichouse.
+
+| Key | Action in a video |
+| --- | --- |
+| Space or K | Pause, resume or replay. |
+| J or L | Move back or forward five seconds. |
+| Up or Down | Increase or decrease volume by five percentage points. |
+| M | Mute or restore sound. |
+| F or F11 | Enter or exit full screen. |
+| Left or Right | Select the previous or next file with the default shortcuts. |
+| Escape | Exit full screen. Press Escape again to close the viewer. |
+
+Full screen continues between videos. Selecting a photo restores the library layout.
 The slideshow skips videos. The viewer keeps the last frame on the screen when playback ends.
 Run `pichouse --playback-licenses` to read the playback notices and license.
 
 ## Alhazen playback test
 
 We selected Alhazen 0.9.1 for playback, audio, seeking and synchronization. The standalone `alhazen-test` program uses the `pichouse-playback` library in `playback/`.
-The main photo application does not yet include playback.
 The `Playback` interface accepts commands and returns playback state, warnings and timestamped BGRA frames.
 The adapter owns decoder selection, audio and timing. The client owns the window, rendering and controls.
 To replace the engine, implement `Playback` and change the engine exports and dependencies in `playback/`.

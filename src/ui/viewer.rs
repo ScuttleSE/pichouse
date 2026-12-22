@@ -10,7 +10,7 @@ use pichouse::model::{Photo, PhotoEdit};
 
 use crate::shortcuts::Action;
 use crate::thumbs::to_render_image;
-use crate::viewer_video::{Video, Worker};
+use crate::viewer_video::{Fullscreen, Sound, Video, Worker};
 use crate::Shared;
 
 const MAX_SIDE: u32 = 3000;
@@ -49,6 +49,7 @@ mod tests {
 }
 
 pub enum ViewerEvent {
+    Layout,
     Close,
     Rotate(i64),
     /// The viewer shows this photo now.
@@ -67,6 +68,9 @@ pub struct Viewer {
     index: usize,
     worker: Option<Worker>,
     video: Option<Entity<Video>>,
+    video_events: Option<Subscription>,
+    video_fullscreen: Option<bool>,
+    sound: Sound,
     images: HashMap<i64, Arc<RenderImage>>,
     loading: HashMap<i64, ()>,
     failed: HashMap<i64, ()>,
@@ -108,6 +112,9 @@ impl Viewer {
             index: 0,
             worker: None,
             video: None,
+            video_events: None,
+            video_fullscreen: None,
+            sound: Sound::default(),
             images: HashMap::new(),
             loading: HashMap::new(),
             failed: HashMap::new(),
@@ -132,16 +139,43 @@ impl Viewer {
     }
 
     fn stop_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.video_events = None;
         if let Some(video) = self.video.take() {
-            video.update(cx, |v, cx| v.stop(window, cx));
+            self.sound = video.update(cx, |v, cx| v.stop(window, cx));
         }
+    }
+
+    pub fn video_fullscreen(&self) -> bool { self.video_fullscreen.is_some() }
+
+    fn set_video_fullscreen(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video_fullscreen() == on { return; }
+        if on {
+            let already_full = window.is_fullscreen();
+            self.video_fullscreen = Some(already_full);
+            if !already_full { window.toggle_fullscreen(); }
+        } else if self.video_fullscreen.take() == Some(false) && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        if let Some(v) = &self.video {
+            v.update(cx, |v, cx| { v.fullscreen = on; cx.notify(); });
+        }
+        self.focus.focus(window, cx);
+        cx.emit(ViewerEvent::Layout);
+        cx.notify();
     }
 
     fn select_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video(window, cx);
         if let Some(p) = self.photos.get(self.index).filter(|p| p.is_video) {
+            let full = self.video_fullscreen();
             let worker = self.worker.get_or_insert_with(|| Worker::new(self.shared.lib.clone()));
-            self.video = Some(cx.new(|cx| Video::new(worker, p, window, cx)));
+            let video = cx.new(|cx| Video::new(worker, p, self.sound, self.focus.clone(), full, window, cx));
+            self.video_events = Some(cx.subscribe_in(&video, window, |v, _, _: &Fullscreen, window, cx| {
+                v.set_video_fullscreen(!v.video_fullscreen(), window, cx);
+            }));
+            self.video = Some(video);
+        } else {
+            self.set_video_fullscreen(false, window, cx);
         }
         self.prune(window, cx);
         self.ensure(cx);
@@ -351,6 +385,7 @@ impl Viewer {
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video(window, cx);
+        self.set_video_fullscreen(false, window, cx);
         self.img_gen += 1;
         self.loading.clear();
         self.stop_slideshow(window, cx);
@@ -553,6 +588,16 @@ impl Viewer {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+        if self.video_fullscreen() && key == "escape" {
+            return self.set_video_fullscreen(false, window, cx);
+        }
+        if let Some(video) = &self.video {
+            let mods = &ev.keystroke.modifiers;
+            if !mods.control && !mods.alt && !mods.platform && video.update(cx, |v, cx| v.key(key, window, cx)) {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if let Some(s) = self.show.as_mut() {
             match key {
                 "space" => {
@@ -658,7 +703,7 @@ impl Render for Viewer {
             .bg(rgb(0x0e0e10))
             .flex()
             .flex_col()
-            .when(self.show.is_none(), |d| d.child(
+            .when(self.show.is_none() && !self.video_fullscreen(), |d| d.child(
                 div()
                     .flex()
                     .flex_row()

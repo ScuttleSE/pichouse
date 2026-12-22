@@ -155,10 +155,10 @@ impl Root {
                 PtrEvent::Status(m) => this.set_message(m.clone(), cx),
                 PtrEvent::Done => cx.notify(),
             }),
-            cx.subscribe(&dedup, |this, _, ev: &DedupEvent, cx| match ev {
+            cx.subscribe_in(&dedup, window, |this, _, ev: &DedupEvent, window, cx| match ev {
                 DedupEvent::Status(m) => this.set_message(m.clone(), cx),
                 DedupEvent::Show => {
-                    this.viewer_open = false;
+                    this.close_viewer(window, cx);
                     this.face_view = None;
                     this.show_newfiles = false;
                     this.show_dedup = true;
@@ -348,6 +348,7 @@ impl Root {
                 }
             }),
             cx.subscribe_in(&viewer, window, |this, _, ev: &ViewerEvent, window, cx| match ev {
+                ViewerEvent::Layout => cx.notify(),
                 ViewerEvent::Close => this.close_viewer(window, cx),
                 ViewerEvent::Rotate(id) => {
                     let id = *id;
@@ -1048,6 +1049,9 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.viewer_open && self.viewer.read(cx).video_fullscreen() {
+            return div().size_full().relative().child(self.viewer.clone()).into_any_element();
+        }
         let slideshow = self.viewer.read(cx).is_slideshow();
         let props_w = if self.props_visible { PROPS_W } else { 0.0 };
         let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - props_w - 20.0;
@@ -1115,6 +1119,7 @@ impl Render for Root {
             )
             .child(self.status(cx))
             .when(self.viewer_open && slideshow, |d| d.child(self.viewer.clone()))
+            .into_any_element()
     }
 }
 
