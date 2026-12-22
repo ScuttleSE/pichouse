@@ -810,6 +810,7 @@ fn sync_down(
     let assets = client.album_assets(&link.immich_album_id, page_size).unwrap_or_default();
     let mut downloaded = 0usize;
     let mut failed = 0usize;
+    let mut unsupported = false;
     for a in assets {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -830,6 +831,11 @@ fn sync_down(
                 downloaded += 1;
                 send(tx, ImmichEvent::Status(format!("Downloading from Immich… {downloaded}")));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                send(tx, ImmichEvent::Status(format!("Immich download stopped: {e}")));
+                unsupported = true;
+                break;
+            }
             Err(e) => {
                 log::warn!("Immich download of {} failed: {e}", a.filename);
                 failed += 1;
@@ -841,7 +847,7 @@ fn sync_down(
         send(tx, ImmichEvent::Status(format!("Downloaded {downloaded} photo(s) from Immich.")));
         send(tx, ImmichEvent::LibraryChanged);
     }
-    if failed > 0 {
+    if failed > 0 && !unsupported {
         send(tx, ImmichEvent::Status(format!("{failed} photo(s) from Immich failed. Sync again to retry.")));
     }
 }
