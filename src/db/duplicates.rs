@@ -6,7 +6,7 @@
 //! row from `photos`. The schema's `ON DELETE CASCADE` foreign keys clean up
 //! tags, edits, faces, and album membership.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use super::library::map_photo;
 use super::Result;
@@ -124,34 +124,47 @@ impl Library {
         Ok(conn.execute("DELETE FROM dup_bans", [])?)
     }
 
-    /// Store computed perceptual hashes as (photo id, hash) pairs, in one
-    /// transaction (backfill path).
-    pub fn set_photo_phashes(&self, rows: &[(i64, u64)]) -> Result<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare("UPDATE photos SET phash = ?1 WHERE id = ?2")?;
-            for &(id, phash) in rows {
-                stmt.execute(params![phash as i64, id])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+    /// Store the perceptual hash of each photo, in one transaction (backfill
+    /// path). See `backfill` for the conditions and the result.
+    pub fn set_photo_phashes(&self, photos: &[&Photo]) -> Result<Vec<(i64, Option<Photo>)>> {
+        self.backfill(photos, "phash", "0", |p| Box::new(p.phash as i64))
     }
 
-    /// Store computed content hashes as (photo id, hash) pairs, in one
-    /// transaction (backfill path).
-    pub fn set_photo_hashes(&self, rows: &[(i64, String)]) -> Result<()> {
+    /// Store the content hash of each photo, in one transaction (backfill
+    /// path). See `backfill` for the conditions and the result.
+    pub fn set_photo_hashes(&self, photos: &[&Photo]) -> Result<Vec<(i64, Option<Photo>)>> {
+        self.backfill(photos, "hash", "''", |p| Box::new(p.hash.clone()))
+    }
+
+    /// Fill `column` only if it is still empty and the row still describes the
+    /// same file version (path, size, modification time). Indexing can change
+    /// the row while the caller computes the hash. Returns, for each row that
+    /// was not written, its id and its current record.
+    fn backfill(
+        &self,
+        photos: &[&Photo],
+        column: &str,
+        empty: &str,
+        value: impl Fn(&Photo) -> Box<dyn rusqlite::ToSql>,
+    ) -> Result<Vec<(i64, Option<Photo>)>> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        let mut skipped = Vec::new();
         {
-            let mut stmt = tx.prepare("UPDATE photos SET hash = ?1 WHERE id = ?2")?;
-            for (id, hash) in rows {
-                stmt.execute(params![hash, id])?;
+            let mut update = tx.prepare(&format!(
+                "UPDATE photos SET {column} = ?1 \
+                 WHERE id = ?2 AND path = ?3 AND size = ?4 AND mod_time = ?5 AND {column} = {empty}"
+            ))?;
+            let mut current = tx.prepare(&format!("SELECT {PHOTO_COLS} FROM photos WHERE id = ?1"))?;
+            for p in photos {
+                if update.execute(params![value(p), p.id, p.path, p.size, p.mod_time])? == 0 {
+                    let now = current.query_row(params![p.id], map_photo).optional()?;
+                    skipped.push((p.id, now));
+                }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(skipped)
     }
 
     /// Hard delete a photo: remove its row (cascading to tags/edits/faces/album

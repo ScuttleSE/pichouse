@@ -36,8 +36,8 @@ pub enum DedupEvent {
 
 enum Msg {
     Status(String),
-    /// Groups, their edits, and the number of unreadable files.
-    Done(Vec<DupGroup>, HashMap<i64, PhotoEdit>, usize),
+    /// Groups, their edits, and a note about problems for the status.
+    Done(Vec<DupGroup>, HashMap<i64, PhotoEdit>, String),
     Failed(String),
 }
 
@@ -139,13 +139,8 @@ impl DedupView {
                 self.running = false;
                 cx.emit(DedupEvent::Status(e));
             }
-            Msg::Done(groups, edits, unreadable) => {
+            Msg::Done(groups, edits, note) => {
                 self.running = false;
-                let note = if unreadable > 0 {
-                    format!(" {unreadable} files could not be read.")
-                } else {
-                    String::new()
-                };
                 if self.cancel.load(Ordering::Relaxed) {
                     cx.emit(DedupEvent::Status("Duplicate scan cancelled.".into()));
                 } else if groups.is_empty() {
@@ -203,7 +198,7 @@ impl DedupView {
                 return;
             }
             let banned = lib.banned_dup_pairs().unwrap_or_default();
-            let unreadable = pichouse::dedup::fill_hashes(
+            let report = pichouse::dedup::fill_hashes(
                 &lib,
                 &mut photos,
                 threshold,
@@ -213,14 +208,14 @@ impl DedupView {
                 },
             );
             if cancel.load(Ordering::Relaxed) {
-                let _ = tx.send_blocking(Msg::Done(Vec::new(), HashMap::new(), unreadable));
+                let _ = tx.send_blocking(Msg::Done(Vec::new(), HashMap::new(), String::new()));
                 return;
             }
             let _ = tx.send_blocking(Msg::Status("Comparing…".into()));
             let groups = pichouse::dedup::find_duplicates(&photos, threshold, &banned, &cancel);
             let ids: Vec<i64> = groups.iter().flat_map(|g| g.photos.iter().map(|p| p.id)).collect();
             let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
-            let _ = tx.send_blocking(Msg::Done(groups, edits, unreadable));
+            let _ = tx.send_blocking(Msg::Done(groups, edits, report.note()));
         });
         cx.notify();
     }

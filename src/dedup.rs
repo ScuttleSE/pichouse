@@ -34,17 +34,50 @@ pub fn norm_pair(a: i64, b: i64) -> (i64, i64) {
     }
 }
 
+/// The problems that `fill_hashes` found.
+#[derive(Debug, Default, PartialEq)]
+pub struct HashReport {
+    /// Files that could not be read.
+    pub unreadable: usize,
+    /// Readable files that the similarity comparison skips, because the image
+    /// could not be decoded.
+    pub undecodable: usize,
+    /// At least one batch of hashes was not saved.
+    pub save_failed: bool,
+}
+
+impl HashReport {
+    /// Text to add to the final status. Empty if there was no problem.
+    pub fn note(&self) -> String {
+        let mut out = String::new();
+        if self.unreadable > 0 {
+            out.push_str(&format!(" {} files could not be read.", self.unreadable));
+        }
+        if self.undecodable > 0 {
+            out.push_str(&format!(
+                " {} images could not be decoded for the similarity comparison.",
+                self.undecodable
+            ));
+        }
+        if self.save_failed {
+            out.push_str(" Some hashes could not be saved.");
+        }
+        out
+    }
+}
+
 /// Compute and store the hashes that the photos do not have yet. A `threshold`
 /// of `0` needs only content hashes, so no image is decoded. `progress` gets
-/// `(done, total)`. Returns the number of files that could not be read. Stops
-/// early if `cancel` is set.
+/// `(done, total)`. Removes from `photos` each file that changed during the
+/// run, because its new hashes do not describe it. Stops early if `cancel` is
+/// set.
 pub fn fill_hashes(
     lib: &Library,
-    photos: &mut [Photo],
+    photos: &mut Vec<Photo>,
     threshold: u32,
     cancel: &AtomicBool,
     progress: impl FnMut(usize, usize),
-) -> usize {
+) -> HashReport {
     fill_hashes_with(
         lib,
         photos,
@@ -58,22 +91,24 @@ pub fn fill_hashes(
 
 fn fill_hashes_with(
     lib: &Library,
-    photos: &mut [Photo],
+    photos: &mut Vec<Photo>,
     threshold: u32,
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize),
     mut content_hash: impl FnMut(&Path) -> std::io::Result<String>,
-    mut perceptual_hash: impl FnMut(&Path, i32) -> u64,
-) -> usize {
+    mut perceptual_hash: impl FnMut(&Path, i32) -> Result<u64, crate::thumb::Error>,
+) -> HashReport {
     let need: Vec<usize> = photos
         .iter()
         .enumerate()
         .filter(|(_, p)| p.hash.is_empty() || (threshold > 0 && p.phash == 0))
         .map(|(i, _)| i)
         .collect();
-    let mut unreadable = 0;
-    let mut hashes: Vec<(i64, String)> = Vec::new();
-    let mut phashes: Vec<(i64, u64)> = Vec::new();
+    let mut report = HashReport::default();
+    // Indices of the photos whose new hash is not saved yet.
+    let mut hashes: Vec<usize> = Vec::new();
+    let mut phashes: Vec<usize> = Vec::new();
+    let mut changed: HashSet<usize> = HashSet::new();
     for (done, &i) in need.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -86,35 +121,100 @@ fn fill_hashes_with(
         if p.hash.is_empty() {
             match content_hash(path) {
                 Ok(h) => {
-                    hashes.push((p.id, h.clone()));
                     p.hash = h;
+                    hashes.push(i);
                 }
                 Err(e) => {
                     log::warn!("hash {}: {e}", p.path);
-                    unreadable += 1;
+                    report.unreadable += 1;
                     continue;
                 }
             }
         }
         if threshold > 0 && p.phash == 0 {
-            let ph = perceptual_hash(path, p.orientation);
-            if ph != 0 {
-                phashes.push((p.id, ph));
-                p.phash = ph;
+            match perceptual_hash(path, p.orientation) {
+                Ok(0) => {}
+                Ok(ph) => {
+                    p.phash = ph;
+                    phashes.push(i);
+                }
+                Err(e) => {
+                    log::warn!("decode {}: {e}", p.path);
+                    // The content hash can be cached, so the read can fail here.
+                    if std::fs::File::open(path).is_ok() {
+                        report.undecodable += 1;
+                    } else {
+                        report.unreadable += 1;
+                    }
+                }
             }
         }
         if hashes.len() >= HASH_BATCH {
-            let _ = lib.set_photo_hashes(&hashes);
-            hashes.clear();
+            save_batch(lib, photos, &mut hashes, false, &mut changed, &mut report);
         }
         if phashes.len() >= HASH_BATCH {
-            let _ = lib.set_photo_phashes(&phashes);
-            phashes.clear();
+            save_batch(lib, photos, &mut phashes, true, &mut changed, &mut report);
         }
     }
-    let _ = lib.set_photo_hashes(&hashes);
-    let _ = lib.set_photo_phashes(&phashes);
-    unreadable
+    save_batch(lib, photos, &mut hashes, false, &mut changed, &mut report);
+    save_batch(lib, photos, &mut phashes, true, &mut changed, &mut report);
+    let mut i = 0;
+    photos.retain(|_| {
+        i += 1;
+        !changed.contains(&(i - 1))
+    });
+    report
+}
+
+/// Save one batch and empty it. A row that indexing filled first for the same
+/// file version gives its value to the photo. A changed file goes to `changed`.
+fn save_batch(
+    lib: &Library,
+    photos: &mut [Photo],
+    batch: &mut Vec<usize>,
+    perceptual: bool,
+    changed: &mut HashSet<usize>,
+    report: &mut HashReport,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let rows: Vec<&Photo> = batch.iter().map(|&i| &photos[i]).collect();
+    let saved = if perceptual {
+        lib.set_photo_phashes(&rows)
+    } else {
+        lib.set_photo_hashes(&rows)
+    };
+    match saved {
+        Ok(skipped) => {
+            let skipped: HashMap<i64, Option<Photo>> = skipped.into_iter().collect();
+            for &i in batch.iter() {
+                let p = &mut photos[i];
+                let Some(current) = skipped.get(&p.id) else {
+                    continue;
+                };
+                match current {
+                    Some(c)
+                        if c.path == p.path && c.size == p.size && c.mod_time == p.mod_time =>
+                    {
+                        if perceptual {
+                            p.phash = c.phash;
+                        } else {
+                            p.hash = c.hash.clone();
+                        }
+                    }
+                    _ => {
+                        changed.insert(i);
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("save hashes: {e}");
+            report.save_failed = true;
+        }
+    }
+    batch.clear();
 }
 
 /// A group of photos that are the same picture. `keep_id` is the id of the best
@@ -405,7 +505,7 @@ mod tests {
         ]);
         let cancel = AtomicBool::new(false);
         let mut decodes = 0;
-        let unreadable = fill_hashes_with(
+        let report = fill_hashes_with(
             &lib,
             &mut photos,
             0,
@@ -414,10 +514,10 @@ mod tests {
             crate::scan::hash_file,
             |_, _| {
                 decodes += 1;
-                1
+                Ok(1)
             },
         );
-        assert_eq!(unreadable, 1);
+        assert_eq!(report.unreadable, 1);
         assert_eq!(decodes, 0);
         let g = find_duplicates(&photos, 0, &HashSet::new(), &cancel);
         assert_eq!(g.len(), 1);
@@ -439,7 +539,7 @@ mod tests {
                 reads += 1;
                 crate::scan::hash_file(p)
             },
-            |_, _| 0,
+            |_, _| Ok(0),
         );
         assert_eq!(reads, 0);
         assert_eq!(find_duplicates(&cached, 0, &HashSet::new(), &cancel).len(), 1);
@@ -450,6 +550,152 @@ mod tests {
         let (_dir, lib, mut photos) = unindexed(&[("a.jpg", b"same"), ("b.jpg", b"same")]);
         fill_hashes(&lib, &mut photos, 0, &AtomicBool::new(true), |_, _| {});
         assert!(photos.iter().all(|p| p.hash.is_empty()));
+    }
+
+    /// Simulate indexing of a changed file: new metadata and new hashes.
+    fn reindex(lib: &Library, p: &Photo, size: i64) {
+        lib.upsert_photo_structure(&Photo {
+            size,
+            mod_time: p.mod_time + 1,
+            ..p.clone()
+        })
+        .unwrap();
+        lib.enrich_photo(p.id, 0, 1, 1, "newer", 99).unwrap();
+    }
+
+    #[test]
+    fn delayed_batch_keeps_newer_hashes() {
+        let (_dir, lib, mut photos) = unindexed(&[("a.jpg", b"same"), ("b.jpg", b"same")]);
+        let first = photos[0].clone();
+        let fid = first.folder_id;
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        fill_hashes_with(
+            &lib,
+            &mut photos,
+            6,
+            &cancel,
+            |_, _| {},
+            crate::scan::hash_file,
+            |_, _| {
+                calls += 1;
+                // The hashes of the first photo wait in the batches.
+                if calls == 2 {
+                    reindex(&lib, &first, first.size + 1);
+                }
+                Ok(5)
+            },
+        );
+        let stored = lib.photos_in_folders(&[fid]).unwrap();
+        assert_eq!((stored[0].hash.as_str(), stored[0].phash), ("newer", 99));
+        assert_eq!(stored[1].phash, 5);
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].filename, "b.jpg");
+    }
+
+    #[test]
+    fn delayed_batch_reuses_hashes_of_the_same_version() {
+        let (_dir, lib, mut photos) = unindexed(&[("a.jpg", b"same"), ("b.jpg", b"same")]);
+        let id = photos[0].id;
+        let mut calls = 0;
+        fill_hashes_with(
+            &lib,
+            &mut photos,
+            6,
+            &AtomicBool::new(false),
+            |_, _| {},
+            crate::scan::hash_file,
+            |_, _| {
+                calls += 1;
+                if calls == 2 {
+                    lib.enrich_photo(id, 0, 1, 1, "indexed", 99).unwrap();
+                }
+                Ok(5)
+            },
+        );
+        assert_eq!(photos.len(), 2);
+        assert_eq!((photos[0].hash.as_str(), photos[0].phash), ("indexed", 99));
+    }
+
+    /// Fail the save of the batch that contains photo `n`, then search again.
+    fn save_failure(n: usize) {
+        let names: Vec<String> = (0..HASH_BATCH + 1).map(|i| format!("{i:04}.jpg")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|s| (s.as_str(), &b"x"[..])).collect();
+        let (dir, lib, mut photos) = unindexed(&files);
+        let fid = photos[0].folder_id;
+        let db = rusqlite::Connection::open(dir.0.join("library.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE UPDATE OF hash ON photos WHEN old.id = {}
+             BEGIN SELECT RAISE(ABORT, 'test'); END",
+            photos[n].id
+        ))
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let report = fill_hashes(&lib, &mut photos, 0, &cancel, |_, _| {});
+        assert!(report.save_failed);
+        assert_eq!(report.note(), " Some hashes could not be saved.");
+        assert_eq!(photos.len(), HASH_BATCH + 1);
+        assert!(photos.iter().all(|p| !p.hash.is_empty()));
+
+        let mut again = lib.photos_in_folders(&[fid]).unwrap();
+        let missing = again.iter().filter(|p| p.hash.is_empty()).count();
+        assert_eq!(missing, if n < HASH_BATCH { HASH_BATCH } else { 1 });
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        let report = fill_hashes(&lib, &mut again, 0, &cancel, |_, _| {});
+        assert_eq!(report, HashReport::default());
+        let stored = lib.photos_in_folders(&[fid]).unwrap();
+        assert!(stored.iter().all(|p| !p.hash.is_empty()));
+    }
+
+    #[test]
+    fn failed_full_batch_is_reported_and_retried() {
+        save_failure(0);
+    }
+
+    #[test]
+    fn failed_last_batch_is_reported_and_retried() {
+        save_failure(HASH_BATCH);
+    }
+
+    #[test]
+    fn similarity_search_reports_decode_failures() {
+        let dir = tempfile_dir::Dir::new();
+        let uniform = dir.0.join("uniform.png");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([90, 90, 90]))
+            .save(&uniform)
+            .unwrap();
+        let uniform = std::fs::read(uniform).unwrap();
+        let files: [(&str, &[u8]); 2] = [
+            ("damaged.jpg", b"\xff\xd8\xff damaged"),
+            ("flat.png", &uniform),
+        ];
+        let (_dir, lib, mut photos) = unindexed(&files);
+        let cancel = AtomicBool::new(false);
+
+        let mut exact = photos.clone();
+        let mut decodes = 0;
+        fill_hashes_with(
+            &lib,
+            &mut exact,
+            0,
+            &cancel,
+            |_, _| {},
+            crate::scan::hash_file,
+            |_, _| {
+                decodes += 1;
+                Ok(0)
+            },
+        );
+        assert_eq!(decodes, 0);
+
+        let report = fill_hashes(&lib, &mut photos, 6, &cancel, |_, _| {});
+        assert_eq!(
+            report,
+            HashReport {
+                undecodable: 1,
+                ..Default::default()
+            }
+        );
     }
 
     mod tempfile_dir {

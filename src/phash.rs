@@ -15,15 +15,13 @@ const DHASH_W: u32 = 9;
 const DHASH_H: u32 = 8;
 
 /// Compute the 64-bit dHash of the image at `path`, honouring `orientation`
-/// (rotation in degrees clockwise). Returns `0` on any decode error, which the
-/// caller treats as "not hashed".
-pub fn dhash_file(path: &Path, orientation: i32) -> u64 {
+/// (rotation in degrees clockwise). A hash of `0` is a valid result (for
+/// example, a uniform image), and the duplicate search does not compare it.
+pub fn dhash_file(path: &Path, orientation: i32) -> Result<u64, thumb::Error> {
     // Decode oriented RGB at a small size. We pass a generous max side and then
     // downscale to the exact grid below, so aspect changes do not skew the hash.
-    match thumb::decode_oriented_rgb(path, orientation, 64) {
-        Ok((rgb, w, h)) => dhash_rgb(&rgb, w, h),
-        Err(_) => 0,
-    }
+    let (rgb, w, h) = thumb::decode_oriented_rgb(path, orientation, 64)?;
+    Ok(dhash_rgb(&rgb, w, h))
 }
 
 /// Compute the dHash from a tight RGB8 buffer of size `w * h * 3`.
