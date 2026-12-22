@@ -150,51 +150,31 @@ pub fn crop_rect(iw: f32, ih: f32, a: f32, focus: Option<Focus>) -> (f32, f32, f
 /// pointer is on the cell, the whole photo shows (a fade in when `fade`).
 pub fn thumb(
     image: &Arc<RenderImage>,
-    focus: Option<Focus>,
+    crop: Option<&Arc<RenderImage>>,
     cfg: &CellCfg,
-    a: f32,
+    _a: f32,
     key: usize,
 ) -> AnyElement {
     let whole = |image: &Arc<RenderImage>| img(image.clone()).size_full().object_fit(ObjectFit::Contain);
     if !cfg.crop {
         return whole(image).into_any_element();
     }
-    let cropped: AnyElement = match focus {
-        Some(f) => {
-            let size = image.size(0);
-            let (iw, ih) = (size.width.0 as f32, size.height.0 as f32);
-            if iw > 0.0 && ih > 0.0 {
-                let (x, y, w, h) = crop_rect(iw, ih, a, Some(f));
-                div()
-                    .size_full()
-                    .relative()
-                    .overflow_hidden()
-                    .child(
-                        img(image.clone())
-                            .absolute()
-                            .left(px(x))
-                            .top(px(y))
-                            .w(px(w))
-                            .h(px(h))
-                            .object_fit(ObjectFit::Fill),
-                    )
-                    .into_any_element()
-            } else {
-                img(image.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element()
-            }
-        }
+    let cropped: AnyElement = match crop {
+        Some(c) => img(c.clone()).size_full().object_fit(ObjectFit::Fill).into_any_element(),
         None => img(image.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element(),
     };
     // The whole photo is the bottom layer. The crop is the top layer. On
     // hover the top layer turns transparent, so the whole photo shows. GPUI
     // group hover does this without a redraw of the grid.
-    let _ = key;
     div()
         .size_full()
         .relative()
         .child(whole(image))
         .child(
+            // The id is required. GPUI redraws on a group hover change only
+            // for an element with an id.
             div()
+                .id(("crop", key))
                 .absolute()
                 .top_0()
                 .left_0()
@@ -205,4 +185,30 @@ pub fn thumb(
                 .child(cropped),
         )
         .into_any_element()
+}
+
+/// Cut a square out of a thumbnail. The square keeps the center of the focus
+/// box in view when it can. The pixels stay in BGRA order.
+pub fn make_crop(image: &RenderImage, focus: Focus) -> Option<Arc<RenderImage>> {
+    let size = image.size(0);
+    let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+    let bytes = image.as_bytes(0)?;
+    if w == 0 || h == 0 || bytes.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let side = w.min(h);
+    let (fx, fy, fw, fh) = focus;
+    let cx = ((fx as f32 + fw as f32 / 2.0) / 1000.0 * w as f32) as i64;
+    let cy = ((fy as f32 + fh as f32 / 2.0) / 1000.0 * h as f32) as i64;
+    let x0 = (cx - side as i64 / 2).clamp(0, (w - side) as i64) as u32;
+    let y0 = (cy - side as i64 / 2).clamp(0, (h - side) as i64) as u32;
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for y in y0..y0 + side {
+        let start = ((y * w + x0) * 4) as usize;
+        out.extend_from_slice(&bytes[start..start + (side * 4) as usize]);
+    }
+    let buf = image::RgbaImage::from_raw(side, side, out)?;
+    let frames: smallvec::SmallVec<[image::Frame; 1]> =
+        smallvec::SmallVec::from_elem(image::Frame::new(buf), 1);
+    Some(Arc::new(RenderImage::new(frames)))
 }

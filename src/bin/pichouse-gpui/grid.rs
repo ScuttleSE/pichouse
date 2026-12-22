@@ -58,6 +58,8 @@ pub struct Grid {
     cfg: CellCfg,
     tag_state: HashMap<i64, TagState>,
     crop_focus: HashMap<i64, Focus>,
+    /// Face crops: photo id to (thumbnail pointer, cropped image).
+    crops: HashMap<i64, (usize, Arc<RenderImage>)>,
     tag_matches: HashSet<i64>,
 }
 
@@ -98,6 +100,7 @@ impl Grid {
             cfg,
             tag_state: HashMap::new(),
             crop_focus: HashMap::new(),
+            crops: HashMap::new(),
             tag_matches: HashSet::new(),
         }
     }
@@ -419,6 +422,37 @@ impl Grid {
         }
     }
 
+    /// The face crop of a thumbnail. It is made on first use and kept until
+    /// the thumbnail changes.
+    fn crop_for(
+        &mut self,
+        pid: i64,
+        image: &Arc<RenderImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        if !self.cfg.crop {
+            return None;
+        }
+        let focus = *self.crop_focus.get(&pid)?;
+        let key = Arc::as_ptr(image) as usize;
+        if let Some((k, c)) = self.crops.get(&pid) {
+            if *k == key {
+                return Some(c.clone());
+            }
+        }
+        let crop = grid_cell::make_crop(image, focus)?;
+        if self.crops.len() > 4000 {
+            for (_, (_, c)) in self.crops.drain() {
+                cx.drop_image(c, Some(window));
+            }
+        }
+        if let Some((_, old)) = self.crops.insert(pid, (key, crop.clone())) {
+            cx.drop_image(old, Some(window));
+        }
+        Some(crop)
+    }
+
     pub fn edit_of(&self, id: i64) -> PhotoEdit {
         self.edits.get(&id).cloned().unwrap_or_default()
     }
@@ -557,9 +591,9 @@ impl Grid {
                 if p.missing {
                     inner = inner.opacity(0.4);
                 }
-                if let Some(image) = self.thumbs.get(pid) {
-                    let focus = self.crop_focus.get(&pid).copied();
-                    inner = inner.child(grid_cell::thumb(image, focus, &self.cfg, inner_side, vi));
+                if let Some(image) = self.thumbs.get(pid).cloned() {
+                    let crop = self.crop_for(pid, &image, window, cx);
+                    inner = inner.child(grid_cell::thumb(&image, crop.as_ref(), &self.cfg, inner_side, vi));
                 }
                 let state = self.tag_state.get(&pid).copied();
                 let show = grid_cell::icon_show(&self.cfg, state);
