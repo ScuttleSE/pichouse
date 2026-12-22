@@ -5226,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "pichouse"
-version = "0.3.37"
+version = "0.3.38"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
