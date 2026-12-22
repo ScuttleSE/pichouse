@@ -18,7 +18,13 @@ const KEEP: usize = 2;
 pub enum ViewerEvent {
     Close,
     Rotate(i64),
+    /// The viewer shows this photo now.
+    Current(Photo),
+    /// The user finished a crop drag.
+    CropDone(CropPermille),
 }
+
+pub type CropPermille = crate::editor::CropPermille;
 
 pub struct Viewer {
     shared: Arc<Shared>,
@@ -30,6 +36,15 @@ pub struct Viewer {
     pub focus: FocusHandle,
     wheel: f32,
     show: Option<Slideshow>,
+    /// Show the untouched original.
+    original: bool,
+    /// The crop rectangle while the crop overlay is on.
+    crop: Option<CropPermille>,
+    drag_start: Option<Point<Pixels>>,
+    /// The bounds of the image area, from the last paint.
+    area: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Bumped when the decode options change. A late decode is dropped.
+    img_gen: u64,
 }
 
 /// A running slideshow. The timer task stops when `gen` changes.
@@ -56,6 +71,11 @@ impl Viewer {
             focus: cx.focus_handle(),
             wheel: 0.0,
             show: None,
+            original: false,
+            crop: None,
+            drag_start: None,
+            area: Default::default(),
+            img_gen: 0,
         }
     }
 
@@ -65,7 +85,126 @@ impl Viewer {
         self.failed.clear();
         self.prune(window, cx);
         self.ensure(cx);
+        self.emit_current(cx);
         cx.notify();
+    }
+
+    fn emit_current(&self, cx: &mut Context<Self>) {
+        if let Some(p) = self.photos.get(self.index) {
+            cx.emit(ViewerEvent::Current(p.clone()));
+        }
+    }
+
+    pub fn is_slideshow(&self) -> bool {
+        self.show.is_some()
+    }
+
+    /// Drop all decoded images and decode again.
+    fn redecode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.img_gen += 1;
+        for (_, img) in self.images.drain() {
+            cx.drop_image(img, Some(window));
+        }
+        self.loading.clear();
+        self.failed.clear();
+        self.ensure(cx);
+        cx.notify();
+    }
+
+    /// The edit of a photo changed. Decode it again.
+    pub fn reload(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.photos.iter().any(|p| p.id == id) {
+            self.redecode(window, cx);
+        }
+    }
+
+    pub fn set_original(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.original != on {
+            self.original = on;
+            self.redecode(window, cx);
+        }
+    }
+
+    /// Turn the crop overlay on or off. The image shows without its crop
+    /// while the overlay is on.
+    pub fn set_crop_mode(&mut self, on: bool, rect: CropPermille, window: &mut Window, cx: &mut Context<Self>) {
+        let rect = if rect.2 > 0 && rect.3 > 0 { rect } else { (0, 0, 1000, 1000) };
+        let was = self.crop.is_some();
+        self.crop = on.then_some(rect);
+        self.drag_start = None;
+        if was != on {
+            self.redecode(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The displayed image rectangle inside the area, in window pixels.
+    fn image_rect(&self) -> Option<Bounds<Pixels>> {
+        let p = self.photos.get(self.index)?;
+        let img = self.images.get(&p.id)?;
+        let sz = img.size(0);
+        let (iw, ih) = (sz.width.0 as f32, sz.height.0 as f32);
+        let a = self.area.get();
+        let (aw, ah) = (f32::from(a.size.width), f32::from(a.size.height));
+        if iw <= 0.0 || ih <= 0.0 || aw <= 0.0 || ah <= 0.0 {
+            return None;
+        }
+        let k = (aw / iw).min(ah / ih);
+        let (dw, dh) = (iw * k, ih * k);
+        Some(Bounds {
+            origin: point(a.origin.x + px((aw - dw) / 2.0), a.origin.y + px((ah - dh) / 2.0)),
+            size: size(px(dw), px(dh)),
+        })
+    }
+
+    /// Dim the image outside the crop rectangle and outline the rectangle.
+    fn crop_overlay(&self) -> Option<Div> {
+        let (cx0, cy0, cw, ch) = self.crop?;
+        let r = self.image_rect()?;
+        let a = self.area.get();
+        let (ox, oy) = (f32::from(r.origin.x - a.origin.x), f32::from(r.origin.y - a.origin.y));
+        let (iw, ih) = (f32::from(r.size.width), f32::from(r.size.height));
+        let x = ox + iw * cx0 as f32 / 1000.0;
+        let y = oy + ih * cy0 as f32 / 1000.0;
+        let w = iw * cw as f32 / 1000.0;
+        let h = ih * ch as f32 / 1000.0;
+        let shade = |l: f32, t: f32, w: f32, h: f32| {
+            div().absolute().left(px(l)).top(px(t)).w(px(w.max(0.0))).h(px(h.max(0.0))).bg(rgba(0x0000_0080))
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(shade(ox, oy, iw, y - oy))
+                .child(shade(ox, y + h, iw, oy + ih - y - h))
+                .child(shade(ox, y, x - ox, h))
+                .child(shade(x + w, y, ox + iw - x - w, h))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .border_1()
+                        .border_color(rgba(0xffff_ffe6)),
+                ),
+        )
+    }
+
+    fn drag_to(&mut self, end: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(start), Some(r)) = (self.drag_start, self.image_rect()) else { return };
+        let to = |v: Pixels, o: Pixels, span: Pixels| {
+            ((f32::from(v - o) / f32::from(span)) * 1000.0).round().clamp(0.0, 1000.0) as i32
+        };
+        let x0 = to(start.x.min(end.x), r.origin.x, r.size.width);
+        let y0 = to(start.y.min(end.y), r.origin.y, r.size.height);
+        let x1 = to(start.x.max(end.x), r.origin.x, r.size.width);
+        let y1 = to(start.y.max(end.y), r.origin.y, r.size.height);
+        if x1 - x0 >= 10 && y1 - y0 >= 10 {
+            self.crop = Some((x0, y0, x1 - x0, y1 - y0));
+            cx.notify();
+        }
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -118,12 +257,17 @@ impl Viewer {
             let Some(p) = self.photos.iter().find(|p| p.id == id).cloned() else { continue };
             self.loading.insert(id, ());
             let lib = self.shared.lib.clone();
+            let (original, no_crop, gen) = (self.original, self.crop.is_some(), self.img_gen);
             let work = cx.background_executor().spawn(async move {
                 let edit: PhotoEdit = lib
                     .photo_edits_for_photos(&[p.id])
                     .ok()
                     .and_then(|mut m| m.remove(&p.id))
                     .unwrap_or_default();
+                let mut edit = if original { PhotoEdit::default() } else { edit };
+                if no_crop {
+                    (edit.crop_x, edit.crop_y, edit.crop_w, edit.crop_h) = (0, 0, 0, 0);
+                }
                 pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, MAX_SIDE)
                     .ok()
                     .map(to_render_image)
@@ -131,6 +275,9 @@ impl Viewer {
             cx.spawn(async move |this, cx| {
                 let img = work.await;
                 let _ = this.update(cx, |this, cx| {
+                    if this.img_gen != gen {
+                        return;
+                    }
                     this.loading.remove(&id);
                     match img {
                         Some(img) => {
@@ -157,6 +304,7 @@ impl Viewer {
             self.index = next;
             self.prune(window, cx);
             self.ensure(cx);
+            self.emit_current(cx);
             cx.notify();
         }
     }
@@ -170,6 +318,7 @@ impl Viewer {
         }
         cx.emit(ViewerEvent::Rotate(id));
         self.ensure(cx);
+        self.emit_current(cx);
         cx.notify();
     }
 
@@ -250,6 +399,7 @@ impl Viewer {
         self.index = s.order[pos];
         self.prune(window, cx);
         self.ensure(cx);
+        self.emit_current(cx);
         cx.notify();
         true
     }
@@ -297,7 +447,42 @@ impl Render for Viewer {
             .unwrap_or_default();
         let body = match photo {
             Some(p) => match self.images.get(&p.id) {
-                Some(image) => img(image.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                Some(image) => {
+                    let area = self.area.clone();
+                    div()
+                        .id("viewer-area")
+                        .relative()
+                        .size_full()
+                        .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
+                        .child(
+                            canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        )
+                        .when_some(self.crop_overlay(), |d, o| d.child(o))
+                        .when(self.crop.is_some(), |d| {
+                            d.cursor_crosshair()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                    this.drag_start = Some(e.position);
+                                    cx.stop_propagation();
+                                }))
+                                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                                    if e.dragging() {
+                                        this.drag_to(e.position, cx);
+                                    }
+                                }))
+                                .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                                    if this.drag_start.is_some() {
+                                        this.drag_to(e.position, cx);
+                                        this.drag_start = None;
+                                        if let Some(c) = this.crop {
+                                            cx.emit(ViewerEvent::CropDone(c));
+                                        }
+                                    }
+                                }))
+                        })
+                        .into_any_element()
+                }
                 None if self.failed.contains_key(&p.id) => div().child("Cannot open this file").into_any_element(),
                 None => div().child("Loading…").into_any_element(),
             },

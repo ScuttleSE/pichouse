@@ -10,6 +10,7 @@ use crate::bg::{Background, BgEvent};
 use crate::grid::{Grid, GridEvent};
 use crate::newfiles::{NewFilesEvent, NewFilesView};
 use crate::settings::SettingsEvent;
+use crate::editor::EditEvent;
 use crate::properties::{Properties, PropertiesEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
@@ -53,6 +54,7 @@ impl Root {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
         let bg = cx.new(|cx| Background::new(shared.clone(), cx));
         let props = cx.new(|cx| Properties::new(shared.clone(), window, cx));
+        let editor = props.read(cx).editor.clone();
         let newfiles = cx.new(|cx| {
             let mut v = NewFilesView::new(shared.clone(), cx);
             v.cell = cell_for(shared.prefs().active_size());
@@ -105,7 +107,7 @@ impl Root {
                 }
                 GridEvent::Changed => {
                     let sel = this.grid.read(cx).selected_photos();
-                    this.props.update(cx, |p, cx| p.set_photos(sel, cx));
+                    this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
                     cx.notify();
                 }
                 GridEvent::ShowFolder(fid) => {
@@ -118,7 +120,7 @@ impl Root {
                 }
                 GridEvent::TagsChanged => {
                     let sel = this.grid.read(cx).selected_photos();
-                    this.props.update(cx, |p, cx| p.set_photos(sel, cx));
+                    this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
                 }
                 GridEvent::LibraryChanged => {
                     log::debug!("root: library changed, reload sidebar");
@@ -139,6 +141,18 @@ impl Root {
                     let id = *id;
                     this.grid.update(cx, |g, cx| g.rotate(&[id], window, cx));
                 }
+                ViewerEvent::Current(p) => {
+                    if this.viewer.read(cx).is_slideshow() {
+                        return;
+                    }
+                    let p = p.clone();
+                    this.props.update(cx, |pr, cx| pr.set_photos(vec![p], window, cx));
+                }
+                ViewerEvent::CropDone(c) => {
+                    let c = *c;
+                    let ed = this.props.read(cx).editor.clone();
+                    ed.update(cx, |e, cx| e.set_crop(c, cx));
+                }
             }),
             cx.subscribe_in(&newfiles, window, |this, _, ev: &NewFilesEvent, window, cx| match ev {
                 NewFilesEvent::Open(list, ix) => {
@@ -151,10 +165,28 @@ impl Root {
                 }
                 NewFilesEvent::SelectionChanged(sel) => {
                     let sel = sel.clone();
-                    this.props.update(cx, |p, cx| p.set_photos(sel, cx));
+                    this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
                 }
                 NewFilesEvent::LibraryChanged => {
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
+                }
+            }),
+            cx.subscribe_in(&editor, window, |this, _, ev: &EditEvent, window, cx| match ev {
+                EditEvent::Changed(id) => {
+                    let id = *id;
+                    this.viewer.update(cx, |v, cx| v.reload(id, window, cx));
+                    this.grid.update(cx, |g, cx| g.edit_changed(id, window, cx));
+                }
+                EditEvent::CropMode(on, rect) => {
+                    let (on, rect) = (*on, *rect);
+                    this.viewer.update(cx, |v, cx| v.set_crop_mode(on, rect, window, cx));
+                }
+                EditEvent::ShowOriginal(on) => {
+                    let on = *on;
+                    this.viewer.update(cx, |v, cx| v.set_original(on, window, cx));
+                }
+                EditEvent::Export(p) => {
+                    crate::export::export_photos(this.shared.clone(), vec![p.clone()], window, cx);
                 }
             }),
             cx.subscribe_in(&props, window, |this, _, ev: &PropertiesEvent, _, cx| match ev {
@@ -213,6 +245,8 @@ impl Root {
         }
         self.viewer_open = false;
         self.viewer.update(cx, |v, cx| v.close(window, cx));
+        let sel = self.grid.read(cx).selected_photos();
+        self.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
         let f = self.grid.read(cx).focus.clone();
         f.focus(window, cx);
         cx.notify();
@@ -411,6 +445,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let slideshow = self.viewer.read(cx).is_slideshow();
         let props_w = if self.props_visible { PROPS_W } else { 0.0 };
         let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - props_w - 20.0;
         self.grid.update(cx, |g, _| g.width = grid_w.max(100.0));
@@ -446,8 +481,10 @@ impl Render for Root {
                             .border_color(rgb(0x303036))
                             .child(self.sidebar.clone()),
                     )
-                    .child(div().flex_1().min_w_0().h_full().map(|d| {
-                        if self.show_newfiles {
+                    .child(div().flex_1().min_w_0().h_full().relative().map(|d| {
+                        if self.viewer_open && !slideshow {
+                            d.child(self.viewer.clone())
+                        } else if self.show_newfiles {
                             d.child(self.newfiles.clone())
                         } else {
                             d.child(self.grid.clone())
@@ -467,7 +504,7 @@ impl Render for Root {
                     }),
             )
             .child(self.status(cx))
-            .when(self.viewer_open, |d| d.child(self.viewer.clone()))
+            .when(self.viewer_open && slideshow, |d| d.child(self.viewer.clone()))
     }
 }
 

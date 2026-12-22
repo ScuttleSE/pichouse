@@ -108,6 +108,9 @@ Phase 2: settings dialog and all panes.
       Thumbnails Now, Remove Empty Albums. Port them with their phases.
 - [ ] Smooth-scroll keys (`scroll.*`) are saved, but GPUI has no smooth scroll.
 Phase 3: editor, export, viewer extras, slideshow.
+- [x] Slideshow (viewer, toolbar), export (grid menu, editor)
+- [x] Edit tab in properties, crop overlay, view original. Untested.
+- [ ] Viewer face-box overlay (phase 4).
 Phase 4: faces and characters.
 Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,
 virtual album rules, mosaic, path tooltip.

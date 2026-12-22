@@ -458,6 +458,18 @@ impl Grid {
         Some(crop)
     }
 
+    /// The stored edit of a photo changed. Read it again and redraw the cell.
+    pub fn edit_changed(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(mut m) = self.shared.lib.photo_edits_for_photos(&[id]) {
+            match m.remove(&id) {
+                Some(e) => self.edits.insert(id, e),
+                None => self.edits.remove(&id),
+            };
+        }
+        self.thumbs.invalidate(id, window, cx);
+        cx.notify();
+    }
+
     pub fn edit_of(&self, id: i64) -> PhotoEdit {
         self.edits.get(&id).cloned().unwrap_or_default()
     }

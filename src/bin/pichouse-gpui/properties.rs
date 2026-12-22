@@ -1,4 +1,4 @@
-//! The right-hand properties panel with a "Pic Info" tab and a "Tags" tab.
+//! The right-hand properties panel with "Pic Info", "Tags", and "Edit" tabs.
 
 #![allow(dead_code)]
 
@@ -16,6 +16,7 @@ use crate::Shared;
 enum Tab {
     Info,
     Tags,
+    Edit,
 }
 
 pub enum PropertiesEvent {
@@ -28,6 +29,7 @@ pub struct Properties {
     tags: Vec<GroupTag>,
     tab: Tab,
     input: Entity<TagEntry>,
+    pub editor: Entity<crate::editor::EditPanel>,
     _subs: Vec<Subscription>,
 }
 
@@ -41,7 +43,9 @@ impl Properties {
             let TagEntryEvent::Submit(names) = ev;
             this.add(names, cx);
         });
+        let editor = cx.new(|cx| crate::editor::EditPanel::new(shared.clone(), window, cx));
         Properties {
+            editor,
             shared,
             photos: Vec::new(),
             tags: Vec::new(),
@@ -51,7 +55,9 @@ impl Properties {
         }
     }
 
-    pub fn set_photos(&mut self, photos: Vec<Photo>, cx: &mut Context<Self>) {
+    pub fn set_photos(&mut self, photos: Vec<Photo>, window: &mut Window, cx: &mut Context<Self>) {
+        let one = (photos.len() == 1 && photos[0].id != 0).then(|| photos[0].clone());
+        self.editor.update(cx, |e, cx| e.set_photo(one, window, cx));
         self.photos = photos;
         self.reload_tags();
         cx.notify();
@@ -229,6 +235,7 @@ impl Render for Properties {
         let body = match self.tab {
             Tab::Info => self.info_view(),
             Tab::Tags => self.tags_view(cx),
+            Tab::Edit => div().flex_1().min_h_0().child(self.editor.clone()),
         };
         div()
             .size_full()
@@ -241,7 +248,8 @@ impl Render for Properties {
                     .flex()
                     .flex_row()
                     .child(self.tab_button("Pic Info", Tab::Info, cx))
-                    .child(self.tab_button("Tags", Tab::Tags, cx)),
+                    .child(self.tab_button("Tags", Tab::Tags, cx))
+                    .child(self.tab_button("Edit", Tab::Edit, cx)),
             )
             .child(body)
     }

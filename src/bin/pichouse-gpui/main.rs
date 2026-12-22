@@ -2,6 +2,8 @@
 
 mod bg;
 mod dnd;
+#[allow(dead_code)]
+mod editor;
 mod export;
 mod grid;
 mod grid_cell;
