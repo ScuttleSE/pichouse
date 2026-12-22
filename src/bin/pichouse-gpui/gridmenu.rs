@@ -65,6 +65,11 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
         }));
     }
 
+    {
+        let shared = g.read(cx).shared.clone();
+        menu = crate::gridmenu_faces::append(&grid, shared, ids.clone(), source.clone(), menu);
+    }
+
     menu = menu.separator();
     {
         let gw = grid.clone();

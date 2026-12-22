@@ -250,6 +250,16 @@ impl Grid {
         .detach();
     }
 
+    /// Select the photos with these ids.
+    pub fn select_ids(&mut self, ids: &HashSet<i64>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.selected = ids.clone();
+        cx.emit(GridEvent::Changed);
+        cx.notify();
+    }
+
     /// Show or hide the face boxes. Showing them loads the boxes again.
     pub fn toggle_faces(&mut self, cx: &mut Context<Self>) {
         self.show_faces = !self.show_faces;

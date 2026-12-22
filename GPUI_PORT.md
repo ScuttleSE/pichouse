@@ -116,12 +116,14 @@ Phase 2: settings dialog and all panes.
 Phase 3: editor, export, viewer extras, slideshow.
 - [x] Slideshow (viewer, toolbar), export (grid menu, editor)
 - [x] Edit tab in properties, crop overlay, view original. Untested.
-- [ ] Viewer face-box overlay (phase 4).
+- [x] Viewer face-box overlay (phase 4). Untested.
 Phase 4: faces and characters.
 - [x] People and Characters views, 3x3 group mosaic, sidebar sections,
       face grid sources, dialogs, group sort (part 1, tested)
-- [ ] Grid menu face actions, quick assign, Recent, un-ignore (part 2)
-- [ ] Face boxes in grid and viewer, scan badges (part 2)
+- [x] Grid menu face actions, quick assign, Recent, un-ignore (part 2,
+      `gridmenu_faces.rs`). Untested. Un-ignore does not regroup yet.
+- [x] Face boxes in grid and viewer, scan badges (part 2,
+      `faceboxes.rs`). Untested.
 - [ ] Scans, model downloads, regroup (part 3)
 - [ ] Sidebar menus and drag for person and character groups
 - [ ] Alt-hover preview on face tiles
