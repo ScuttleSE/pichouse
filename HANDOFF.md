@@ -2,15 +2,59 @@
 
 ## Current task: local video support, 22 December 2026
 
-Start with [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41).
-The user wants photos and videos in the same library. Most videos are MP4 or MKV files.
-The user selected Alhazen and approved a separate video thumbnail database. The user confirmed video discovery for #18.
-The user wants local release builds for tests during development. Keep each test binary under `target/`.
-The user confirmed that thumbnails work after the fix for #22. Issue #25 needs a GUI test.
-The next issue is #30. Discuss its implementation before you change files.
+**Next: [#30 — Support videos in albums, tags and search](https://git.hemmalab.se/scuttle/pichouse/issues/30).**
+This is the last implementation task in [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41).
+The user wants photos and videos in the same library. Most videos are MP4 or MKV files on a NAS.
+The user selected Alhazen. Do not repeat the engine evaluation.
 
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
+
+### Status and user tests
+
+| Issue | Commit | Result |
+| --- | --- | --- |
+| #18 | `f779f2f` | The user confirmed MP4 and MKV discovery. |
+| #22 | `bc050c1`, `dac8e8a` | The user confirmed thumbnails after the fix for repeated cancellations in a stationary grid. |
+| #25 | `4534d79` | The user confirmed that the build with badges and media filters works. |
+| #30 | None | The next agent must verify mixed operations and correct any failures. |
+
+All four Gitea issues remain open. The comments record progress and user results. Update the relevant issues as work progresses.
+The user did not report separate scrolling measurements. The build machine has no display. The user tests on Sway and Wayland.
+The last local binary is `target/pichouse-video-25-linux-amd64` (0.3.42). CI subsequently set `main` to 0.3.43 in `6a5ac39`.
+The latest standard release suite passed 178 tests and skipped nine. The two video database tests also passed with local clips.
+
+### Scope of #30
+
+1. Check normal and squashed albums, manual tags, file name search and exact `tag:` search with mixed media.
+   Start with `src/db/albums.rs`, `src/db/tags.rs`, `src/ui/grid.rs`, `src/ui/newfiles.rs` and `src/ui/properties.rs`.
+2. Check manual membership, pins, exclusions and applicable rules in `src/db/virtual_albums.rs`.
+   See `virtual_album_member_sql`, `build_membership_sql`, `rule_clause` and the existing tests.
+   Ask the user if a rule has unclear video semantics. Keep unknown metadata distinct from zero.
+3. Test photo-only, video-only and mixed selections. Check menus, keyboard actions, tool actions and background queries.
+   Check `src/ui/gridmenu.rs`, `src/ui/root.rs`, `src/ui/editor.rs`, `src/ui/export.rs` and the scan jobs.
+   Keep videos outside photo edits, image AI, both face scanners and perceptual duplicate comparisons.
+   Some paths already exclude videos. Verify the current behavior before you change it.
+4. Use temporary profiles and database copies. Preserve photo behavior and performance. Avoid full video reads and UI thread I/O.
+   Give the user a local test binary before CI finishes. Record results in #30.
+
+### Local test builds
+
+The user wants a separate release binary for each test. CI is slow. Keep earlier binaries in `target/`.
+The root build needs NASM and ALSA development files. This machine has a temporary NASM installation.
+Use these commands from the repository if the temporary installation still exists:
+
+```sh
+export PATH="/tmp/opencode/pichouse-tools/usr/bin:$PATH"
+cargo test --release --locked --offline
+cargo build --release --locked --offline --bin pichouse
+install -m 755 target/release/pichouse target/pichouse-video-30-linux-amd64
+target/pichouse-video-30-linux-amd64 --help
+rm -rf target/debug/incremental
+```
+
+Use a new suffix for each revision. Give the user the absolute path and a short test procedure.
+Check `origin/main` for a CI version commit before you start. Use a fast-forward merge when applicable. Do not change the version manually.
 
 ### Protect the working tree
 
@@ -50,25 +94,14 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 - Provide separate video cache statistics and cleanup. Clearing this cache must preserve photos, video metadata, albums and tags.
   Keep the UI responsive if a file is missing, unreadable or unsupported. Show a placeholder and avoid repeated retries on every repaint.
 
-### Work order and implementation notes
+### Implementation notes
 
 1. **[#18](https://git.hemmalab.se/scuttle/pichouse/issues/18) — Index local videos and store metadata.**
    `photos.media_type` uses 0 for images and 1 for videos. `Photo.is_video` exposes this value.
    `src/db/videos.rs` stores metadata. `src/ui/bg.rs` starts one worker. A missing `ffprobe` leaves the work pending.
    Videos can have `scan_state = 2` and an empty hash. Do not use an empty hash as a cache key.
-   Use a separate `video_metadata` table keyed by photo ID. Store duration, dimensions, rotation, frame rate and codecs when available.
-   Keep unknown values distinct from zero. Choose explicit units. Preserve existing IDs, memberships and settings.
-   Inspect `src/model.rs`, `src/db/schema.sql`, `src/db/library.rs` (`migrate`, `map_photo`, `photos_content_changed`) and shared query columns.
-   Verify migrations on existing databases. `CREATE TRIGGER IF NOT EXISTS` leaves an old trigger unchanged.
-
-   Inspect `src/scan.rs` (`is_image`, `structure_photo`, `enrich_file_with_image`) and `src/reconcile.rs` (`plan_dir`, `dir_has_images`, `reconcile_one_dir`).
-   Separate media discovery from image decoding. Cover initial scans, watcher events, later checks and folders containing only videos.
-   `scan_dirs` caches directory mtimes. Arrange one discovery pass for previously scanned folders when enabling videos.
-   Do not mark videos missing merely because scanning is disabled. Invalidate stale metadata and cache associations when content changes.
-
-   `scan::hash_file` streams the entire file. Large videos may reside on a NAS. Avoid whole-file reads on the UI thread.
-   Do not read an entire movie into memory. The video cache does not require a hash.
-   Guard photo-only operations as soon as video rows can reach them.
+   `video_metadata` uses `photo_id` as its key. It stores `duration_ms`, dimensions, `rotation_cw`, `fps`, codecs and a failure flag.
+   `src/scan.rs` and `src/reconcile.rs` separate discovery from image decoding. Enabling discovery resets the directory scan caches.
 
 2. **[#22](https://git.hemmalab.se/scuttle/pichouse/issues/22) — Implement the separate cache described above.**
    `src/db/video_thumbs.rs` stores JPEG data. `src/ui/video_thumbs.rs` owns the worker and the images for each view.
@@ -81,18 +114,13 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
    `Library::video_durations` reads cached durations in batches on a background thread.
    Keep video requests in `PosterViewport`. GPUI calls `render_rows` to measure row zero. Those calls can cancel valid requests.
 
-4. **[#30](https://git.hemmalab.se/scuttle/pichouse/issues/30) — Verify mixed library operations.**
-   Check normal albums, manual tags, search, applicable virtual album rules and mixed selections.
-   Exclude videos from image edits, image AI, both face scanners and perceptual image comparisons. Check background queries as well as menus.
-
 Defer the embedded GPUI viewer to [milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39).
 Defer custom posters, timeline previews, video AI and video duplicate detection. Do not remove either test app in this phase.
 
-### Open decisions and acceptance checks
+### Additional tests
 
 - The user approved automatic discovery. Settings → Library Folders has a switch. Disabling discovery preserves indexed videos.
 - Local tests passed for migration, mixed folders, video-only folders, replacement, return, corrupt files and metadata reuse.
-  The GUI and NAS still need tests on the user machine.
   To repeat the clip tests, use a temporary folder. Set `PICHOUSE_VIDEO_TEST_DIR` to its absolute path.
   Run these commands in that folder:
 
@@ -102,8 +130,6 @@ Defer custom posters, timeline previews, video AI and video duplicate detection.
 
   Run `cargo test --release --lib db::videos -- --include-ignored` from the repository.
   Run `cargo test --release --manifest-path playback/Cargo.toml -- --include-ignored` there too.
-- Verify build dependencies before adding the playback dependency to the root crate. The standalone Linux build needs NASM and ALSA development files.
-  The previous build used a temporary NASM installation. Check the local machine and CI runner separately.
 - Use temporary profiles and database copies. Test migration twice, unchanged directories, mixed folders, missing files, replacement and return.
   Test a portrait clip, a short clip, a silent clip, a corrupt file and an unsupported codec.
 - Verify that a second view and a grid size change cause no additional extraction. Check profile isolation and independent cache cleanup.
@@ -111,8 +137,7 @@ Defer custom posters, timeline previews, video AI and video duplicate detection.
 - Run relevant tests and a release build. The root Cargo commands do not cover the standalone packages.
   Use `cargo test --release --manifest-path playback/Cargo.toml` and `cargo test --release --locked --manifest-path alhazen-test/Cargo.toml` for playback changes.
   Use `alhazen-test/target/release/alhazen-test --stats` for manual playback checks.
-- Gitea milestone 2 issues remain open. #23 is closed. #16, #19, #27 and #29 remain open.
-  The playback selection is complete. Some original issue descriptions still refer to OxideAV or per-size photo caches.
+- Some original issue descriptions still refer to OxideAV or per-size photo caches.
   Record results against the relevant issues. Keep private paths and credentials out of reports.
 
 ## Earlier GPUI handoff
@@ -128,11 +153,6 @@ The user tests the release builds and reports bugs.
 - The non-UI code is the library crate (`src/lib.rs`).
 - The user runs the binary on a different machine (Sway, Wayland).
 - The UI is dark. The user wants it to stay dark.
-
-## Next steps
-
-1. Fix the bugs that the user reports.
-2. Do the open items in `GPUI_PORT.md`.
 
 ## Open questions
 

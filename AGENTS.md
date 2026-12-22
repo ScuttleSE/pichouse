@@ -190,6 +190,11 @@ are constants in that file.
 
 ## Build / run / test
 
+For video work, read `HANDOFF.md` before implementation. It contains the current issue and the local NASM path.
+The user tests local release binaries while CI runs. Keep each test build under a separate name in `target/`.
+Give the user the absolute path. Preserve the unfinished OxideAV experiment in `video-test/`. Never stage those local changes.
+Keep the playback engine inside `playback/`. Use `Photo.is_video` for photo-only actions. Videos can have an empty hash after metadata extraction.
+
     cargo build
     cargo run
     cargo test
