@@ -333,7 +333,11 @@ impl Render for Video {
                     "Cannot play this video",
                     paint::Item::Label("error"),
                 )),
-                None => d.child(paint::observe("Loading…", paint::Item::Label("Loading…"))),
+                None => d
+                    .bg(rgb(0x000000))
+                    .when(log::log_enabled!(log::Level::Debug), |d| {
+                        d.child(paint::marker("black background"))
+                    }),
             })
             .child(
                 canvas(

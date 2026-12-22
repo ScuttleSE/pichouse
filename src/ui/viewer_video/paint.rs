@@ -163,10 +163,10 @@ mod tests {
         record(&Item::Label("grid"));
         record(&Item::Poster(7, 18));
         record(&Item::Label("viewer background"));
-        record(&Item::Label("Loading…"));
+        record(&Item::Label("black background"));
         record(&Item::Frame(19, Duration::from_millis(66)));
         PASS.with_borrow_mut(|pass| {
-            assert_eq!(pass.items, " > grid > poster file=7 image=18 > viewer background > Loading… > frame image=19 pts=66ms");
+            assert_eq!(pass.items, " > grid > poster file=7 image=18 > viewer background > black background > frame image=19 pts=66ms");
             pass.items.clear();
         });
     }
