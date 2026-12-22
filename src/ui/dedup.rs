@@ -387,22 +387,26 @@ impl DedupView {
         cx.emit(DedupEvent::Status(format!("Deleting {} duplicates…", victims.len())));
         let work = cx.background_executor().spawn(async move {
             let (mut ok, mut failed) = (0, 0);
+            let mut first_error = String::new();
             for (id, path) in victims {
                 match lib.delete_photo_hard(id, &path) {
                     Ok(()) => ok += 1,
                     Err(e) => {
                         failed += 1;
                         log::warn!("delete duplicate {path}: {e}");
+                        if first_error.is_empty() {
+                            first_error = format!("{path}: {e}");
+                        }
                     }
                 }
             }
-            (ok, failed)
+            (ok, failed, first_error)
         });
         cx.spawn(async move |this, cx| {
-            let (ok, failed) = work.await;
+            let (ok, failed, first_error) = work.await;
             let _ = this.update(cx, |this, cx| {
                 let msg = if failed > 0 {
-                    format!("Deleted {ok} duplicates, {failed} failed")
+                    format!("Deleted {ok} duplicates, {failed} failed. {first_error}")
                 } else {
                     format!("Deleted {ok} duplicates")
                 };

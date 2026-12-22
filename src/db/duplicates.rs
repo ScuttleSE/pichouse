@@ -139,20 +139,98 @@ impl Library {
         Ok(())
     }
 
-    /// Hard delete a photo: remove its row (cascading to tags/edits/faces/album
-    /// membership) and then remove the file from disk. The row is removed first
-    /// so a failed file delete still leaves the library consistent. A
-    /// `NotFound` file error is ignored, because a gone file is the goal.
+    /// Hard delete a photo: remove the file from disk and the row (cascading
+    /// to tags/edits/faces/album membership). The row delete commits only when
+    /// the file is gone. A `NotFound` file error counts as success.
     pub fn delete_photo_hard(&self, id: i64, path: &str) -> Result<()> {
+        self.delete_photo_with(id, path, |p| std::fs::remove_file(p))
+    }
+
+    fn delete_photo_with(
+        &self,
+        id: i64,
+        path: &str,
+        remove: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> Result<()> {
         {
-            let conn = self.lock();
-            conn.execute("DELETE FROM photos WHERE id = ?1", params![id])?;
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            // Fails when the id is gone or the row now has a different path.
+            tx.query_row(
+                "SELECT 1 FROM photos WHERE id = ?1 AND path = ?2",
+                params![id, path],
+                |_| Ok(()),
+            )?;
+            tx.execute("DELETE FROM photos WHERE id = ?1", params![id])?;
+            match remove(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()), // the drop rolls back
+            }
+            tx.commit()?;
         }
         self.invalidate_count_cache();
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Folder, PhotoEdit, TagSource};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn failed_file_delete_keeps_the_record() {
+        let dir = std::env::temp_dir().join(format!("pichouse-harddel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let path = file.to_string_lossy().into_owned();
+
+        let lib = Library::open_at(dir.join("library.db")).unwrap();
+        let folder_id = lib
+            .upsert_folder(&Folder {
+                path: dir.to_string_lossy().into_owned(),
+                name: "d".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let add = || {
+            let id = lib
+                .upsert_photo_structure(&Photo {
+                    folder_id,
+                    path: path.clone(),
+                    filename: "a.jpg".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            lib.add_photo_tags(id, &["keep".to_string()], TagSource::User).unwrap();
+            lib.set_photo_edit(&PhotoEdit { photo_id: id, brightness: 7, ..Default::default() })
+                .unwrap();
+            id
+        };
+
+        let id = add();
+        let denied = lib.delete_photo_with(id, &path, |_| Err(ErrorKind::PermissionDenied.into()));
+        assert!(denied.is_err());
+        assert!(file.exists());
+        assert!(lib.photo_by_id(id).unwrap().is_some());
+        assert_eq!(lib.photo_tags(id).unwrap().len(), 1);
+        assert_eq!(lib.photo_edit(id).unwrap().brightness, 7);
+
+        assert!(lib.delete_photo_hard(id, "/not/this/path").is_err());
+        assert!(file.exists());
+
+        lib.delete_photo_hard(id, &path).unwrap();
+        assert!(!file.exists());
+        assert!(lib.photo_by_id(id).unwrap().is_none());
+
+        let id = add();
+        lib.delete_photo_hard(id, &path).unwrap();
+        assert!(lib.photo_by_id(id).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
