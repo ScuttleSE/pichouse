@@ -309,11 +309,17 @@ impl Render for NewFilesView {
                 .into_any_element()
         } else {
             let view = cx.entity();
-            list(self.list.clone(), move |ix, window, cx| {
-                view.update(cx, |this, cx| this.render_item(ix, window, cx))
-            })
-            .size_full()
-            .into_any_element()
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    list(self.list.clone(), move |ix, window, cx| {
+                        view.update(cx, |this, cx| this.render_item(ix, window, cx))
+                    })
+                    .size_full(),
+                )
+                .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.list))
+                .into_any_element()
         };
         div().id("newfiles-root").size_full().child(body)
     }

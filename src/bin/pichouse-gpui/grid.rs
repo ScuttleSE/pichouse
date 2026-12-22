@@ -757,9 +757,15 @@ impl Render for Grid {
                 .child("Select a folder or an album")
                 .into_any_element()
         } else {
-            uniform_list("grid", rows, cx.processor(Self::render_rows))
-                .track_scroll(&self.scroll)
+            div()
                 .size_full()
+                .relative()
+                .child(
+                    uniform_list("grid", rows, cx.processor(Self::render_rows))
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                )
+                .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll))
                 .into_any_element()
         };
         div()

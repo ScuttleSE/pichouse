@@ -1197,11 +1197,17 @@ impl Render for Sidebar {
                 ),
             )
             .child(
-                div().flex_1().min_h_0().py_1().child(
-                    uniform_list("sidebar", self.rows.len(), cx.processor(Self::render_rows))
-                        .track_scroll(&self.scroll)
-                        .size_full(),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .relative()
+                    .child(
+                        uniform_list("sidebar", self.rows.len(), cx.processor(Self::render_rows))
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                    )
+                    .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
             )
     }
 }
