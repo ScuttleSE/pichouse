@@ -140,18 +140,30 @@ impl Library {
     }
 
     /// Hard delete a photo: remove the file from disk and the row (cascading
-    /// to tags/edits/faces/album membership). The row delete commits only when
-    /// the file is gone. A `NotFound` file error counts as success.
-    pub fn delete_photo_hard(&self, id: i64, path: &str) -> Result<()> {
-        self.delete_photo_with(id, path, |p| std::fs::remove_file(p))
+    /// to tags/edits/faces/album membership). The file must still have the
+    /// content hash `hash` from the duplicate results. The row delete commits
+    /// only when the file is gone. An absent file counts as success.
+    pub fn delete_photo_hard(&self, id: i64, path: &str, hash: &str) -> Result<()> {
+        self.delete_photo_with(id, path, hash, |p| std::fs::remove_file(p))
     }
 
     fn delete_photo_with(
         &self,
         id: i64,
         path: &str,
+        hash: &str,
         remove: impl FnOnce(&str) -> std::io::Result<()>,
     ) -> Result<()> {
+        if hash.is_empty() {
+            return Err(std::io::Error::other("the photo has no content hash").into());
+        }
+        // Read the file before the write lock. A large file takes a long time.
+        let present = match crate::scan::hash_file(std::path::Path::new(path)) {
+            Ok(h) if h == hash => true,
+            Ok(_) => return Err(std::io::Error::other("the file content changed").into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
         {
             let mut conn = self.lock();
             let tx = conn.transaction()?;
@@ -162,10 +174,13 @@ impl Library {
                 |_| Ok(()),
             )?;
             tx.execute("DELETE FROM photos WHERE id = ?1", params![id])?;
-            match remove(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()), // the drop rolls back
+            // An absent file was not verified, so do not remove it.
+            if present {
+                match remove(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()), // the drop rolls back
+                }
             }
             tx.commit()?;
         }
@@ -188,6 +203,7 @@ mod tests {
         let file = dir.join("a.jpg");
         std::fs::write(&file, b"x").unwrap();
         let path = file.to_string_lossy().into_owned();
+        let hash = crate::scan::hash_file(&file).unwrap();
 
         let lib = Library::open_at(dir.join("library.db")).unwrap();
         let folder_id = lib
@@ -213,22 +229,25 @@ mod tests {
         };
 
         let id = add();
-        let denied = lib.delete_photo_with(id, &path, |_| Err(ErrorKind::PermissionDenied.into()));
+        let denied = lib.delete_photo_with(id, &path, &hash, |_| {
+            Err(ErrorKind::PermissionDenied.into())
+        });
         assert!(denied.is_err());
         assert!(file.exists());
         assert!(lib.photo_by_id(id).unwrap().is_some());
         assert_eq!(lib.photo_tags(id).unwrap().len(), 1);
         assert_eq!(lib.photo_edit(id).unwrap().brightness, 7);
 
-        assert!(lib.delete_photo_hard(id, "/not/this/path").is_err());
+        assert!(lib.delete_photo_hard(id, "/not/this/path", &hash).is_err());
+        assert!(lib.delete_photo_hard(id, &path, "").is_err());
         assert!(file.exists());
 
-        lib.delete_photo_hard(id, &path).unwrap();
+        lib.delete_photo_hard(id, &path, &hash).unwrap();
         assert!(!file.exists());
         assert!(lib.photo_by_id(id).unwrap().is_none());
 
         let id = add();
-        lib.delete_photo_hard(id, &path).unwrap();
+        lib.delete_photo_hard(id, &path, &hash).unwrap();
         assert!(lib.photo_by_id(id).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);

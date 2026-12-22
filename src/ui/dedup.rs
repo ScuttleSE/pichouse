@@ -376,37 +376,41 @@ impl DedupView {
     }
 
     fn delete_marked(&mut self, cx: &mut Context<Self>) {
-        let victims: Vec<(i64, String)> = self
+        let victims: Vec<(i64, String, String)> = self
             .groups
             .iter()
             .flat_map(|g| g.photos.iter())
             .filter(|p| self.marked.contains(&p.id))
-            .map(|p| (p.id, p.path.clone()))
+            .map(|p| (p.id, p.path.clone(), p.hash.clone()))
             .collect();
         let lib = self.shared.lib.clone();
         cx.emit(DedupEvent::Status(format!("Deleting {} duplicates…", victims.len())));
         let work = cx.background_executor().spawn(async move {
             let (mut ok, mut failed) = (0, 0);
-            let mut first_error = String::new();
-            for (id, path) in victims {
-                match lib.delete_photo_hard(id, &path) {
+            let mut errors = Vec::new();
+            for (id, path, hash) in victims {
+                match lib.delete_photo_hard(id, &path, &hash) {
                     Ok(()) => ok += 1,
                     Err(e) => {
                         failed += 1;
                         log::warn!("delete duplicate {path}: {e}");
-                        if first_error.is_empty() {
-                            first_error = format!("{path}: {e}");
+                        if errors.len() < 3 {
+                            errors.push(format!("{path}: {e}"));
                         }
                     }
                 }
             }
-            (ok, failed, first_error)
+            (ok, failed, errors)
         });
         cx.spawn(async move |this, cx| {
-            let (ok, failed, first_error) = work.await;
+            let (ok, failed, errors) = work.await;
             let _ = this.update(cx, |this, cx| {
                 let msg = if failed > 0 {
-                    format!("Deleted {ok} duplicates, {failed} failed. {first_error}")
+                    format!(
+                        "Deleted {ok} duplicates, {failed} kept. {}. For a changed file, use \
+                         \"Rescan all thumbnails\" on its folder, then find duplicates again.",
+                        errors.join("; ")
+                    )
                 } else {
                     format!("Deleted {ok} duplicates")
                 };
