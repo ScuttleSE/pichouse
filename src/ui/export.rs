@@ -189,7 +189,10 @@ fn run_export(
     opts: &ExportOpts,
 ) -> (usize, Vec<String>) {
     let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
-    let edits = shared.lib.photo_edits_for_photos(&ids).unwrap_or_default();
+    let edits = match shared.lib.photo_edits_for_photos(&ids) {
+        Ok(edits) => edits,
+        Err(e) => return (0, vec![format!("Could not read the saved edits: {e}")]),
+    };
     let mut ok = 0;
     let mut errors = Vec::new();
     for photo in photos {
@@ -296,7 +299,11 @@ fn stem(filename: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{write_new, ExportOpts};
+    use super::{run_export, write_new, ExportOpts};
+    use crate::Shared;
+    use pichouse::db::Library;
+    use pichouse::model::Photo;
+    use std::sync::Arc;
 
     #[test]
     fn export_keeps_existing_files() {
@@ -315,6 +322,37 @@ mod tests {
             assert_eq!(std::fs::read(&second).unwrap(), b"two");
             assert_eq!(image::image_dimensions(&out).unwrap(), (5, 3));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_nothing_when_edits_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("pichouse-exportfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let source = dir.join("a.png");
+        image::RgbaImage::new(2, 2).save(&source).unwrap();
+        let db = dir.join("library.db");
+        let lib = Arc::new(Library::open_at(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE photo_edits")
+            .unwrap();
+        let prefs = pichouse::prefs::Prefs::load(&lib);
+        let gen = Arc::new(pichouse::thumb::Generator::new(0));
+        let shared = Shared { lib, gen, prefs: std::sync::RwLock::new(prefs) };
+        let photo = Photo {
+            id: 1,
+            path: source.to_string_lossy().into_owned(),
+            filename: "a.png".into(),
+            ..Default::default()
+        };
+
+        let opts = ExportOpts { png: true, quality: 90 };
+        let (ok, errors) = run_export(&shared, &[photo], &out, &opts);
+        assert_eq!((ok, errors.len()), (0, 1));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
