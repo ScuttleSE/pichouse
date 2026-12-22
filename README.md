@@ -389,6 +389,25 @@ driver and a Wayland or X11 session.
     cargo build
     cargo run
 
+## Alhazen playback test
+
+The separate `alhazen-test` program uses Alhazen 0.9.1 for playback, audio, seeking and synchronization.
+The Linux build needs NASM, ALSA development files and the Rust toolchain.
+
+    cargo build --release --locked --manifest-path alhazen-test/Cargo.toml
+    alhazen-test/target/release/alhazen-test --stats
+
+Drop a local video into the window or supply a path on the command line.
+The program uses X11 or XWayland for file drops. Space pauses or resumes playback. M controls mute.
+Use the timeline or the arrow keys to seek. **Save PNG** exports the current output frame beside the source file.
+**Copy report** includes the active video backend, frame rate, playback rate, dropped frames, last seek and warnings.
+
+The default output follows the window size. Use `--full` for source resolution or `--preview 1080` to limit the output height.
+The engine can use the system FFmpeg executable as a fallback. Use `--no-ffmpeg` to disable it.
+Use `--software` to exclude hardware decoding. Software H.264 and HEVC playback requires FFmpeg on Linux.
+Use `--no-audio` to disable audio. `--bench FILE` measures 30 seconds of real-time playback without display or audio.
+Use `--licenses` to read the Alhazen notices and license.
+
 ## Video test (experimental)
 
 The separate `video-test` program uses OxideAV. It does not change the photo library.
