@@ -185,17 +185,24 @@ pub fn thumb(
         }
         None => img(image.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element(),
     };
-    // The whole photo shows while the pointer is on the cell. GPUI group
-    // hover does this without a redraw of the grid.
-    let layer = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .bg(rgb(0x26262b))
-        .opacity(0.0)
-        .group_hover(CELL_GROUP, |s| s.opacity(1.0))
-        .child(whole(image));
+    // The whole photo is the bottom layer. The crop is the top layer. On
+    // hover the top layer turns transparent, so the whole photo shows. GPUI
+    // group hover does this without a redraw of the grid.
     let _ = key;
-    div().size_full().relative().child(cropped).child(layer).into_any_element()
+    div()
+        .size_full()
+        .relative()
+        .child(whole(image))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(0x26262b))
+                .group_hover(CELL_GROUP, |s| s.opacity(0.0))
+                .child(cropped),
+        )
+        .into_any_element()
 }
