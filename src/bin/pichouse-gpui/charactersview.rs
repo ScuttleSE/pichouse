@@ -513,10 +513,26 @@ impl CharactersView {
                 .child("📁")
                 .into_any_element(),
             TileKey::Group(_) => {
-                let cell = size / 3.0;
-                let mut grid = div().size(px(size)).flex_none().flex().flex_row().flex_wrap().bg(rgb(0x2c2c33));
-                for f in tile.faces.iter().take(MOSAIC_CELLS) {
-                    grid = grid.child(div().size(px(cell)).flex_none().overflow_hidden().child(self.crop_el(*f, cell)));
+                // Three explicit rows of three cells. No wrap, so rounding
+                // cannot push a cell to a new row.
+                let cell = (size / 3.0).floor();
+                let mut grid = div()
+                    .size(px(size))
+                    .flex_none()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(0x2c2c33));
+                for r in 0..3 {
+                    let mut row = div().flex().flex_row().flex_none();
+                    for c in 0..3 {
+                        let cell_el = div().size(px(cell)).flex_none().overflow_hidden();
+                        row = row.child(match tile.faces.get(r * 3 + c) {
+                            Some(f) => cell_el.child(self.crop_el(*f, cell)),
+                            None => cell_el,
+                        });
+                    }
+                    grid = grid.child(row);
                 }
                 grid.into_any_element()
             }

@@ -420,13 +420,19 @@ impl FacesView {
                 .child("📁")
                 .into_any_element(),
             TileKey::Group(_) => {
+                // Three explicit rows of three cells. No wrap, so rounding
+                // cannot push a cell to a new row.
                 let cell = (size / 3.0).floor();
-                let mut grid = div().size(px(size)).flex_none().flex().flex_row().flex_wrap();
-                for i in 0..MOSAIC_CELLS {
-                    grid = grid.child(match t.faces.get(i) {
-                        Some(f) => self.face_image(*f, cell),
-                        None => div().size(px(cell)).flex_none().into_any_element(),
-                    });
+                let mut grid = div().size(px(size)).flex_none().overflow_hidden().flex().flex_col();
+                for r in 0..3 {
+                    let mut row = div().flex().flex_row().flex_none();
+                    for c in 0..3 {
+                        row = row.child(match t.faces.get(r * 3 + c) {
+                            Some(f) => self.face_image(*f, cell),
+                            None => div().size(px(cell)).flex_none().into_any_element(),
+                        });
+                    }
+                    grid = grid.child(row);
                 }
                 grid.into_any_element()
             }
