@@ -62,17 +62,26 @@ Phase 1: core
 - [x] Enrichment, reconcile, refresh, full check, generate thumbnails
 - [x] Grid menu: copy, show source folder, rotate, virtual album actions
 - [x] Properties: Pic Info and Tags tabs
-- [ ] Sidebar menus: album, folder, virtual album, section rows
-- [ ] Sidebar drag and drop: folders to albums, album to album, photos to
+- [x] Sidebar menus: album, folder, virtual album, section rows
+- [x] Sidebar drag and drop: folders to albums, album to album, photos to
       virtual albums
-- [ ] New folders tree (`nftree.rs`) and synthetic directory nodes
-- [ ] Sidebar expansion is saved in the DB
-- [ ] New Files view grouped by folder (`newfiles.rs`)
-- [ ] Tag entry with autocomplete (`tagentry.rs`)
-- [ ] Tag popover and tag icon on grid cells (`tagpopover.rs`)
-- [ ] `tag:` search
-- [ ] Grid crop focus on faces, hover fade, cell margin (`thumbpic.rs`)
-- [ ] Keyboard shortcuts (`shortcuts.rs`)
+- [x] New folders tree (`nftree.rs`) and synthetic directory nodes
+- [x] Sidebar expansion is saved in the DB
+- [x] New Files view grouped by folder (`newfiles.rs`)
+- [x] Tag entry with autocomplete (`tagentry.rs`)
+- [x] Tag popover and tag icon on grid cells (`tagpopover.rs`)
+- [x] `tag:` search
+- [x] Grid crop focus on faces, hover fade, cell margin (`thumbpic.rs`)
+- [x] Keyboard shortcuts (`shortcuts.rs`)
+
+Phase 1 open items:
+- [ ] Show source folder shows an empty grid on the user machine. Get the
+      `-vv` log lines `root: show folder` and `grid:` first.
+- [ ] Tag entry: keyboard navigation in the suggestion list.
+- [ ] Sidebar: multi-select, folder drop on a virtual album, unfile by a drop
+      on the New folders header.
+- [ ] `sidebar_nftree.rs` includes `src/ui/nftree.rs` by path. Move that file
+      when GTK goes away.
 
 Phase 2: settings dialog and all panes.
 Phase 3: editor, export, viewer extras, slideshow.
