@@ -735,4 +735,5 @@ pub struct IndexRow {
     pub size: i64,
     pub mod_time: i64,
     pub missing: bool,
+    pub hash: String,
 }

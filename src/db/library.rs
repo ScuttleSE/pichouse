@@ -1058,7 +1058,7 @@ impl Library {
                     "UPDATE photos SET folder_id = ?1, path = ?2, filename = ?3, missing = 0 WHERE id = ?4",
                     params![fid, m.new_path, m.new_name, m.id],
                 )?;
-                added.push(m.id); // re-hash to confirm identity
+                added.push(m.id);
             }
 
             // 4. New photos: insert a Phase-1 structure row, collect its id.
@@ -1560,7 +1560,7 @@ impl Library {
         }
         let conn = self.read_lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT path, id, size, mod_time, missing FROM photos WHERE folder_id = ?1",
+            "SELECT path, id, size, mod_time, missing, hash FROM photos WHERE folder_id = ?1",
         )?;
         for fid in folder_ids {
             let map = out.entry(*fid).or_default();
@@ -1571,6 +1571,7 @@ impl Library {
                     size: r.get(2)?,
                     mod_time: r.get(3)?,
                     missing: r.get::<_, i64>(4)? != 0,
+                    hash: r.get(5)?,
                 };
                 map.insert(r.get(0)?, row);
             }

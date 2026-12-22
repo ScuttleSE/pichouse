@@ -14,8 +14,8 @@
 //! - Missing row reappears on disk -> clear `missing`; if size or mtime changed,
 //!   re-queue for enrichment.
 //! - Full check: a known file with a new size or mtime is re-queued too.
-//! - Move/rename (best effort) -> a new file whose size matches a currently
-//!   missing row in the same root re-points that row (preserving tags/edits)
+//! - Move/rename (best effort) -> a new file whose content hash matches a
+//!   missing row in the same folder re-points that row (preserving tags/edits)
 //!   instead of creating a new row plus a missing row.
 
 use std::collections::HashMap;
@@ -466,11 +466,12 @@ fn plan_dir(
     let on_disk: std::collections::HashSet<String> =
         files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
 
-    // Currently-missing rows in this folder, grouped by size, for move matching.
-    let mut missing_by_size: HashMap<i64, Vec<i64>> = HashMap::new();
-    for row in index.values() {
-        if row.missing {
-            missing_by_size.entry(row.size).or_default().push(row.id);
+    // Move candidates, grouped by size: missing rows with a stored hash whose
+    // path does not exist again.
+    let mut missing_by_size: HashMap<i64, Vec<&IndexRow>> = HashMap::new();
+    for (path, row) in index {
+        if row.missing && !row.hash.is_empty() && !on_disk.contains(path) {
+            missing_by_size.entry(row.size).or_default().push(row);
         }
     }
 
@@ -521,9 +522,9 @@ fn plan_dir(
 
     for (path_str, name, size, mod_time) in new_files {
         changes += 1;
-        // Try to treat it as a move of a missing row with the same size
+        // Try to treat it as a move of a missing row with the same content
         // (preserves tags/edits). Else insert fresh.
-        if let Some(moved_id) = take_move_candidate(&mut missing_by_size, size) {
+        if let Some(moved_id) = take_move_candidate(&mut missing_by_size, size, &path_str) {
             plan.moves.push(PhotoMove {
                 id: moved_id,
                 new_dir: dir_str.clone(),
@@ -616,10 +617,20 @@ fn dir_has_images(dir: &Path) -> bool {
     false
 }
 
-/// Pop one missing-row id with the given size, if any (move candidate).
-fn take_move_candidate(missing_by_size: &mut HashMap<i64, Vec<i64>>, size: i64) -> Option<i64> {
-    let ids = missing_by_size.get_mut(&size)?;
-    ids.pop()
+/// Pop the id of the missing row with the content of the file at `path`, if
+/// any. The size selects the candidates. The content hash confirms one.
+fn take_move_candidate(
+    missing_by_size: &mut HashMap<i64, Vec<&IndexRow>>,
+    size: i64,
+    path: &str,
+) -> Option<i64> {
+    let rows = missing_by_size.get_mut(&size)?;
+    if rows.is_empty() {
+        return None;
+    }
+    let hash = crate::scan::hash_file(Path::new(path)).ok()?;
+    let i = rows.iter().position(|row| row.hash == hash)?;
+    Some(rows.remove(i).id)
 }
 
 /// Plan missing-marks for recorded folders under a root whose directory the
@@ -867,6 +878,76 @@ mod tests {
             assert_ne!(after.hash, before.hash);
             assert_eq!(exact_groups(&lib), 0);
         }
+    }
+
+    #[test]
+    fn move_needs_the_same_content() {
+        let tmp = TempDir::new("move");
+        let dir = tmp.0.join("lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, outside) = (dir.join("a.bmp"), tmp.0.join("a.bmp"));
+        let bmp = |path: &Path, v: u8| {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([v, v, v])).save(path).unwrap();
+        };
+        bmp(&a, 1);
+        bmp(&dir.join("other.bmp"), 2);
+        let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+        lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for id in reconcile_all(&lib, &cancel).added {
+            enrich(&lib, id);
+        }
+        let row = |name: &str| {
+            let fid = lib.folders().unwrap()[0].id;
+            let photos = lib.photos_in_folder(fid).unwrap();
+            photos.into_iter().find(|p| p.filename == name).unwrap()
+        };
+        let id = row("a.bmp").id;
+        lib.add_photo_tags(id, &["keep".to_string()], crate::model::TagSource::User)
+            .unwrap();
+        lib.set_photo_edit(&crate::model::PhotoEdit {
+            photo_id: id,
+            brightness: 7,
+            ..Default::default()
+        })
+        .unwrap();
+        let check = |name: &str| {
+            let p = row(name);
+            assert_eq!((p.id, p.missing), (id, false));
+            assert!(p.path.ends_with(name));
+            assert_eq!(lib.photo_tags(id).unwrap().len(), 1);
+            assert_eq!(lib.photo_edit(id).unwrap().brightness, 7);
+        };
+        let check_new = |name: &str| {
+            let p = row(name);
+            assert_ne!(p.id, id);
+            assert!(lib.photo_tags(p.id).unwrap().is_empty());
+            assert_eq!(lib.photo_edit(p.id).unwrap().brightness, 0);
+        };
+        let full = || reconcile_all_with(&lib, &cancel, true);
+
+        // Different content with the same size.
+        std::fs::rename(&a, &outside).unwrap();
+        full();
+        bmp(&dir.join("new.bmp"), 3);
+        assert_eq!(full().moved, 0);
+        check_new("new.bmp");
+        assert!(row("a.bmp").missing);
+
+        // The same content under a new name.
+        std::fs::rename(&outside, dir.join("renamed.bmp")).unwrap();
+        assert_eq!(full().moved, 1);
+        check("renamed.bmp");
+
+        // The file returns together with a copy.
+        std::fs::rename(dir.join("renamed.bmp"), &outside).unwrap();
+        full();
+        std::fs::rename(&outside, dir.join("renamed.bmp")).unwrap();
+        std::fs::copy(dir.join("renamed.bmp"), dir.join("copy.bmp")).unwrap();
+        let r = full();
+        assert_eq!((r.reappeared, r.moved), (1, 0));
+        check("renamed.bmp");
+        check_new("copy.bmp");
     }
 
     #[test]
