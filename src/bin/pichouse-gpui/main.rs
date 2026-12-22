@@ -2,6 +2,7 @@
 
 mod bg;
 mod dnd;
+mod export;
 mod grid;
 mod grid_cell;
 mod newfiles;

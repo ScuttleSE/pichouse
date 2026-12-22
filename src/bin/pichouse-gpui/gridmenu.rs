@@ -56,6 +56,14 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
             }
         }));
     }
+    {
+        let shared = g.read(cx).shared.clone();
+        let photos = photos.clone();
+        let label = if n == 1 { "Export…".to_string() } else { format!("Export {n} photos…") };
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            crate::export::export_photos(shared.clone(), photos.clone(), window, cx);
+        }));
+    }
 
     menu = menu.separator();
     {

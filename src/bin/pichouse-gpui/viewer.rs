@@ -36,7 +36,6 @@ pub struct Viewer {
 struct Slideshow {
     order: Vec<usize>,
     pos: usize,
-    secs: u64,
     looped: bool,
     paused: bool,
     gen: u64,
@@ -202,7 +201,7 @@ impl Viewer {
         if !was_fullscreen {
             window.toggle_fullscreen();
         }
-        self.show = Some(Slideshow { order, pos: 0, secs, looped, paused: false, gen, was_fullscreen });
+        self.show = Some(Slideshow { order, pos: 0, looped, paused: false, gen, was_fullscreen });
         self.arm_timer(gen, secs, window, cx);
         cx.notify();
     }
