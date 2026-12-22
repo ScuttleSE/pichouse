@@ -212,6 +212,10 @@ impl Root {
                     let p = p.clone();
                     this.props.update(cx, |pr, cx| pr.set_photos(vec![p], window, cx));
                 }
+                ViewerEvent::FacesChanged => {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                }
                 ViewerEvent::CropDone(c) => {
                     let c = *c;
                     let ed = this.props.read(cx).editor.clone();

@@ -22,6 +22,8 @@ pub enum ViewerEvent {
     Current(Photo),
     /// The user finished a crop drag.
     CropDone(CropPermille),
+    /// A face got a new owner. The root reloads the sidebar and the grid.
+    FacesChanged,
 }
 
 pub type CropPermille = crate::editor::CropPermille;
@@ -45,6 +47,10 @@ pub struct Viewer {
     area: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Bumped when the decode options change. A late decode is dropped.
     img_gen: u64,
+    /// True while the face boxes show.
+    show_faces: bool,
+    /// The face boxes of one photo: (photo id, boxes).
+    faces: (i64, Vec<crate::faceboxes::FaceBox>),
 }
 
 /// A running slideshow. The timer task stops when `gen` changes.
@@ -76,6 +82,8 @@ impl Viewer {
             drag_start: None,
             area: Default::default(),
             img_gen: 0,
+            show_faces: false,
+            faces: (0, Vec::new()),
         }
     }
 
@@ -89,10 +97,92 @@ impl Viewer {
         cx.notify();
     }
 
-    fn emit_current(&self, cx: &mut Context<Self>) {
+    fn emit_current(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.photos.get(self.index) {
             cx.emit(ViewerEvent::Current(p.clone()));
         }
+        self.load_faces(cx);
+    }
+
+    fn toggle_faces(&mut self, cx: &mut Context<Self>) {
+        self.show_faces = !self.show_faces;
+        self.load_faces(cx);
+        cx.notify();
+    }
+
+    /// Load the face boxes of the current photo when the boxes show.
+    fn load_faces(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.photos.get(self.index).map(|p| p.id) else { return };
+        if !self.show_faces {
+            return;
+        }
+        let lib = self.shared.lib.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::faceboxes::load(&lib, &[pid], crate::faceboxes::Kind::Both) });
+        cx.spawn(async move |this, cx| {
+            let mut map = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.photos.get(this.index).map(|p| p.id) == Some(pid) {
+                    this.faces = (pid, map.remove(&pid).unwrap_or_default());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the assign dialog for a face. After a change, load the boxes
+    /// again and tell the root.
+    fn assign_face(&mut self, b: &crate::faceboxes::FaceBox, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("viewer: assign face {} style = {}", b.id, b.style);
+        let me = cx.entity().downgrade();
+        let done = move |_: &mut Window, cx: &mut App| {
+            let _ = me.update(cx, |v, cx| {
+                v.load_faces(cx);
+                cx.emit(ViewerEvent::FacesChanged);
+            });
+        };
+        if b.style {
+            crate::characters::assign_style_face_dialog(self.shared.clone(), b.id, done, window, cx);
+        } else {
+            crate::people::assign_face_dialog(self.shared.clone(), b.id, done, window, cx);
+        }
+    }
+
+    /// The face boxes of the current photo, placed on the displayed image.
+    fn face_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = self.photos.get(self.index)?;
+        if !self.show_faces || self.crop.is_some() || self.faces.0 != p.id {
+            return None;
+        }
+        let r = self.image_rect()?;
+        let a = self.area.get();
+        let rect = (
+            f32::from(r.origin.x - a.origin.x),
+            f32::from(r.origin.y - a.origin.y),
+            f32::from(r.size.width),
+            f32::from(r.size.height),
+        );
+        let mut d = div().absolute().inset_0();
+        for (i, b) in self.faces.1.iter().enumerate() {
+            let el = crate::faceboxes::element(b, rect, false).id(("vface", i));
+            if b.id == 0 {
+                d = d.child(el);
+                continue;
+            }
+            let b = b.clone();
+            d = d.child(
+                el.cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff22)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.assign_face(&b, window, cx);
+                    })),
+            );
+        }
+        Some(d)
     }
 
     pub fn is_slideshow(&self) -> bool {
@@ -461,6 +551,7 @@ impl Render for Viewer {
                                 .inset_0(),
                         )
                         .when_some(self.crop_overlay(), |d, o| d.child(o))
+                        .when_some(self.face_overlay(cx), |d, o| d.child(o))
                         .when(self.crop.is_some(), |d| {
                             d.cursor_crosshair()
                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -530,6 +621,17 @@ impl Render for Viewer {
                     )
                     .child(title)
                     .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("viewer-faces")
+                            .px_2()
+                            .rounded_sm()
+                            .bg(if self.show_faces { rgb(0x2f4f7f) } else { rgb(0x333338) })
+                            .hover(|d| d.bg(rgb(0x3a3a44)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_faces(cx)))
+                            .child("Faces"),
+                    )
                     .child(
                         div()
                             .id("viewer-slideshow")
