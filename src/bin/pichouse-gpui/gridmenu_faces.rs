@@ -354,6 +354,16 @@ fn next_photo(
     }
 }
 
+/// Quick assignment of a photo-id list from outside the grid menu, for
+/// example from the sidebar album menu.
+pub fn quick_assign_ids(grid: WeakEntity<Grid>, shared: Arc<Shared>, ids: Vec<i64>, style: bool, window: &mut Window, cx: &mut App) {
+    if ids.is_empty() {
+        return;
+    }
+    let c = Ctx { grid, shared, ids, source: None };
+    quick_assign(&c, style, window, cx);
+}
+
 /// Quick assignment: put the face of each photo with exactly one face into
 /// one batch and open the assign dialog for it. After the dialog, select
 /// the photos with more than one face.

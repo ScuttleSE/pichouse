@@ -1,7 +1,9 @@
 //! pichouse GPUI front end (work in progress on the `gpui` branch).
 
 mod people;
+mod aitag;
 mod altpreview;
+mod dedup;
 mod bg;
 mod charactersview;
 #[allow(dead_code)]
@@ -25,6 +27,7 @@ mod tagpopover;
 mod groupsort;
 mod gridmenu;
 mod gridmenu_faces;
+mod pathtip;
 mod properties;
 mod root;
 #[allow(dead_code)]
@@ -47,7 +50,10 @@ mod sidebar_albumtree;
 mod sidebar_dialogs;
 mod sidebar_nftree;
 mod thumbs;
+mod tagmanager;
 mod viewer;
+mod vrules;
+mod watcher;
 
 use std::sync::Arc;
 

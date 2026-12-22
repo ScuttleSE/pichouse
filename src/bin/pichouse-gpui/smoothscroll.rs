@@ -87,7 +87,7 @@ pub fn layer<H: ScrollbarHandle + Clone>(motion: &MotionRef, handle: &H) -> impl
         move |bounds, _, window, _| {
             let motion = motion.clone();
             let handle = handle.clone();
-            window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) {
                     return;
                 }

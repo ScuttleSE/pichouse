@@ -664,6 +664,7 @@ impl Grid {
                 }
                 let p = &self.photos[visible[vi]];
                 let pid = p.id;
+                let tip_path = p.path.clone();
                 let sel = self.selected.contains(&pid);
                 let cur = self.cursor == Some(vi);
                 let mut inner = div()
@@ -727,12 +728,14 @@ impl Grid {
                     );
                 }
                 let payload = if sel { drag_ids.clone() } else { vec![pid] };
+                let tip_shared = self.shared.clone();
                 r = r.child(
                     div()
                         .id(("cell", vi))
                         .size(cell)
                         .p(px(margin))
                         .group(grid_cell::CELL_GROUP)
+                        .tooltip(move |window, cx| crate::pathtip::build(&tip_shared, tip_path.clone(), window, cx))
                         .on_drag(crate::dnd::DraggedPhotos { ids: payload }, |d, _, _, cx| cx.new(|_| d.clone()))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(vi, ev, cx)))
                         .on_mouse_down(

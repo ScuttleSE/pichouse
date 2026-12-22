@@ -204,6 +204,11 @@ pub enum SidebarEvent {
     /// Persons, characters, or their groups changed. The root reloads the
     /// People and Characters views.
     FacesChanged,
+    /// Scan the faces of an album (routed by its face type) or of folders
+    /// (routed per folder). `rescan` clears the old scan state first.
+    ScanFaces { album: Option<i64>, folders: Vec<i64>, rescan: bool },
+    /// Quick assignment of the one-face photos in an album tree.
+    QuickAssign { album: i64, style: bool },
 }
 
 /// Where a drop lands.
@@ -1269,6 +1274,20 @@ impl Sidebar {
                 menu = menu
                     .item(mi(&sb, "New Sub-Album…", move |s, w, cx| s.prompt_create_valbum(id, w, cx)))
                     .item(mi(&sb, "Rename Album…", move |s, w, cx| s.prompt_rename_valbum(id, w, cx)))
+                    .item(mi(&sb, "Edit Rules…", move |s, w, cx| {
+                        let me = cx.entity().downgrade();
+                        let name = s.valbum_name(id);
+                        crate::vrules::open_rules_editor(
+                            s.shared.clone(),
+                            id,
+                            &name,
+                            move |_, cx| {
+                                let _ = me.update(cx, |s, cx| s.changed(cx));
+                            },
+                            w,
+                            cx,
+                        );
+                    }))
                     .item(mi(&sb, "Delete Album", move |s, w, cx| s.prompt_delete_valbum(id, w, cx)));
             }
             Key::Album(id) => {
@@ -1296,6 +1315,19 @@ impl Sidebar {
                         .item(mi(&sb2, "Photo", move |s, _, cx| s.set_kind(id, AlbumKind::Photo, cx)))
                         .item(mi(&sb2, "Art", move |s, _, cx| s.set_kind(id, AlbumKind::Art, cx)))
                 });
+                menu = menu
+                    .item(mi(&sb, "Scan faces in album", move |_, _, cx| {
+                        cx.emit(SidebarEvent::ScanFaces { album: Some(id), folders: Vec::new(), rescan: false })
+                    }))
+                    .item(mi(&sb, "Rescan faces in album", move |_, _, cx| {
+                        cx.emit(SidebarEvent::ScanFaces { album: Some(id), folders: Vec::new(), rescan: true })
+                    }))
+                    .item(mi(&sb, "Assign to Character (one-face photos)…", move |_, _, cx| {
+                        cx.emit(SidebarEvent::QuickAssign { album: id, style: true })
+                    }))
+                    .item(mi(&sb, "Assign to Person (one-face photos)…", move |_, _, cx| {
+                        cx.emit(SidebarEvent::QuickAssign { album: id, style: false })
+                    }));
             }
             Key::Folder(_) | Key::NfDir(_) | Key::NfParent(_) => {
                 let drag = key.drag().unwrap();
@@ -1325,6 +1357,12 @@ impl Sidebar {
                         }))
                         .item(mi(&sb, "Rescan all thumbnails (all)", move |_, _, cx| {
                             cx.emit(SidebarEvent::RescanFolder(fid))
+                        }))
+                        .item(mi(&sb, "Scan faces in folder", move |_, _, cx| {
+                            cx.emit(SidebarEvent::ScanFaces { album: None, folders: vec![fid], rescan: false })
+                        }))
+                        .item(mi(&sb, "Rescan faces in folder", move |_, _, cx| {
+                            cx.emit(SidebarEvent::ScanFaces { album: None, folders: vec![fid], rescan: true })
                         }));
                 }
             }

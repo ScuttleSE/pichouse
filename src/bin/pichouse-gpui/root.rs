@@ -20,6 +20,8 @@ use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
 use crate::facescan::{FaceScan, FaceScanEvent};
 use crate::stylefacescan::{StyleFaceScan, StyleScanEvent};
+use crate::aitag::{AiTagEvent, AiTagger};
+use crate::dedup::{DedupEvent, DedupView};
 use crate::Shared;
 
 pub const SIDEBAR_W: f32 = 300.0;
@@ -53,6 +55,10 @@ pub struct Root {
     settings_win: Option<AnyWindowHandle>,
     face_scan: Entity<FaceScan>,
     style_scan: Entity<StyleFaceScan>,
+    ai: Entity<AiTagger>,
+    dedup: Entity<DedupView>,
+    /// The duplicate results show in the center.
+    show_dedup: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -81,6 +87,21 @@ impl Root {
         let chars = cx.new(|cx| CharactersView::new(shared.clone(), window, cx));
         let face_scan = cx.new(|cx| FaceScan::new(shared.clone(), cx));
         let style_scan = cx.new(|cx| StyleFaceScan::new(shared.clone(), cx));
+        let ai = cx.new(|cx| AiTagger::new(shared.clone(), cx));
+        let dedup = cx.new(|cx| DedupView::new(shared.clone(), cx));
+        let changes = crate::watcher::start(shared.lib.clone());
+        cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                let ok = this.update(cx, |this, cx| {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let subs = vec![
             cx.subscribe(&face_scan, |this, _, ev: &FaceScanEvent, cx| match ev {
                 FaceScanEvent::Status(m) => this.set_message(m.clone(), cx),
@@ -88,6 +109,30 @@ impl Root {
                 FaceScanEvent::NewCounts(c) => {
                     let c = c.clone();
                     this.faces.update(cx, |v, cx| v.set_new_counts(c, cx));
+                }
+            }),
+            cx.subscribe_in(&ai, window, |this, _, ev: &AiTagEvent, window, cx| match ev {
+                AiTagEvent::Status(m) => this.set_message(m.clone(), cx),
+                AiTagEvent::Refresh | AiTagEvent::Done => this.tags_changed(window, cx),
+            }),
+            cx.subscribe(&dedup, |this, _, ev: &DedupEvent, cx| match ev {
+                DedupEvent::Status(m) => this.set_message(m.clone(), cx),
+                DedupEvent::Show => {
+                    this.viewer_open = false;
+                    this.face_view = None;
+                    this.show_newfiles = false;
+                    this.show_dedup = true;
+                    this.title = "Duplicates".into();
+                    cx.notify();
+                }
+                DedupEvent::Close => {
+                    this.show_dedup = false;
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                    cx.notify();
+                }
+                DedupEvent::LibraryChanged => {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                    this.grid.update(cx, |g, cx| g.reload(cx));
                 }
             }),
             cx.subscribe(&style_scan, |this, _, ev: &StyleScanEvent, cx| match ev {
@@ -116,6 +161,7 @@ impl Root {
             }),
             cx.subscribe_in(&sidebar, window, |this, _, ev: &SidebarEvent, window, cx| match ev {
                 SidebarEvent::Select(src, name) => {
+                    this.show_dedup = false;
                     this.title = name.clone();
                     this.face_view = None;
                     this.back_to = None;
@@ -131,6 +177,7 @@ impl Root {
                     f.focus(window, cx);
                 }
                 SidebarEvent::ShowDir { path, unassigned_only, title } => {
+                    this.show_dedup = false;
                     this.title = title.clone();
                     this.close_viewer(window, cx);
                     this.show_newfiles = false;
@@ -140,6 +187,7 @@ impl Root {
                     this.grid.update(cx, |g, cx| g.show(src, cx));
                 }
                 SidebarEvent::Faces(nav) => {
+                    this.show_dedup = false;
                     this.close_viewer(window, cx);
                     this.show_newfiles = false;
                     this.back_to = None;
@@ -166,6 +214,24 @@ impl Root {
                         }
                     }
                     cx.notify();
+                }
+                SidebarEvent::ScanFaces { album, folders, rescan } => {
+                    this.scan_faces_in(*album, folders.clone(), *rescan, cx);
+                }
+                SidebarEvent::QuickAssign { album, style } => {
+                    let (album, style) = (*album, *style);
+                    let lib = this.shared.lib.clone();
+                    let work = cx.background_executor().spawn(async move {
+                        lib.photos_in_album_tree(album).unwrap_or_default().into_iter().map(|p| p.id).collect::<Vec<i64>>()
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let ids = work.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            let grid = this.grid.downgrade();
+                            crate::gridmenu_faces::quick_assign_ids(grid, this.shared.clone(), ids, style, window, cx);
+                        });
+                    })
+                    .detach();
                 }
                 SidebarEvent::FacesChanged => {
                     this.faces.update(cx, |v, cx| v.reload(cx));
@@ -336,6 +402,9 @@ impl Root {
             settings_win: None,
             face_scan,
             style_scan,
+            ai,
+            dedup,
+            show_dedup: false,
             _subs: subs,
         }
     }
@@ -498,6 +567,190 @@ impl Root {
         cx.notify();
     }
 
+    /// Scan the faces of an album or of folders. An album uses its face type
+    /// (Photo or Art). Folders use the face type of their albums. Photos
+    /// without thumbnails get them first.
+    fn scan_faces_in(&mut self, album: Option<i64>, folders: Vec<i64>, rescan: bool, cx: &mut Context<Self>) {
+        let lib = self.shared.lib.clone();
+        log::debug!("root: scan faces album = {album:?} folders = {folders:?} rescan = {rescan}");
+        let split = cx.background_executor().spawn({
+            let lib = lib.clone();
+            async move {
+                match album {
+                    Some(aid) => {
+                        let f = lib.folders_under_album(aid).unwrap_or_default();
+                        if lib.album_effective_kind(aid).unwrap_or(1) == 2 {
+                            (Vec::new(), f)
+                        } else {
+                            (f, Vec::new())
+                        }
+                    }
+                    None => {
+                        let art = lib.art_folder_ids().unwrap_or_default();
+                        folders.into_iter().filter(|f| *f != 0).partition(|f| !art.contains(f))
+                    }
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let (photo, art): (Vec<i64>, Vec<i64>) = split.await;
+            if photo.is_empty() && art.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_message("This album has no folders to scan. Add folders to the album first.".into(), cx)
+                });
+                return;
+            }
+            for (style, folders) in [(false, photo), (true, art)] {
+                if folders.is_empty() {
+                    continue;
+                }
+                let ready = this.update(cx, |this, cx| this.face_scan_ready(style, cx)).unwrap_or(false);
+                if !ready {
+                    continue;
+                }
+                // Make the missing thumbnails first. The scan reads them.
+                let lib2 = lib.clone();
+                let f2 = folders.clone();
+                let needs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if rescan {
+                            let _ = if style { lib2.clear_style_face_scan_in(&f2) } else { lib2.clear_face_scan_in(&f2) };
+                        }
+                        lib2.photos_needing_enrichment_in(&f2).unwrap_or_default()
+                    })
+                    .await;
+                if !needs.is_empty() {
+                    let n = needs.len();
+                    let _ = this.update(cx, |this, cx| {
+                        this.bg.update(cx, |b, _| b.enqueue_visible(needs));
+                        this.set_message(format!("Generating thumbnails for {n} photos before the face scan…"), cx);
+                    });
+                    loop {
+                        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                        let lib2 = lib.clone();
+                        let f2 = folders.clone();
+                        let left = cx
+                            .background_executor()
+                            .spawn(async move { lib2.photos_needing_enrichment_in(&f2).map(|v| v.len()).unwrap_or(0) })
+                            .await;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                let lib2 = lib.clone();
+                let ids = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if style {
+                            lib2.photos_needing_style_face_scan_in(&folders, 100_000)
+                        } else {
+                            lib2.photos_needing_face_scan_in(&folders, 100_000)
+                        }
+                        .unwrap_or_default()
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if ids.is_empty() {
+                        this.set_message("No photos here need a face scan.".into(), cx);
+                    } else if style {
+                        this.style_scan.update(cx, |s, cx| s.run(ids, cx));
+                    } else {
+                        this.face_scan.update(cx, |s, cx| s.run(ids, cx));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Check that a face system is on, has its models, and is idle. Show
+    /// the reason in the status bar when it is not ready.
+    fn face_scan_ready(&mut self, style: bool, cx: &mut Context<Self>) -> bool {
+        let lib = &self.shared.lib;
+        let (enabled, ready, running, name) = if style {
+            let c = pichouse::prefs::load_styleface_config(lib);
+            (c.enabled, c.models_ready(), self.style_scan.read(cx).is_running(), "Stylised face detection")
+        } else {
+            let c = pichouse::prefs::load_face_config(lib);
+            (c.enabled, c.models_ready(), self.face_scan.read(cx).is_running(), "Face detection")
+        };
+        let why = if !enabled {
+            Some(format!("{name} is off. Turn it on in Settings."))
+        } else if !ready {
+            Some(format!("{name}: the models are not downloaded. Download them in Settings."))
+        } else if running {
+            Some(format!("{name}: a scan is already running."))
+        } else {
+            None
+        };
+        match why {
+            Some(m) => {
+                self.set_message(m, cx);
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Tags changed outside the grid. Reload the tag icons and the
+    /// properties panel.
+    fn tags_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |g, cx| g.refresh_tag_state(cx));
+        let sel = self.grid.read(cx).selected_photos();
+        self.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
+    }
+
+    /// The Tools menu of the toolbar.
+    fn tools_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::button::Button;
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let me = cx.entity().downgrade();
+        Button::new("tools").label("Tools").dropdown_menu(move |menu, _, _| {
+            let item = |label: &'static str, f: fn(&mut Root, &mut Window, &mut Context<Root>)| {
+                let me = me.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = me.update(cx, |r, cx| f(r, window, cx));
+                })
+            };
+            menu.item(item("AI tag current folder", |r, _, cx| {
+                match r.grid.read(cx).source.clone() {
+                    Some(Source::Folder(fid)) => r.ai.update(cx, |a, cx| a.tag_folder(fid, cx)),
+                    _ => r.set_message("Open a folder first.".into(), cx),
+                }
+            }))
+            .item(item("AI tag library", |r, _, cx| r.ai.update(cx, |a, cx| a.tag_library(cx))))
+            .item(item("AI tag selected photo", |r, _, cx| {
+                match r.grid.read(cx).selected_photos().into_iter().next() {
+                    Some(p) => r.ai.update(cx, |a, cx| a.tag_photo(p, cx)),
+                    None => r.set_message("Select a photo first.".into(), cx),
+                }
+            }))
+            .separator()
+            .item(item("Tag Manager…", |r, window, cx| {
+                let me = cx.entity().downgrade();
+                crate::tagmanager::open_tag_manager(
+                    r.shared.clone(),
+                    move |window, cx| {
+                        let _ = me.update(cx, |r, cx| r.tags_changed(window, cx));
+                    },
+                    window,
+                    cx,
+                );
+            }))
+            .item(item("Find Duplicates…", |r, window, cx| r.open_dedup(window, cx)))
+        })
+    }
+
+    fn open_dedup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = match self.grid.read(cx).source {
+            Some(Source::Folder(fid)) => Some(fid),
+            _ => None,
+        };
+        self.dedup.update(cx, |d, cx| d.open_dialog(folder, window, cx));
+    }
+
     fn set_message(&mut self, m: String, cx: &mut Context<Self>) {
         self.message = m;
         cx.notify();
@@ -568,6 +821,7 @@ impl Root {
             .child(tool_button("slideshow", "Slideshow", cx.listener(|this, _, window, cx| {
                 this.play_slideshow(window, cx);
             })))
+            .child(self.tools_menu(cx))
             .child(tool_button("settings", "Settings", cx.listener(|this, _, window, cx| {
                 this.open_settings(window, cx);
             })))
@@ -577,7 +831,10 @@ impl Root {
     }
 
     fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let scanning = self.face_scan.read(cx).is_running() || self.style_scan.read(cx).is_running();
+        let scanning = self.face_scan.read(cx).is_running()
+            || self.style_scan.read(cx).is_running()
+            || self.ai.read(cx).is_running()
+            || self.dedup.read(cx).is_running();
         let g = self.grid.read(cx);
         let text = if g.is_loading() {
             "Loading…".to_string()
@@ -616,6 +873,8 @@ impl Root {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.face_scan.update(cx, |s, _| s.cancel());
                             this.style_scan.update(cx, |s, _| s.cancel());
+                            this.ai.update(cx, |s, _| s.cancel());
+                            this.dedup.update(cx, |s, _| s.cancel());
                             this.set_message("Cancelling…".into(), cx);
                         }))
                         .child("Cancel"),
@@ -631,6 +890,7 @@ impl Render for Root {
         let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - props_w - 20.0;
         self.grid.update(cx, |g, _| g.width = grid_w.max(100.0));
         self.newfiles.update(cx, |v, _| v.width = grid_w.max(100.0));
+        self.dedup.update(cx, |v, _| v.width = grid_w.max(100.0));
         div()
             .size_full()
             .relative()
@@ -665,6 +925,8 @@ impl Render for Root {
                     .child(div().flex_1().min_w_0().h_full().relative().map(|d| {
                         if self.viewer_open && !slideshow {
                             d.child(self.viewer.clone())
+                        } else if self.show_dedup {
+                            d.child(self.dedup.clone())
                         } else if self.face_view == Some(false) {
                             d.child(self.faces.clone())
                         } else if self.face_view == Some(true) {
