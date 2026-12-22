@@ -1,0 +1,82 @@
+# GPUI port
+
+This file guides the port of the GTK4 UI (`src/ui/`) to GPUI
+(`src/bin/pichouse-gpui/`). The work happens on the `gpui` branch. `main`
+does not change until the merge.
+
+## Build and test
+
+- Build: `cargo build --release --bin pichouse-gpui`.
+- The GPUI build needs Rust 1.100 or later and `libxkbcommon-x11-dev`.
+- No display is available on the build machine. The user runs the binary on
+  a different machine and reports the results.
+- Do not commit from a subagent. The lead agent commits.
+
+## Crates
+
+- `gpui-kit` 1.1 re-exports GPUI 0.3 (`gpui_kit::*`, `gpui_kit::prelude::*`)
+  and gpui-component (`gpui_kit::component`).
+- Sources: `~/.cargo/registry/src/*/gpui-0.3.0`, `gpui-component-1.1.0`,
+  `gpui-base-1.1.0`, `gpui_platform_linux-0.3.0`. Grep them for exact APIs.
+  Do not guess an API.
+- The non-UI code is the library crate `pichouse` (`src/lib.rs`): `db`,
+  `model`, `prefs`, `thumb`, `scan`, `reconcile`, `edit`, `face`,
+  `styleface`, `ai`, `immich`, `ptr`, `dedup`, `phash`.
+
+## Conventions
+
+- `crate::Shared` holds `lib: Arc<Library>`, `gen: Arc<thumb::Generator>`,
+  and `prefs: Prefs`.
+- A view is an `Entity<T>` with `impl Render`. A view talks to its parent
+  with `cx.emit(Event)` and `impl EventEmitter<Event>`. The parent uses
+  `cx.subscribe_in`.
+- `root.rs` owns the layout and connects the views. Only the lead agent
+  edits `root.rs`.
+- Run slow DB queries and file work on `cx.background_executor().spawn`.
+  Read the result in `cx.spawn(async move |this, cx| ...)`.
+  Never block the UI thread with a full table scan or file decode.
+- Long-running workers use `std::thread` and an `async_channel` back to the
+  UI. See `bg.rs`.
+- Images: convert RGBA to BGRA and make an `Arc<RenderImage>`
+  (`thumbs::to_render_image`). Free a replaced image with
+  `cx.drop_image(img, Some(window))`.
+- Context menus: `gpui_kit::component::menu::{ContextMenuExt, PopupMenu,
+  PopupMenuItem}`. See `gridmenu.rs`.
+- Dialogs: `gpui_kit::component::WindowExt::open_dialog`. Make an Enter key
+  press in a text input do the same as the OK button. See `gridmenu.rs`.
+- The GPUI Wayland clipboard sends text only. Use `wl-copy` or `xclip` for
+  images.
+- Colors: window `0x1c1c1f`, panels `0x202024`, borders `0x303036`, text
+  `0xdddddd`, muted text `0x888888`, selection `0x2f4f7f`, hover `0x2c2c33`,
+  accent `0x4a90e2`, unconfirmed AI tag `0x6a8fc0`.
+- Setting keys are the constants in `src/prefs.rs`. Use the same keys as the
+  GTK UI, so both UIs share the settings.
+- Write comments in short, plain, active-voice sentences.
+
+## Parity checklist
+
+Phase 1: core
+- [x] Sidebar tree: albums, folders, virtual albums, New Files, Missing Files
+- [x] Grid: virtual list, thumbnails, selection, keys, search by file name
+- [x] Viewer: navigation, rotate
+- [x] Enrichment, reconcile, refresh, full check, generate thumbnails
+- [x] Grid menu: copy, show source folder, rotate, virtual album actions
+- [x] Properties: Pic Info and Tags tabs
+- [ ] Sidebar menus: album, folder, virtual album, section rows
+- [ ] Sidebar drag and drop: folders to albums, album to album, photos to
+      virtual albums
+- [ ] New folders tree (`nftree.rs`) and synthetic directory nodes
+- [ ] Sidebar expansion is saved in the DB
+- [ ] New Files view grouped by folder (`newfiles.rs`)
+- [ ] Tag entry with autocomplete (`tagentry.rs`)
+- [ ] Tag popover and tag icon on grid cells (`tagpopover.rs`)
+- [ ] `tag:` search
+- [ ] Grid crop focus on faces, hover fade, cell margin (`thumbpic.rs`)
+- [ ] Keyboard shortcuts (`shortcuts.rs`)
+
+Phase 2: settings dialog and all panes.
+Phase 3: editor, export, viewer extras, slideshow.
+Phase 4: faces and characters.
+Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,
+virtual album rules, mosaic, path tooltip.
+Phase 6: remove GTK and prepare CI for the merge.

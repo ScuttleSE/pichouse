@@ -1,7 +1,14 @@
 //! pichouse GPUI front end (work in progress on the `gpui` branch).
 
 mod bg;
+mod dnd;
 mod grid;
+#[allow(dead_code)]
+mod newfiles;
+#[allow(dead_code)]
+mod tagentry;
+#[allow(dead_code)]
+mod tagpopover;
 mod gridmenu;
 mod properties;
 mod root;
