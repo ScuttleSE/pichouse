@@ -21,6 +21,83 @@ type Viewport = Arc<Mutex<Option<Size>>>;
 type Image = Arc<RenderImage>;
 type Output = Result<(Image, Duration), String>;
 
+const CAPTURE_COUNT: usize = 5;
+
+// Keep the exact BGRA image that the worker sends to GPUI. Only the PNG writer copies pixels.
+struct Capture {
+    image: Image,
+    file: i64,
+    session: usize,
+    index: usize,
+    pts: Duration,
+}
+
+impl Capture {
+    fn start() -> Option<Sender<Self>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("PICHOUSE_FRAMES").filter(|p| !p.is_empty())?,
+        );
+        let (tx, rx) = bounded::<Self>(CAPTURE_COUNT);
+        thread::spawn(move || {
+            if let Err(e) = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+            {
+                log::warn!("Cannot create the video capture directory: {e}");
+                return;
+            }
+            while let Ok(frame) = rx.recv_blocking() {
+                let path = dir.join(format!(
+                    "{}-session{:04}-file{}-frame{}-{}us-image{}.png",
+                    std::process::id(),
+                    frame.session,
+                    frame.file,
+                    frame.index,
+                    frame.pts.as_micros(),
+                    frame.image.id.0
+                ));
+                match frame.save(&path) {
+                    Ok(()) => log::info!("Video capture: {}", path.display()),
+                    Err(e) => log::warn!("Cannot save {}: {e}", path.display()),
+                }
+            }
+        });
+        Some(tx)
+    }
+
+    fn save(&self, path: &std::path::Path) -> image::ImageResult<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let size = self.image.size(0);
+        let mut rgba = self
+            .image
+            .as_bytes(0)
+            .ok_or(std::io::ErrorKind::InvalidData)
+            .map_err(std::io::Error::from)?
+            .to_vec();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        image::write_buffer_with_format(
+            &mut writer,
+            &rgba,
+            size.width.0 as u32,
+            size.height.0 as u32,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )?;
+        writer.flush()?;
+        Ok(())
+    }
+}
+
 pub(crate) mod paint;
 
 // Measure from selection. GPUI paint precedes submission to the compositor.
@@ -68,8 +145,11 @@ impl Worker {
     pub fn new(lib: Arc<Library>) -> Self {
         let (tx, rx) = bounded::<Request>(1);
         thread::spawn(move || {
+            let capture = Capture::start();
+            let mut session = 0;
             while let Ok(request) = rx.recv_blocking() {
-                if let Err(error) = request.run(&lib) {
+                session += 1;
+                if let Err(error) = request.run(&lib, capture.as_ref(), session) {
                     if !request.frames.is_closed() {
                         log::warn!("Video {}: {error}", request.key.id);
                         let _ = request.frames.force_send(Err(error));
@@ -91,7 +171,12 @@ impl Request {
         })
     }
 
-    fn run(&self, lib: &Library) -> Result<(), String> {
+    fn run(
+        &self,
+        lib: &Library,
+        capture: Option<&Sender<Capture>>,
+        session: usize,
+    ) -> Result<(), String> {
         if self.frames.is_closed() {
             return Ok(());
         }
@@ -121,7 +206,13 @@ impl Request {
             ));
         }
         let mut player = pichouse_playback::open(path.into(), config).map_err(|e| e.to_string())?;
-        self.play(&mut *player, rotation, config.max_output_size)
+        self.play(
+            &mut *player,
+            rotation,
+            config.max_output_size,
+            capture,
+            session,
+        )
     }
 
     fn play(
@@ -129,6 +220,8 @@ impl Request {
         player: &mut dyn Playback,
         rotation: i32,
         mut size: Option<Size>,
+        capture: Option<&Sender<Capture>>,
+        session: usize,
     ) -> Result<(), String> {
         if self.frames.is_closed() {
             return Ok(());
@@ -142,6 +235,7 @@ impl Request {
         player.command(Command::Play);
         let mut displayed = false;
         let mut traced = 0;
+        let mut captured = 0;
         while !self.frames.is_closed() {
             let current = self.size(rotation);
             if size != current {
@@ -182,6 +276,19 @@ impl Request {
                     ));
                 }
                 let image = prepare(&frame, rotation)?;
+                if let Some(tx) = capture.filter(|_| captured < CAPTURE_COUNT) {
+                    captured += 1;
+                    let job = Capture {
+                        image: image.clone(),
+                        file: self.key.id,
+                        session,
+                        index: captured,
+                        pts: frame.pts,
+                    };
+                    if tx.try_send(job).is_err() {
+                        log::warn!("Video capture skipped session {session} frame {captured}. The writer is busy or unavailable.");
+                    }
+                }
                 if let Some(t) = trace {
                     t.event(format_args!(
                         "ready image={} pts={:?}",
@@ -377,6 +484,26 @@ mod tests {
             bgra: [1, 2, 3, 255, 4, 5, 6, 255].into(),
             pts: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn capture_preserves_display_orientation_and_color() {
+        let path =
+            std::env::temp_dir().join(format!("pichouse-capture-{}.png", std::process::id()));
+        let job = super::Capture {
+            image: prepare(&frame(), 90).unwrap(),
+            file: 1,
+            session: 1,
+            index: 1,
+            pts: Duration::ZERO,
+        };
+        job.save(&path).unwrap();
+        assert!(job.save(&path).is_err());
+        let png = image::open(&path).unwrap().into_rgba8();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(png.dimensions(), (1, 2));
+        assert_eq!(png.as_raw(), &[3, 2, 1, 255, 6, 5, 4, 255]);
+        assert_eq!(job.image.as_bytes(0).unwrap(), frame().bgra.as_ref());
     }
 
     #[test]
