@@ -11,6 +11,10 @@ use crate::grid::{Grid, GridEvent};
 use crate::newfiles::{NewFilesEvent, NewFilesView};
 use crate::settings::SettingsEvent;
 use crate::editor::EditEvent;
+use crate::charactersview::{CharactersView, CharactersViewEvent};
+use crate::facesview::{FacesView, FacesViewEvent};
+use crate::grid::Source;
+use crate::sidebar::FacesNav;
 use crate::properties::{Properties, PropertiesEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
@@ -34,6 +38,12 @@ pub struct Root {
     props_visible: bool,
     newfiles: Entity<NewFilesView>,
     show_newfiles: bool,
+    faces: Entity<FacesView>,
+    chars: Entity<CharactersView>,
+    /// The People (false) or Characters (true) view shows in the center.
+    face_view: Option<bool>,
+    /// The grid shows photos opened from this view. A Back button returns.
+    back_to: Option<bool>,
     message: String,
     viewer_open: bool,
     title: String,
@@ -62,10 +72,34 @@ impl Root {
         });
         bg.update(cx, |b, cx| b.reconcile(false, false, cx));
 
+        let faces = cx.new(|cx| FacesView::new(shared.clone(), window, cx));
+        let chars = cx.new(|cx| CharactersView::new(shared.clone(), window, cx));
         let subs = vec![
+            cx.subscribe_in(&faces, window, |this, _, ev: &FacesViewEvent, _, cx| match ev {
+                FacesViewEvent::OpenPerson(id, name) => this.open_face_source(Source::Person(*id), name, false, cx),
+                FacesViewEvent::OpenCluster(id, name) => this.open_face_source(Source::Cluster(*id), name, false, cx),
+                FacesViewEvent::LibraryChanged => this.sidebar.update(cx, |s, cx| s.reload(cx)),
+                FacesViewEvent::Status(m) => {
+                    this.message = m.clone();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&chars, window, |this, _, ev: &CharactersViewEvent, _, cx| match ev {
+                CharactersViewEvent::OpenCharacter(id, name) => this.open_face_source(Source::Character(*id), name, true, cx),
+                CharactersViewEvent::OpenStyleCluster(id, name) => {
+                    this.open_face_source(Source::StyleCluster(*id), name, true, cx)
+                }
+                CharactersViewEvent::LibraryChanged => this.sidebar.update(cx, |s, cx| s.reload(cx)),
+                CharactersViewEvent::Status(m) => {
+                    this.message = m.clone();
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&sidebar, window, |this, _, ev: &SidebarEvent, window, cx| match ev {
                 SidebarEvent::Select(src, name) => {
                     this.title = name.clone();
+                    this.face_view = None;
+                    this.back_to = None;
                     this.close_viewer(window, cx);
                     this.show_newfiles = *src == crate::grid::Source::NewFiles;
                     if this.show_newfiles {
@@ -81,11 +115,38 @@ impl Root {
                     this.title = title.clone();
                     this.close_viewer(window, cx);
                     this.show_newfiles = false;
+                    this.face_view = None;
+                    this.back_to = None;
                     let src = crate::grid::Source::UnderDir(path.clone(), *unassigned_only);
                     this.grid.update(cx, |g, cx| g.show(src, cx));
                 }
                 SidebarEvent::Faces(nav) => {
-                    log::debug!("root: faces nav {nav:?} (view not yet ported)");
+                    this.close_viewer(window, cx);
+                    this.show_newfiles = false;
+                    this.back_to = None;
+                    match nav.clone() {
+                        FacesNav::People => {
+                            this.title = "People".into();
+                            this.face_view = Some(false);
+                            this.faces.update(cx, |v, cx| v.show_top(cx));
+                        }
+                        FacesNav::PersonGroup(gid, name) => {
+                            this.title = name;
+                            this.face_view = Some(false);
+                            this.faces.update(cx, |v, cx| v.show_group(gid, cx));
+                        }
+                        FacesNav::Characters => {
+                            this.title = "Characters".into();
+                            this.face_view = Some(true);
+                            this.chars.update(cx, |v, cx| v.show_top(cx));
+                        }
+                        FacesNav::CharGroup(gid, name) => {
+                            this.title = name;
+                            this.face_view = Some(true);
+                            this.chars.update(cx, |v, cx| v.show_group(gid, cx));
+                        }
+                    }
+                    cx.notify();
                 }
                 SidebarEvent::LibraryChanged => {
                     this.grid.update(cx, |g, cx| g.reload(cx));
@@ -232,6 +293,10 @@ impl Root {
             props,
             newfiles,
             show_newfiles: false,
+            faces,
+            chars,
+            face_view: None,
+            back_to: None,
             props_visible: shared_props_visible,
             message: String::new(),
             viewer_open: false,
@@ -240,6 +305,29 @@ impl Root {
             settings_win: None,
             _subs: subs,
         }
+    }
+
+    /// Show the photos of a face group in the grid, with a Back button.
+    fn open_face_source(&mut self, src: Source, name: &str, style: bool, cx: &mut Context<Self>) {
+        self.title = name.to_string();
+        self.face_view = None;
+        self.back_to = Some(style);
+        self.grid.update(cx, |g, cx| g.show(src, cx));
+        cx.notify();
+    }
+
+    /// Return from the photos of a face group to its view. Keep the scope.
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(style) = self.back_to.take() else { return };
+        self.close_viewer(window, cx);
+        self.face_view = Some(style);
+        self.title = if style { "Characters" } else { "People" }.into();
+        if style {
+            self.chars.update(cx, |v, cx| v.reload(cx));
+        } else {
+            self.faces.update(cx, |v, cx| v.reload(cx));
+        }
+        cx.notify();
     }
 
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,6 +477,9 @@ impl Root {
             .border_b_1()
             .border_color(rgb(0x303036))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("pichouse"))
+            .when(self.back_to.is_some(), |d| {
+                d.child(tool_button("back", "← Back", cx.listener(|this, _, window, cx| this.go_back(window, cx))))
+            })
             .child(div().text_color(rgb(0xaaaaaa)).child(self.title.clone()))
             .child(div().flex_1())
             .child(tool_button("refresh", "Refresh library", cx.listener(|this, _, _, cx| {
@@ -487,6 +578,10 @@ impl Render for Root {
                     .child(div().flex_1().min_w_0().h_full().relative().map(|d| {
                         if self.viewer_open && !slideshow {
                             d.child(self.viewer.clone())
+                        } else if self.face_view == Some(false) {
+                            d.child(self.faces.clone())
+                        } else if self.face_view == Some(true) {
+                            d.child(self.chars.clone())
                         } else if self.show_newfiles {
                             d.child(self.newfiles.clone())
                         } else {

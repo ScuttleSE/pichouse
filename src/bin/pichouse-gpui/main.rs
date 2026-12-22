@@ -1,8 +1,13 @@
 //! pichouse GPUI front end (work in progress on the `gpui` branch).
 
-#[allow(dead_code)] mod people;
+#[allow(dead_code)]
+mod people;
 mod bg;
-#[allow(dead_code)] mod characters;
+mod charactersview;
+#[allow(dead_code)]
+mod facesview;
+#[allow(dead_code)]
+mod characters;
 mod dnd;
 #[allow(dead_code)]
 mod editor;
@@ -14,7 +19,8 @@ mod newfiles;
 mod tagentry;
 #[allow(dead_code)]
 mod tagpopover;
-#[allow(dead_code)] mod groupsort;
+#[allow(dead_code)]
+mod groupsort;
 mod gridmenu;
 mod properties;
 mod root;
