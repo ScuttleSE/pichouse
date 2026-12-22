@@ -8,7 +8,8 @@ use gpui_kit::*;
 
 use crate::bg::{Background, BgEvent};
 use crate::grid::{Grid, GridEvent};
-use crate::properties::Properties;
+use crate::newfiles::{NewFilesEvent, NewFilesView};
+use crate::properties::{Properties, PropertiesEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
 use crate::Shared;
@@ -29,6 +30,8 @@ pub struct Root {
     bg: Entity<Background>,
     props: Entity<Properties>,
     props_visible: bool,
+    newfiles: Entity<NewFilesView>,
+    show_newfiles: bool,
     message: String,
     viewer_open: bool,
     title: String,
@@ -48,6 +51,11 @@ impl Root {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
         let bg = cx.new(|cx| Background::new(shared.clone(), cx));
         let props = cx.new(|cx| Properties::new(shared.clone(), window, cx));
+        let newfiles = cx.new(|cx| {
+            let mut v = NewFilesView::new(shared.clone(), cx);
+            v.cell = cell_for(shared.prefs.active_size());
+            v
+        });
         bg.update(cx, |b, cx| b.reconcile(false, false, cx));
 
         let subs = vec![
@@ -55,9 +63,33 @@ impl Root {
                 SidebarEvent::Select(src, name) => {
                     this.title = name.clone();
                     this.close_viewer(window, cx);
+                    this.show_newfiles = *src == crate::grid::Source::NewFiles;
+                    if this.show_newfiles {
+                        this.newfiles.update(cx, |v, cx| v.reload(cx));
+                        cx.notify();
+                        return;
+                    }
                     this.grid.update(cx, |g, cx| g.show(src.clone(), cx));
                     let f = this.grid.read(cx).focus.clone();
                     f.focus(window, cx);
+                }
+                SidebarEvent::ShowDir { path, unassigned_only, title } => {
+                    this.title = title.clone();
+                    this.close_viewer(window, cx);
+                    this.show_newfiles = false;
+                    let src = crate::grid::Source::UnderDir(path.clone(), *unassigned_only);
+                    this.grid.update(cx, |g, cx| g.show(src, cx));
+                }
+                SidebarEvent::LibraryChanged => {
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                }
+                SidebarEvent::EnrichFolder(fid) => {
+                    let fid = *fid;
+                    this.bg.update(cx, |b, _| b.enqueue_folder(fid));
+                }
+                SidebarEvent::RescanFolder(fid) => {
+                    let fid = *fid;
+                    this.bg.update(cx, |b, _| b.rescan_folder(fid));
                 }
             }),
             cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, window, cx| match ev {
@@ -82,6 +114,10 @@ impl Root {
                     }
                     this.grid.update(cx, |g, cx| g.show(crate::grid::Source::Folder(fid), cx));
                 }
+                GridEvent::TagsChanged => {
+                    let sel = this.grid.read(cx).selected_photos();
+                    this.props.update(cx, |p, cx| p.set_photos(sel, cx));
+                }
                 GridEvent::LibraryChanged => {
                     log::debug!("root: library changed, reload sidebar");
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
@@ -102,9 +138,34 @@ impl Root {
                     this.grid.update(cx, |g, cx| g.rotate(&[id], window, cx));
                 }
             }),
+            cx.subscribe_in(&newfiles, window, |this, _, ev: &NewFilesEvent, window, cx| match ev {
+                NewFilesEvent::Open(list, ix) => {
+                    let (list, ix) = (list.clone(), *ix);
+                    this.viewer.update(cx, |v, cx| v.open(list, ix, window, cx));
+                    this.viewer_open = true;
+                    let f = this.viewer.read(cx).focus.clone();
+                    f.focus(window, cx);
+                    cx.notify();
+                }
+                NewFilesEvent::SelectionChanged(sel) => {
+                    let sel = sel.clone();
+                    this.props.update(cx, |p, cx| p.set_photos(sel, cx));
+                }
+                NewFilesEvent::LibraryChanged => {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                }
+            }),
+            cx.subscribe_in(&props, window, |this, _, ev: &PropertiesEvent, _, cx| match ev {
+                PropertiesEvent::TagsChanged => {
+                    this.grid.update(cx, |g, cx| g.refresh_tag_state(cx));
+                }
+            }),
             cx.subscribe_in(&bg, window, |this, _, ev: &BgEvent, _, cx| match ev {
                 BgEvent::PhotosChanged => {
                     this.grid.update(cx, |g, cx| g.reload(cx));
+                    if this.show_newfiles {
+                        this.newfiles.update(cx, |v, cx| v.reload(cx));
+                    }
                 }
                 BgEvent::LibraryChanged => {
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
@@ -132,6 +193,8 @@ impl Root {
             search,
             bg,
             props,
+            newfiles,
+            show_newfiles: false,
             props_visible: shared_props_visible,
             message: String::new(),
             viewer_open: false,
@@ -164,6 +227,10 @@ impl Root {
             .lib
             .set_setting(pichouse::prefs::KEY_THUMB_ACTIVE, &active.to_string());
         self.grid.update(cx, |g, cx| g.set_cell(cell_for(size), window, cx));
+        self.newfiles.update(cx, |v, cx| {
+            v.cell = cell_for(size);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -251,6 +318,7 @@ impl Render for Root {
         let props_w = if self.props_visible { PROPS_W } else { 0.0 };
         let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - props_w - 20.0;
         self.grid.update(cx, |g, _| g.width = grid_w.max(100.0));
+        self.newfiles.update(cx, |v, _| v.width = grid_w.max(100.0));
         div()
             .size_full()
             .relative()
@@ -275,7 +343,13 @@ impl Render for Root {
                             .border_color(rgb(0x303036))
                             .child(self.sidebar.clone()),
                     )
-                    .child(div().flex_1().min_w_0().h_full().child(self.grid.clone()))
+                    .child(div().flex_1().min_w_0().h_full().map(|d| {
+                        if self.show_newfiles {
+                            d.child(self.newfiles.clone())
+                        } else {
+                            d.child(self.grid.clone())
+                        }
+                    }))
                     .when(self.props_visible, |d| {
                         d.child(
                             div()

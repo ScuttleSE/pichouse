@@ -10,6 +10,8 @@ use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::*;
 use pichouse::model::{Photo, PhotoEdit};
 
+use pichouse::db::tags::TagState;
+use crate::grid_cell::{self, CellCfg, Focus};
 use crate::thumbs::{self, HasThumbs, Request, ThumbCache};
 use crate::Shared;
 
@@ -20,6 +22,7 @@ pub enum Source {
     VirtualAlbum(i64),
     NewFiles,
     Missing,
+    UnderDir(String, bool),
 }
 
 pub enum GridEvent {
@@ -29,6 +32,8 @@ pub enum GridEvent {
     ShowFolder(i64),
     LibraryChanged,
     Status(String),
+    /// The tags of some photos changed. The root must refresh the properties panel.
+    TagsChanged,
 }
 
 pub struct Grid {
@@ -50,6 +55,11 @@ pub struct Grid {
     loading: bool,
     generation: u64,
     enrich_asked: HashSet<i64>,
+    cfg: CellCfg,
+    tag_state: HashMap<i64, TagState>,
+    crop_focus: HashMap<i64, Focus>,
+    hovered: Option<usize>,
+    tag_matches: HashSet<i64>,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
@@ -66,6 +76,7 @@ impl HasThumbs for Grid {
 impl Grid {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let cell = shared.prefs.active_size() as f32 * 0.75 + 8.0;
+        let cfg = CellCfg::load(&shared.lib);
         Grid {
             shared,
             source: None,
@@ -85,6 +96,11 @@ impl Grid {
             loading: false,
             generation: 0,
             enrich_asked: HashSet::new(),
+            cfg,
+            tag_state: HashMap::new(),
+            crop_focus: HashMap::new(),
+            hovered: None,
+            tag_matches: HashSet::new(),
         }
     }
 
@@ -133,6 +149,7 @@ impl Grid {
                 Source::SquashedAlbum(id) => lib.photos_in_album_tree(id),
                 Source::VirtualAlbum(id) => lib.photos_in_virtual_album(id),
                 Source::Missing => lib.photos_missing(),
+                Source::UnderDir(dir, unassigned) => lib.photos_under_dir(&dir, unassigned),
                 Source::NewFiles => lib
                     .new_photos_grouped(max_age)
                     .map(|g| g.into_iter().flat_map(|(_, p)| p).collect()),
@@ -143,10 +160,12 @@ impl Grid {
             });
             let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
             let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
-            (photos, edits, t.elapsed().as_millis())
+            let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
+            let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
+            (photos, edits, tag_state, focus, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, ms) = work.await;
+            let (photos, edits, tag_state, focus, ms) = work.await;
             log::debug!("grid: query done, {} photos in {ms} ms", photos.len());
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
@@ -176,6 +195,8 @@ impl Grid {
                 }
                 this.photos = Arc::new(photos);
                 this.edits = edits;
+                this.tag_state = tag_state;
+                this.crop_focus = focus;
                 this.refilter();
                 if !keep {
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -192,20 +213,99 @@ impl Grid {
         if t == self.filter {
             return;
         }
-        self.filter = t;
+        self.filter = t.clone();
+        self.tag_matches.clear();
         self.refilter();
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.emit(GridEvent::Changed);
         cx.notify();
+        if t.is_empty() {
+            return;
+        }
+        // The tag match needs the DB. Run it in the background.
+        let lib = self.shared.lib.clone();
+        let q = t.clone();
+        let work = cx.background_executor().spawn(async move {
+            match q.strip_prefix("tag:") {
+                Some(name) => lib.photo_ids_with_tag(name.trim()).unwrap_or_default(),
+                None => lib.search_photo_ids_by_tag(&q).unwrap_or_default(),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let ids = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.filter != t {
+                    return;
+                }
+                this.tag_matches = ids;
+                this.refilter();
+                cx.emit(GridEvent::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Read the tag state of the shown photos again, in the background.
+    pub fn refresh_tag_state(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<i64> = self.photos.iter().map(|p| p.id).collect();
+        let lib = self.shared.lib.clone();
+        let work = cx.background_executor().spawn(async move { lib.tag_state_for_photos(&ids).unwrap_or_default() });
+        cx.spawn(async move |this, cx| {
+            let st = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tag_state = st;
+                cx.notify();
+            });
+        })
+        .detach();
+        // A tag change can change a `tag:` result too.
+        if !self.filter.is_empty() {
+            let t = std::mem::take(&mut self.filter);
+            self.set_filter(&t, cx);
+        }
+    }
+
+    /// Read the cell settings again (crop, fade, margin, tag icon).
+    pub fn reload_settings(&mut self, cx: &mut Context<Self>) {
+        self.cfg = CellCfg::load(&self.shared.lib);
+        cx.notify();
+    }
+
+    fn open_tags(&mut self, vix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&pix) = self.visible.get(vix) else { return };
+        let id = self.photos[pix].id;
+        let ids: Vec<i64> = if self.selected.contains(&id) {
+            self.selected_photos().iter().map(|p| p.id).collect()
+        } else {
+            vec![id]
+        };
+        let pop = crate::tagpopover::show(self.shared.lib.clone(), ids, window, cx);
+        cx.subscribe(&pop, |this, _, _: &crate::tagpopover::TagPopoverEvent, cx| {
+            this.refresh_tag_state(cx);
+            cx.emit(GridEvent::TagsChanged);
+        })
+        .detach();
     }
 
     fn refilter(&mut self) {
         let f = &self.filter;
+        let tag_only = f.starts_with("tag:");
         let v: Vec<usize> = self
             .photos
             .iter()
             .enumerate()
-            .filter(|(_, p)| f.is_empty() || p.filename.to_lowercase().contains(f.as_str()))
+            .filter(|(_, p)| {
+                if f.is_empty() {
+                    return true;
+                }
+                let by_tag = p.id != 0 && self.tag_matches.contains(&p.id);
+                if tag_only {
+                    by_tag
+                } else {
+                    by_tag || p.filename.to_lowercase().contains(f.as_str())
+                }
+            })
             .map(|(i, _)| i)
             .collect();
         self.visible = Arc::new(v);
@@ -419,6 +519,13 @@ impl Grid {
         thumbs::pump(self, cx);
 
         let cell = px(self.cell);
+        let margin = self.cfg.margin;
+        let inner_side = (self.cell - 2.0 * margin - 4.0).max(1.0);
+        let drag_ids: Vec<i64> = if self.selected.is_empty() {
+            Vec::new()
+        } else {
+            self.selected_photos().iter().map(|p| p.id).collect()
+        };
         let mut out = Vec::with_capacity(range.len());
         for row in range {
             let mut r = div().flex().flex_row().h(cell);
@@ -428,10 +535,13 @@ impl Grid {
                     break;
                 }
                 let p = &self.photos[visible[vi]];
-                let sel = self.selected.contains(&p.id);
+                let pid = p.id;
+                let sel = self.selected.contains(&pid);
                 let cur = self.cursor == Some(vi);
+                let hovered = self.hovered == Some(vi);
                 let mut inner = div()
                     .size_full()
+                    .relative()
                     .rounded_md()
                     .overflow_hidden()
                     .bg(rgb(0x26262b))
@@ -446,15 +556,48 @@ impl Grid {
                 if p.missing {
                     inner = inner.opacity(0.4);
                 }
-                let inner = match self.thumbs.get(p.id) {
-                    Some(image) => inner.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover)),
-                    None => inner,
-                };
+                if let Some(image) = self.thumbs.get(pid) {
+                    let focus = self.crop_focus.get(&pid).copied();
+                    inner = inner.child(grid_cell::thumb(image, focus, &self.cfg, hovered, inner_side, vi));
+                }
+                let state = self.tag_state.get(&pid).copied();
+                if pid != 0 && grid_cell::icon_visible(&self.cfg, state, hovered) {
+                    inner = inner.child(
+                        div()
+                            .id(("tagicon", vi))
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(grid_cell::tooltip(state)).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_tags(vi, window, cx);
+                            }))
+                            .child(grid_cell::tag_icon(self.cfg.shape, state)),
+                    );
+                }
+                let payload = if sel { drag_ids.clone() } else { vec![pid] };
                 r = r.child(
                     div()
                         .id(("cell", vi))
                         .size(cell)
-                        .p(px(3.0))
+                        .p(px(margin))
+                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                            let new = if *h {
+                                Some(vi)
+                            } else if this.hovered == Some(vi) {
+                                None
+                            } else {
+                                return;
+                            };
+                            if this.hovered != new {
+                                this.hovered = new;
+                                cx.notify();
+                            }
+                        }))
+                        .on_drag(crate::dnd::DraggedPhotos { ids: payload }, |d, _, _, cx| cx.new(|_| d.clone()))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(vi, ev, cx)))
                         .on_mouse_down(
                             MouseButton::Right,

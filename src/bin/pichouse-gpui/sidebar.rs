@@ -1,18 +1,28 @@
 //! The sidebar tree: albums with their folders, virtual albums, and the leaf
-//! sections. It reads the DB in `reload` and emits `SidebarEvent::Select`.
+//! sections. It reads the DB in `reload` and emits `SidebarEvent`s. Rows have
+//! context menus and drag and drop.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use pichouse::model::{Album, Folder, VirtualAlbum};
+use pichouse::model::{Album, AlbumKind, Folder, VirtualAlbum};
 
+use crate::dnd::DraggedPhotos;
 use crate::grid::Source;
+use crate::sidebar_albumtree::{file_subtree_under_album, DragKey, DraggedNode};
+use crate::sidebar_dialogs::{confirm_dialog, input_dialog};
+use crate::sidebar_nftree::{self as nftree, NfNode};
 use crate::Shared;
 
 const ROW_H: f32 = 24.0;
+/// The settings key GTK uses for the expanded node ids.
+const EXPANDED_KEY: &str = "sidebar_expanded";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -20,8 +30,62 @@ enum Key {
     Album(i64),
     Folder(i64),
     VAlbum(i64),
+    NfDir(String),
+    NfParent(String),
     NewFiles,
     Missing,
+}
+
+impl Key {
+    /// The node id. It matches the GTK sidebar ids.
+    fn id(&self) -> String {
+        match self {
+            Key::Header("Albums") => "albumsheader".into(),
+            Key::Header("New folders") => "newfolders".into(),
+            Key::Header(_) => "virtualheader".into(),
+            Key::Album(i) => format!("album:{i}"),
+            Key::Folder(i) => format!("folder:{i}"),
+            Key::VAlbum(i) => format!("valbum:{i}"),
+            Key::NfDir(p) => format!("{}{p}", nftree::NFDIR_PREFIX),
+            Key::NfParent(p) => format!("{}{p}", nftree::NFPARENT_PREFIX),
+            Key::NewFiles => "newfiles".into(),
+            Key::Missing => "missingfiles".into(),
+        }
+    }
+
+    fn parse(id: &str) -> Option<Key> {
+        if id == "newfolders" {
+            return Some(Key::Header("New folders"));
+        }
+        if id == "virtualheader" {
+            return Some(Key::Header("Virtual Albums"));
+        }
+        if let Some(p) = id.strip_prefix(nftree::NFDIR_PREFIX) {
+            return Some(Key::NfDir(p.to_string()));
+        }
+        if let Some(p) = id.strip_prefix(nftree::NFPARENT_PREFIX) {
+            return Some(Key::NfParent(p.to_string()));
+        }
+        let num = |p: &str| id.strip_prefix(p).and_then(|s| s.parse::<i64>().ok());
+        if let Some(i) = num("album:") {
+            return Some(Key::Album(i));
+        }
+        if let Some(i) = num("folder:") {
+            return Some(Key::Folder(i));
+        }
+        num("valbum:").map(Key::VAlbum)
+    }
+
+    fn drag(&self) -> Option<DragKey> {
+        match self {
+            Key::Album(i) => Some(DragKey::Album(*i)),
+            Key::Folder(i) => Some(DragKey::Folder(*i)),
+            Key::VAlbum(i) => Some(DragKey::VAlbum(*i)),
+            Key::NfDir(p) => Some(DragKey::NfDir(p.clone())),
+            Key::NfParent(p) => Some(DragKey::NfParent(p.clone())),
+            _ => None,
+        }
+    }
 }
 
 struct Row {
@@ -31,6 +95,8 @@ struct Row {
     count: Option<i64>,
     has_children: bool,
     source: Option<Source>,
+    /// A synthetic "New folders" directory. A click shows its photos.
+    dir: Option<String>,
 }
 
 #[derive(Default)]
@@ -38,7 +104,9 @@ struct TreeData {
     albums: Vec<Album>,
     album_kids: HashMap<i64, Vec<i64>>,
     album_folders: HashMap<i64, Vec<Folder>>,
-    unassigned: Vec<Folder>,
+    folders: HashMap<i64, Folder>,
+    unassigned: HashSet<i64>,
+    nf_tree: Vec<NfNode>,
     folder_counts: HashMap<i64, i64>,
     valbums: Vec<VirtualAlbum>,
     valbum_kids: HashMap<i64, Vec<i64>>,
@@ -48,6 +116,24 @@ struct TreeData {
 
 pub enum SidebarEvent {
     Select(Source, String),
+    /// Show the photos under a directory. The root loads them with
+    /// `Library::photos_under_dir(path, unassigned_only)`.
+    ShowDir { path: String, unassigned_only: bool, title: String },
+    /// The DB changed. The root reloads the grid.
+    LibraryChanged,
+    /// Make the missing thumbnails of a folder (unfinished only).
+    EnrichFolder(i64),
+    /// Make all thumbnails of a folder again.
+    RescanFolder(i64),
+}
+
+/// Where a drop lands.
+#[derive(Clone, Copy)]
+enum Target {
+    Album(i64),
+    AlbumsRoot,
+    VAlbum(i64),
+    VRoot,
 }
 
 pub struct Sidebar {
@@ -63,19 +149,48 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
-        let mut expanded = HashSet::new();
-        expanded.insert(Key::Header("Albums"));
-        expanded.insert(Key::Header("Virtual Albums"));
         let mut s = Sidebar {
             shared,
             data: TreeData::default(),
-            expanded,
+            expanded: HashSet::new(),
             rows: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
         };
+        s.load_expansion();
         s.reload(cx);
         s
+    }
+
+    fn load_expansion(&mut self) {
+        let raw = self.shared.lib.get_setting(EXPANDED_KEY, "").unwrap_or_default();
+        self.expanded.clear();
+        for id in raw.split('\n') {
+            if let Some(k) = Key::parse(id) {
+                self.expanded.insert(k);
+            }
+        }
+        if raw.is_empty() {
+            self.expanded.insert(Key::Header("Virtual Albums"));
+        }
+        self.expanded.insert(Key::Header("Albums"));
+    }
+
+    /// Save the expansion state. The Albums header is not saved.
+    fn save_expansion(&self) {
+        let ids: Vec<String> = self
+            .expanded
+            .iter()
+            .filter(|k| **k != Key::Header("Albums"))
+            .map(|k| k.id())
+            .collect();
+        let _ = self.shared.lib.set_setting(EXPANDED_KEY, &ids.join("\n"));
+    }
+
+    fn expand(&mut self, key: Key) {
+        if self.expanded.insert(key) {
+            self.save_expansion();
+        }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -87,16 +202,26 @@ impl Sidebar {
             d.album_kids.entry(a.parent_id).or_default().push(a.id);
         }
         let folder_album = lib.folder_albums().unwrap_or_default();
+        let mut unassigned = Vec::new();
+        let mut assigned_paths = Vec::new();
         for f in lib.folders().unwrap_or_default() {
             match folder_album.get(&f.id) {
-                Some(aid) => d.album_folders.entry(*aid).or_default().push(f),
-                None => d.unassigned.push(f),
+                Some(aid) => {
+                    assigned_paths.push(f.path.clone());
+                    d.album_folders.entry(*aid).or_default().push(f.clone());
+                }
+                None => {
+                    unassigned.push((f.id, f.path.clone()));
+                    d.unassigned.insert(f.id);
+                }
             }
+            d.folders.insert(f.id, f);
         }
         for v in d.album_folders.values_mut() {
             v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         }
-        d.unassigned.sort_by(|a, b| a.path.cmp(&b.path));
+        let roots: Vec<String> = lib.library_folders().unwrap_or_default().into_iter().map(|r| r.path).collect();
+        d.nf_tree = nftree::build(&unassigned, &assigned_paths, &roots);
         d.folder_counts = lib.folder_photo_counts().unwrap_or_default();
         d.valbums = lib.virtual_albums().unwrap_or_else(|e| {
             log::warn!("sidebar: virtual_albums failed: {e}");
@@ -116,6 +241,12 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Reload after a DB change and tell the root.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        cx.emit(SidebarEvent::LibraryChanged);
+    }
+
     fn album_count(&self, id: i64) -> i64 {
         let d = &self.data;
         let own: i64 = d
@@ -131,6 +262,18 @@ impl Sidebar {
         own + kids
     }
 
+    fn header_row(&self, name: &'static str, count: Option<i64>) -> Row {
+        Row {
+            key: Key::Header(name),
+            depth: 0,
+            label: name.into(),
+            count,
+            has_children: true,
+            source: None,
+            dir: None,
+        }
+    }
+
     fn rebuild(&mut self) {
         let mut rows = Vec::new();
         let d = &self.data;
@@ -142,6 +285,7 @@ impl Sidebar {
                 count: Some(d.new_count),
                 has_children: false,
                 source: Some(Source::NewFiles),
+                dir: None,
             });
         }
         if d.missing_count > 0 {
@@ -152,64 +296,74 @@ impl Sidebar {
                 count: Some(d.missing_count),
                 has_children: false,
                 source: Some(Source::Missing),
+                dir: None,
             });
         }
 
-        let header = Key::Header("Albums");
-        rows.push(Row {
-            key: header.clone(),
-            depth: 0,
-            label: "Albums".into(),
-            count: None,
-            has_children: true,
-            source: None,
-        });
-        if self.expanded.contains(&header) {
+        rows.push(self.header_row("Albums", None));
+        if self.expanded.contains(&Key::Header("Albums")) {
             self.push_albums(0, 1, &mut rows);
         }
 
         if !d.unassigned.is_empty() {
-            let header = Key::Header("New folders");
-            rows.push(Row {
-                key: header.clone(),
-                depth: 0,
-                label: "New folders".into(),
-                count: Some(d.unassigned.len() as i64),
-                has_children: true,
-                source: None,
-            });
-            if self.expanded.contains(&header) {
-                for f in &d.unassigned {
-                    rows.push(self.folder_row(f, 1));
-                }
+            rows.push(self.header_row("New folders", Some(d.unassigned.len() as i64)));
+            if self.expanded.contains(&Key::Header("New folders")) {
+                self.push_nf(&d.nf_tree, 1, &mut rows);
             }
         }
 
-        if !d.valbums.is_empty() {
-            let header = Key::Header("Virtual Albums");
-            rows.push(Row {
-                key: header.clone(),
-                depth: 0,
-                label: "Virtual Albums".into(),
-                count: None,
-                has_children: true,
-                source: None,
-            });
-            if self.expanded.contains(&header) {
-                self.push_valbums(0, 1, &mut rows);
-            }
+        rows.push(self.header_row("Virtual Albums", None));
+        if self.expanded.contains(&Key::Header("Virtual Albums")) {
+            self.push_valbums(0, 1, &mut rows);
         }
         self.rows = rows;
     }
 
-    fn folder_row(&self, f: &Folder, depth: usize) -> Row {
+    fn folder_row(&self, f: &Folder, depth: usize, has_children: bool) -> Row {
         Row {
             key: Key::Folder(f.id),
             depth,
             label: f.name.clone(),
             count: self.data.folder_counts.get(&f.id).copied(),
-            has_children: false,
+            has_children,
             source: Some(Source::Folder(f.id)),
+            dir: None,
+        }
+    }
+
+    fn push_nf(&self, nodes: &[NfNode], depth: usize, rows: &mut Vec<Row>) {
+        for n in nodes {
+            let Some(key) = Key::parse(&n.id) else { continue };
+            let has_children = !n.children.is_empty();
+            let row = match &key {
+                Key::Folder(fid) => match self.data.folders.get(fid) {
+                    Some(f) => self.folder_row(f, depth, has_children),
+                    None => continue,
+                },
+                _ => {
+                    let label = if matches!(key, Key::NfParent(_)) {
+                        n.path.clone()
+                    } else {
+                        std::path::Path::new(&n.path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| n.path.clone())
+                    };
+                    Row {
+                        key: key.clone(),
+                        depth,
+                        label,
+                        count: None,
+                        has_children,
+                        source: None,
+                        dir: matches!(key, Key::NfDir(_)).then(|| n.path.clone()),
+                    }
+                }
+            };
+            rows.push(row);
+            if has_children && self.expanded.contains(&key) {
+                self.push_nf(&n.children, depth + 1, rows);
+            }
         }
     }
 
@@ -229,12 +383,13 @@ impl Sidebar {
                 count: Some(self.album_count(*id)),
                 has_children,
                 source: a.squashed.then_some(Source::SquashedAlbum(*id)),
+                dir: None,
             });
             if has_children && self.expanded.contains(&key) {
                 self.push_albums(*id, depth + 1, rows);
                 if let Some(fs) = d.album_folders.get(id) {
                     for f in fs {
-                        rows.push(self.folder_row(f, depth + 1));
+                        rows.push(self.folder_row(f, depth + 1, false));
                     }
                 }
             }
@@ -255,6 +410,7 @@ impl Sidebar {
                 count: None,
                 has_children,
                 source: Some(Source::VirtualAlbum(*id)),
+                dir: None,
             });
             if has_children && self.expanded.contains(&key) {
                 self.push_valbums(*id, depth + 1, rows);
@@ -268,20 +424,406 @@ impl Sidebar {
         if !self.expanded.insert(key.clone()) {
             self.expanded.remove(&key);
         }
+        self.save_expansion();
         self.rebuild();
         cx.notify();
     }
 
     fn click(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix) else { return };
-        match row.source.clone() {
-            Some(src) => {
-                self.selected = Some(row.key.clone());
-                cx.emit(SidebarEvent::Select(src, row.label.clone()));
-                cx.notify();
-            }
-            None => self.toggle(ix, cx),
+        let key = row.key.clone();
+        let label = row.label.clone();
+        if let Some(src) = row.source.clone() {
+            self.selected = Some(key);
+            cx.emit(SidebarEvent::Select(src, label));
+            cx.notify();
+        } else if let Some(path) = row.dir.clone() {
+            self.selected = Some(key);
+            cx.emit(SidebarEvent::ShowDir { path, unassigned_only: true, title: label });
+            cx.notify();
+        } else {
+            self.toggle(ix, cx);
         }
+    }
+
+    // --- album operations ---
+
+    fn album_name(&self, id: i64) -> String {
+        self.data.albums.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default()
+    }
+
+    fn valbum_name(&self, id: i64) -> String {
+        self.data.valbums.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default()
+    }
+
+    fn prompt_create_album(&mut self, parent: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let title = if parent != 0 { "New Sub-Album" } else { "New Album" };
+        input_dialog(window, cx, title, "Create", String::new(), Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                match s.shared.lib.create_album(&name, parent) {
+                    Ok(_) => {
+                        if parent != 0 {
+                            s.expand(Key::Album(parent));
+                        }
+                        s.changed(cx);
+                    }
+                    Err(e) => log::warn!("create album failed: {e}"),
+                }
+            });
+        }));
+    }
+
+    fn prompt_rename_album(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let name = self.album_name(id);
+        input_dialog(window, cx, "Rename Album", "Rename", name, Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.rename_album(id, &name);
+                s.changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_delete_album(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let text = format!(
+            "Delete album \"{}\"? Its folders return to New folders. Sub-albums are also deleted.",
+            self.album_name(id)
+        );
+        confirm_dialog(window, cx, "Delete Album", text, "Delete", Rc::new(move |_, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.delete_album(id);
+                s.changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_create_valbum(&mut self, parent: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let title = if parent != 0 { "New Sub-Album" } else { "New Virtual Album" };
+        input_dialog(window, cx, title, "Create", String::new(), Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                match s.shared.lib.create_virtual_album(&name, parent) {
+                    Ok(_) => {
+                        s.expand(Key::Header("Virtual Albums"));
+                        if parent != 0 {
+                            s.expand(Key::VAlbum(parent));
+                        }
+                        s.changed(cx);
+                    }
+                    Err(e) => log::warn!("create virtual album failed: {e}"),
+                }
+            });
+        }));
+    }
+
+    fn prompt_rename_valbum(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let name = self.valbum_name(id);
+        input_dialog(window, cx, "Rename Album", "Rename", name, Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.rename_virtual_album(id, &name);
+                s.changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_delete_valbum(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let text = format!("Delete virtual album \"{}\"? Its sub-albums are also deleted.", self.valbum_name(id));
+        confirm_dialog(window, cx, "Delete Album", text, "Delete", Rc::new(move |_, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.delete_virtual_album(id);
+                s.changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_clear_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let text = "Mark all current new files as not new? Files added later are new again.".to_string();
+        confirm_dialog(window, cx, "Clear New Files", text, "Clear", Rc::new(move |_, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.clear_new_files();
+                if s.selected == Some(Key::NewFiles) {
+                    s.selected = None;
+                }
+                s.changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_clear_missing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let text = "Remove all missing files from the library? Files on disk are not touched.".to_string();
+        confirm_dialog(window, cx, "Clear Missing Files", text, "Clear", Rc::new(move |window, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.delete_missing_photos();
+                if s.selected == Some(Key::Missing) {
+                    s.selected = None;
+                }
+                s.changed(cx);
+                s.offer_remove_empty(window, cx);
+            });
+        }));
+    }
+
+    /// Offer to remove the albums and folders that a cleanup emptied.
+    fn offer_remove_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lib = &self.shared.lib;
+        let n_albums = lib.empty_albums(true, false).map(|v| v.len()).unwrap_or(0);
+        let n_folders = lib.empty_gone_folders().map(|v| v.len()).unwrap_or(0);
+        if n_albums == 0 && n_folders == 0 {
+            return;
+        }
+        let sb = cx.entity().downgrade();
+        let text = format!(
+            "Remove {n_albums} albums with no photos left and {n_folders} folders that are gone from disk? Files on disk are not touched."
+        );
+        confirm_dialog(window, cx, "Remove Empty Albums", text, "Remove", Rc::new(move |_, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let _ = s.shared.lib.delete_empty_albums_and_folders(true, false, true);
+                s.changed(cx);
+            });
+        }));
+    }
+
+    fn set_squashed(&mut self, id: i64, squashed: bool, cx: &mut Context<Self>) {
+        let _ = self.shared.lib.set_album_squashed(id, squashed);
+        self.changed(cx);
+    }
+
+    fn set_kind(&mut self, id: i64, kind: AlbumKind, cx: &mut Context<Self>) {
+        let _ = self.shared.lib.set_album_kind(id, kind as i64);
+        self.reload(cx);
+    }
+
+    fn remove_from_album(&mut self, fid: i64, cx: &mut Context<Self>) {
+        let _ = self.shared.lib.remove_folder_from_album(fid);
+        self.changed(cx);
+    }
+
+    /// All albums as (id, "Parent / Child") pairs for the move menu.
+    fn album_paths(&self) -> Vec<(i64, String)> {
+        fn walk(d: &TreeData, parent: i64, prefix: &str, out: &mut Vec<(i64, String)>) {
+            for id in d.album_kids.get(&parent).into_iter().flatten() {
+                let Some(a) = d.albums.iter().find(|a| a.id == *id) else { continue };
+                let name = if prefix.is_empty() { a.name.clone() } else { format!("{prefix} / {}", a.name) };
+                out.push((*id, name.clone()));
+                walk(d, *id, &name, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.data, 0, "", &mut out);
+        out
+    }
+
+    // --- drag and drop ---
+
+    fn drop_photos(&mut self, vid: i64, ids: &[i64], cx: &mut Context<Self>) {
+        let _ = self.shared.lib.add_photos_to_virtual_album(vid, ids);
+        self.changed(cx);
+    }
+
+    fn drop_node(&mut self, target: Target, key: DragKey, cx: &mut Context<Self>) {
+        match (target, key) {
+            (Target::Album(t), DragKey::Album(s)) => {
+                if s != t {
+                    let _ = self.shared.lib.set_album_parent(s, t);
+                    self.expand(Key::Album(t));
+                    self.changed(cx);
+                }
+            }
+            (Target::AlbumsRoot, DragKey::Album(s)) => {
+                let _ = self.shared.lib.set_album_parent(s, 0);
+                self.changed(cx);
+            }
+            (Target::Album(t), k @ (DragKey::Folder(_) | DragKey::NfDir(_) | DragKey::NfParent(_))) => {
+                self.move_nodes(&[k], t, cx);
+            }
+            (Target::VAlbum(t), DragKey::VAlbum(s)) => {
+                if s != t {
+                    let _ = self.shared.lib.set_virtual_album_parent(s, t);
+                    self.expand(Key::VAlbum(t));
+                    self.changed(cx);
+                }
+            }
+            (Target::VRoot, DragKey::VAlbum(s)) => {
+                let _ = self.shared.lib.set_virtual_album_parent(s, 0);
+                self.changed(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// File folders and "New folders" nodes into an album. An unassigned
+    /// folder takes its unassigned subfolders with it, as in the GTK sidebar.
+    fn move_nodes(&mut self, nodes: &[DragKey], target: i64, cx: &mut Context<Self>) {
+        let lib = self.shared.lib.clone();
+        let d = &self.data;
+        // A parent header files each child as a separate drop.
+        let mut items: Vec<DragKey> = Vec::new();
+        for n in nodes {
+            match n {
+                DragKey::NfParent(p) => {
+                    let id = format!("{}{p}", nftree::NFPARENT_PREFIX);
+                    if let Some(h) = NfNode::find(&d.nf_tree, &id) {
+                        for c in &h.children {
+                            match Key::parse(&c.id).and_then(|k| k.drag()) {
+                                Some(k) => items.push(k),
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                other => items.push(other.clone()),
+            }
+        }
+        let mut bases: Vec<(String, bool)> = Vec::new();
+        let mut flat: Vec<i64> = Vec::new();
+        for it in &items {
+            match it {
+                DragKey::NfDir(p) => bases.push((p.clone(), false)),
+                DragKey::Folder(fid) => match d.folders.get(fid) {
+                    Some(f) if d.unassigned.contains(fid) => bases.push((f.path.clone(), true)),
+                    Some(_) => flat.push(*fid),
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+        bases.sort_by(|a, b| a.0.len().cmp(&b.0.len()));
+        let mut kept: Vec<(String, bool)> = Vec::new();
+        for (path, incl) in bases {
+            let under = kept.iter().any(|(p, _)| {
+                path != *p && path.starts_with(&format!("{}{}", p, std::path::MAIN_SEPARATOR))
+            });
+            if !under {
+                kept.push((path, incl));
+            }
+        }
+        for (base, incl) in kept {
+            let prefix = format!("{}{}", base, std::path::MAIN_SEPARATOR);
+            let mut group: Vec<(i64, String)> = d
+                .unassigned
+                .iter()
+                .filter_map(|fid| d.folders.get(fid).map(|f| (*fid, f.path.clone())))
+                .filter(|(_, p)| if incl { p == &base || p.starts_with(&prefix) } else { p.starts_with(&prefix) })
+                .collect();
+            group.sort_by(|a, b| a.1.cmp(&b.1));
+            match group.len() {
+                0 => {}
+                1 if incl => flat.push(group.remove(0).0),
+                _ => file_subtree_under_album(&lib, &base, &group, target),
+            }
+        }
+        for fid in flat {
+            let _ = lib.add_folder_to_album(fid, target);
+        }
+        self.expand(Key::Album(target));
+        self.changed(cx);
+    }
+
+    // --- rendering ---
+
+    fn row_menu(
+        sb: WeakEntity<Sidebar>,
+        key: Key,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        type Act = dyn Fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>) + 'static;
+        fn mi(sb: &WeakEntity<Sidebar>, label: impl Into<SharedString>, f: impl Fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>) + 'static) -> PopupMenuItem {
+            let sb = sb.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                if let Some(s) = sb.upgrade() {
+                    s.update(cx, |s, cx| f(s, window, cx));
+                }
+            })
+        }
+        let _: Option<&Act> = None;
+        let Some(this) = sb.upgrade() else { return menu };
+        let mut menu = menu;
+        match key.clone() {
+            Key::Header("Albums") | Key::Header("New folders") => {
+                menu = menu.item(mi(&sb, "New Album…", |s, w, cx| s.prompt_create_album(0, w, cx)));
+            }
+            Key::Header(_) => {
+                menu = menu.item(mi(&sb, "New Virtual Album…", |s, w, cx| s.prompt_create_valbum(0, w, cx)));
+            }
+            Key::NewFiles => {
+                menu = menu.item(mi(&sb, "Clear New Files…", |s, w, cx| s.prompt_clear_new(w, cx)));
+            }
+            Key::Missing => {
+                menu = menu.item(mi(&sb, "Clear Missing Files…", |s, w, cx| s.prompt_clear_missing(w, cx)));
+            }
+            Key::VAlbum(id) => {
+                menu = menu
+                    .item(mi(&sb, "New Sub-Album…", move |s, w, cx| s.prompt_create_valbum(id, w, cx)))
+                    .item(mi(&sb, "Rename Album…", move |s, w, cx| s.prompt_rename_valbum(id, w, cx)))
+                    .item(mi(&sb, "Delete Album", move |s, w, cx| s.prompt_delete_valbum(id, w, cx)));
+            }
+            Key::Album(id) => {
+                let (squashed, kind) = {
+                    let s = this.read(cx);
+                    s.data.albums.iter().find(|a| a.id == id).map(|a| (a.squashed, a.kind)).unwrap_or((false, AlbumKind::Inherit))
+                };
+                menu = menu
+                    .item(mi(&sb, "New Sub-Album…", move |s, w, cx| s.prompt_create_album(id, w, cx)))
+                    .item(mi(&sb, "Rename Album…", move |s, w, cx| s.prompt_rename_album(id, w, cx)))
+                    .item(mi(&sb, "Delete Album", move |s, w, cx| s.prompt_delete_album(id, w, cx)));
+                menu = if squashed {
+                    menu.item(mi(&sb, "Unsquash Album", move |s, _, cx| s.set_squashed(id, false, cx)))
+                } else {
+                    menu.item(mi(&sb, "Squash Album", move |s, _, cx| s.set_squashed(id, true, cx)))
+                };
+                let title = match kind {
+                    AlbumKind::Photo => "Face type: Photo",
+                    AlbumKind::Art => "Face type: Art",
+                    AlbumKind::Inherit => "Face type: Inherit",
+                };
+                let sb2 = sb.clone();
+                menu = menu.submenu(title, window, cx, move |sub, _, _| {
+                    sub.item(mi(&sb2, "Inherit from parent", move |s, _, cx| s.set_kind(id, AlbumKind::Inherit, cx)))
+                        .item(mi(&sb2, "Photo", move |s, _, cx| s.set_kind(id, AlbumKind::Photo, cx)))
+                        .item(mi(&sb2, "Art", move |s, _, cx| s.set_kind(id, AlbumKind::Art, cx)))
+                });
+            }
+            Key::Folder(_) | Key::NfDir(_) | Key::NfParent(_) => {
+                let drag = key.drag().unwrap();
+                let albums = this.read(cx).album_paths();
+                if albums.is_empty() {
+                    menu = menu.item(mi(&sb, "New Album…", |s, w, cx| s.prompt_create_album(0, w, cx)));
+                } else {
+                    let sb2 = sb.clone();
+                    let drag = drag.clone();
+                    menu = menu.submenu("Move to Album", window, cx, move |mut sub, _, _| {
+                        for (aid, name) in &albums {
+                            let aid = *aid;
+                            let drag = drag.clone();
+                            sub = sub.item(mi(&sb2, name.clone(), move |s, _, cx| s.move_nodes(&[drag.clone()], aid, cx)));
+                        }
+                        sub
+                    });
+                }
+                if let Key::Folder(fid) = key {
+                    let in_album = !this.read(cx).data.unassigned.contains(&fid);
+                    if in_album {
+                        menu = menu.item(mi(&sb, "Remove from Album", move |s, _, cx| s.remove_from_album(fid, cx)));
+                    }
+                    menu = menu
+                        .item(mi(&sb, "Scan all thumbnails (unfinished)", move |_, _, cx| {
+                            cx.emit(SidebarEvent::EnrichFolder(fid))
+                        }))
+                        .item(mi(&sb, "Rescan all thumbnails (all)", move |_, _, cx| {
+                            cx.emit(SidebarEvent::RescanFolder(fid))
+                        }));
+                }
+            }
+        }
+        menu
     }
 
     fn render_rows(
@@ -290,6 +832,7 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let me = cx.entity().downgrade();
         range
             .map(|ix| {
                 let row = &self.rows[ix];
@@ -302,6 +845,18 @@ impl Sidebar {
                 } else {
                     "▸"
                 };
+                let target = match &row.key {
+                    Key::Album(i) => Some(Target::Album(*i)),
+                    Key::Header("Albums") => Some(Target::AlbumsRoot),
+                    Key::VAlbum(i) => Some(Target::VAlbum(*i)),
+                    Key::Header("Virtual Albums") => Some(Target::VRoot),
+                    _ => None,
+                };
+                let is_valbum = matches!(target, Some(Target::VAlbum(_)));
+                let vid = if let Some(Target::VAlbum(v)) = target { v } else { 0 };
+                let drag = row.key.drag().map(|k| DraggedNode { key: k, label: row.label.clone() });
+                let key = row.key.clone();
+                let me = me.clone();
                 div()
                     .id(("side", ix))
                     .h(px(ROW_H))
@@ -315,6 +870,19 @@ impl Sidebar {
                     .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD).mt_1())
                     .when(sel, |d| d.bg(rgb(0x2f4f7f)))
                     .when(!sel, |d| d.hover(|d| d.bg(rgb(0x2c2c33))))
+                    .when_some(drag, |d, node| d.on_drag(node, |n, _, _, cx| cx.new(|_| n.clone())))
+                    .when_some(target, |d, t| {
+                        d.drag_over::<DraggedNode>(|s, _, _, _| s.bg(rgb(0x3a5a8a)))
+                            .on_drop(cx.listener(move |this, n: &DraggedNode, _, cx| {
+                                this.drop_node(t, n.key.clone(), cx)
+                            }))
+                    })
+                    .when(is_valbum, |d| {
+                        d.drag_over::<DraggedPhotos>(|s, _, _, _| s.bg(rgb(0x3a5a8a)))
+                            .on_drop(cx.listener(move |this, p: &DraggedPhotos, _, cx| {
+                                this.drop_photos(vid, &p.ids, cx)
+                            }))
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.click(ix, cx)))
                     .child(
@@ -344,6 +912,7 @@ impl Sidebar {
                             .text_color(rgb(0x888888))
                             .child(n.to_string())
                     }))
+                    .context_menu(move |menu, window, cx| Sidebar::row_menu(me.clone(), key.clone(), menu, window, cx))
                     .into_any_element()
             })
             .collect()
@@ -352,10 +921,23 @@ impl Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().py_1().child(
-            uniform_list("sidebar", self.rows.len(), cx.processor(Self::render_rows))
-                .track_scroll(&self.scroll)
-                .size_full(),
-        )
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().flex_none().p_1().child(
+                    Button::new("new-album")
+                        .label("New Album")
+                        .on_click(cx.listener(|this, _, window, cx| this.prompt_create_album(0, window, cx))),
+                ),
+            )
+            .child(
+                div().flex_1().min_h_0().py_1().child(
+                    uniform_list("sidebar", self.rows.len(), cx.processor(Self::render_rows))
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                ),
+            )
     }
 }

@@ -3,7 +3,7 @@
 mod bg;
 mod dnd;
 mod grid;
-#[allow(dead_code)]
+mod grid_cell;
 mod newfiles;
 #[allow(dead_code)]
 mod tagentry;
@@ -12,7 +12,11 @@ mod tagpopover;
 mod gridmenu;
 mod properties;
 mod root;
+mod shortcuts;
 mod sidebar;
+mod sidebar_albumtree;
+mod sidebar_dialogs;
+mod sidebar_nftree;
 mod thumbs;
 mod viewer;
 

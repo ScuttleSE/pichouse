@@ -8,6 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::model::{Photo, PhotoEdit};
 
+use crate::shortcuts::Action;
 use crate::thumbs::to_render_image;
 use crate::Shared;
 
@@ -160,13 +161,21 @@ impl Viewer {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev.keystroke.key.as_str() {
-            "left" | "pageup" | "backspace" => self.step(-1, window, cx),
-            "right" | "pagedown" | "space" => self.step(1, window, cx),
+        let key = ev.keystroke.key.as_str();
+        let sc = crate::shortcuts::Shortcuts::load(&self.shared.lib);
+        match sc.action(key) {
+            Some(Action::Prev) => return self.step(-1, window, cx),
+            Some(Action::Next) => return self.step(1, window, cx),
+            Some(Action::Rotate) => return self.rotate(window, cx),
+            Some(Action::Close) => return cx.emit(ViewerEvent::Close),
+            None => {}
+        }
+        match key {
+            "pageup" | "backspace" => self.step(-1, window, cx),
+            "pagedown" | "space" => self.step(1, window, cx),
             "home" => self.step(-(self.photos.len() as isize), window, cx),
             "end" => self.step(self.photos.len() as isize, window, cx),
-            "escape" | "enter" => cx.emit(ViewerEvent::Close),
-            "r" => self.rotate(window, cx),
+            "escape" => cx.emit(ViewerEvent::Close),
             _ => {}
         }
     }

@@ -169,6 +169,29 @@ impl Background {
         }
     }
 
+    fn append(&mut self, ids: Vec<i64>) {
+        {
+            let mut q = self.queue.lock().unwrap();
+            let present: HashSet<i64> = q.iter().copied().collect();
+            q.extend(ids.into_iter().filter(|id| !present.contains(id)));
+        }
+        if self.enrich_cancel.is_none() {
+            self.start_enrich();
+        }
+    }
+
+    /// Enrich the photos of a folder that still need it.
+    pub fn enqueue_folder(&mut self, folder_id: i64) {
+        let ids = self.shared.lib.photos_needing_enrichment(Some(folder_id)).unwrap_or_default();
+        self.append(ids);
+    }
+
+    /// Reset a folder and enrich all of its photos again.
+    pub fn rescan_folder(&mut self, folder_id: i64) {
+        let ids = self.shared.lib.reset_folder_enrichment(folder_id).unwrap_or_default();
+        self.append(ids);
+    }
+
     /// Enrich every photo that needs it, slowly. This is Tools > Generate
     /// Thumbnails.
     #[allow(dead_code)]

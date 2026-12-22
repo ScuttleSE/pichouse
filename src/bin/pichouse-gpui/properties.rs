@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use crate::tagentry::{TagEntry, TagEntryEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::db::tags::GroupTag;
@@ -27,7 +27,7 @@ pub struct Properties {
     photos: Vec<Photo>,
     tags: Vec<GroupTag>,
     tab: Tab,
-    input: Entity<InputState>,
+    input: Entity<TagEntry>,
     _subs: Vec<Subscription>,
 }
 
@@ -35,11 +35,11 @@ impl EventEmitter<PropertiesEvent> for Properties {}
 
 impl Properties {
     pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag…"));
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.submit(window, cx);
-            }
+        let lib = shared.lib.clone();
+        let input = cx.new(|cx| TagEntry::new(lib, "Add a tag…", window, cx));
+        let sub = cx.subscribe(&input, |this, _, ev: &TagEntryEvent, cx| {
+            let TagEntryEvent::Submit(names) = ev;
+            this.add(names, cx);
         });
         Properties {
             shared,
@@ -76,22 +76,15 @@ impl Properties {
         cx.notify();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        let names: Vec<String> = text
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+    fn add(&mut self, names: &[String], cx: &mut Context<Self>) {
         let ids = self.ids();
         if names.is_empty() || ids.is_empty() {
             return;
         }
-        if let Err(e) = self.shared.lib.add_tags_to_photos(&ids, &names) {
+        if let Err(e) = self.shared.lib.add_tags_to_photos(&ids, names) {
             log::warn!("add tags failed: {e}");
             return;
         }
-        self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.changed(cx);
     }
 
@@ -226,7 +219,7 @@ impl Properties {
             .flex_col()
             .gap_2()
             .p_2()
-            .child(Input::new(&self.input))
+            .child(self.input.clone())
             .child(list)
     }
 }
