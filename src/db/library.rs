@@ -336,11 +336,13 @@ fn migrate(conn: &Connection) -> Result<()> {
          DROP INDEX IF EXISTS idx_style_faces_cluster;",
     )?;
     // New content at a known path makes the derived data stale. The trigger
-    // covers every writer of size and mod_time.
+    // covers every writer of size and mod_time. A move changes the path and
+    // has a verified hash, so the trigger skips it.
     conn.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS photos_content_changed
          AFTER UPDATE OF size, mod_time ON photos
          WHEN (NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time) AND NEW.hash = OLD.hash
+              AND NEW.path = OLD.path
          BEGIN
              UPDATE photos SET hash = '', phash = 0, thumb_ready = 0, scan_state = 0
              WHERE id = NEW.id;
@@ -1055,8 +1057,9 @@ impl Library {
                     continue; // folder upsert failed; skip
                 };
                 tx.execute(
-                    "UPDATE photos SET folder_id = ?1, path = ?2, filename = ?3, missing = 0 WHERE id = ?4",
-                    params![fid, m.new_path, m.new_name, m.id],
+                    "UPDATE photos SET folder_id = ?1, path = ?2, filename = ?3, mod_time = ?4,
+                     missing = 0 WHERE id = ?5",
+                    params![fid, m.new_path, m.new_name, m.mod_time, m.id],
                 )?;
                 added.push(m.id);
             }

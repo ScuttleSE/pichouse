@@ -161,6 +161,7 @@ pub struct PhotoMove {
     pub new_dir: String,
     pub new_path: String,
     pub new_name: String,
+    pub mod_time: i64,
 }
 
 /// A read-only snapshot of the folder rows and the photo indexes of the
@@ -530,6 +531,7 @@ fn plan_dir(
                 new_dir: dir_str.clone(),
                 new_path: path_str,
                 new_name: name,
+                mod_time,
             });
             report.moved += 1;
         } else {
@@ -948,6 +950,82 @@ mod tests {
         assert_eq!((r.reappeared, r.moved), (1, 0));
         check("renamed.bmp");
         check_new("copy.bmp");
+    }
+
+    #[test]
+    fn verified_move_takes_the_new_mtime() {
+        let tmp = TempDir::new("movetime");
+        let dir = tmp.0.join("lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, outside) = (dir.join("a.png"), tmp.0.join("a.png"));
+        png(&a, 4, 4);
+        let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+        lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = reconcile_all(&lib, &cancel).added[0];
+        enrich(&lib, id);
+        let before = lib.photo_by_id(id).unwrap().unwrap();
+
+        std::fs::rename(&a, &outside).unwrap();
+        reconcile_all_with(&lib, &cancel, true);
+        let renamed = dir.join("b.png");
+        std::fs::rename(&outside, &renamed).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(100);
+        std::fs::File::options()
+            .write(true)
+            .open(&renamed)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        assert_eq!(reconcile_all_with(&lib, &cancel, true).moved, 1);
+        assert!(reconcile_all_with(&lib, &cancel, true).updated.is_empty());
+        let after = lib.photo_by_id(id).unwrap().unwrap();
+        assert!(after.path.ends_with("b.png"));
+        assert!(after.mod_time > before.mod_time);
+        assert_eq!((after.hash, after.phash), (before.hash, before.phash));
+        assert_eq!(after.scan_state, crate::model::PhotoScanState::Done);
+    }
+
+    #[test]
+    fn delete_keeps_a_changed_duplicate() {
+        for full_check in [false, true] {
+            let tmp = TempDir::new(&format!("dupchanged{full_check}"));
+            let dir = tmp.0.join("lib");
+            std::fs::create_dir_all(&dir).unwrap();
+            png(&dir.join("a.png"), 4, 4);
+            png(&dir.join("b.png"), 4, 4);
+            let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+            lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            for id in reconcile_all(&lib, &cancel).added {
+                enrich(&lib, id);
+            }
+            let fid = lib.folders().unwrap()[0].id;
+            let photos = lib.photos_in_folders(&[fid]).unwrap();
+            let groups =
+                crate::dedup::find_duplicates(&photos, 0, &Default::default(), &cancel);
+            let group = &groups[0];
+            let victim = group.photos.iter().find(|p| p.id != group.keep_id).unwrap();
+            lib.add_photo_tags(victim.id, &["keep".to_string()], crate::model::TagSource::User)
+                .unwrap();
+            lib.set_photo_edit(&crate::model::PhotoEdit {
+                photo_id: victim.id,
+                brightness: 7,
+                ..Default::default()
+            })
+            .unwrap();
+
+            png(Path::new(&victim.path), 40, 30);
+            if full_check {
+                assert_eq!(reconcile_all_with(&lib, &cancel, true).updated, vec![victim.id]);
+            }
+            let new_bytes = std::fs::read(&victim.path).unwrap();
+            assert!(lib.delete_photo_hard(victim.id, &victim.path, &victim.hash).is_err());
+            assert_eq!(std::fs::read(&victim.path).unwrap(), new_bytes);
+            assert_eq!(lib.photo_tags(victim.id).unwrap().len(), 1);
+            assert_eq!(lib.photo_edit(victim.id).unwrap().brightness, 7);
+        }
     }
 
     #[test]
