@@ -53,6 +53,22 @@ does not change until the merge.
   GTK UI, so both UIs share the settings.
 - Write comments in short, plain, active-voice sentences.
 
+## GPUI pitfalls (found the hard way)
+
+- `img()` sets the image aspect ratio as a layout style. With `size_full()`
+  in a box whose height does not resolve, the layout uses that ratio. A
+  portrait image then gets a box taller than its cell. Add
+  `.aspect_ratio(1.0)` (or explicit pixel sizes) to images in square cells.
+- `group_hover` and `hover` redraw on a change only when the styled element
+  has an `.id(...)`. Without an id, the style changes only at the next
+  unrelated redraw.
+- Prefer a pre-cut image (`grid_cell::make_crop`) to an oversized image at
+  an offset inside a clipped box.
+- A `cx.listener` handler from a popup menu runs inside the menu update.
+  Emit an event or update another entity there. Do not block.
+- Never run a query that cannot use an index on the UI thread. A `LIKE`
+  delete on the thumbnail DB took minutes (fixed in `db/thumbs.rs`).
+
 ## Parity checklist
 
 Phase 1: core
@@ -75,6 +91,7 @@ Phase 1: core
 - [x] Keyboard shortcuts (`shortcuts.rs`)
 
 Phase 1 open items:
+- [ ] Grid: hover fade (removed with the group hover change)
 - [ ] Show source folder shows an empty grid on the user machine. Get the
       `-vv` log lines `root: show folder` and `grid:` first.
 - [ ] Tag entry: keyboard navigation in the suggestion list.
