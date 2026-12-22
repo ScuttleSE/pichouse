@@ -18,7 +18,7 @@ name = "ptr-sync"
 path = "src/bin/ptr-sync.rs"
 
 [dependencies]
-pichouse-playback = { path = "playback", default-features = false }
+pichouse-playback = { path = "playback" }
 
 # Database. Bundled SQLite (includes FTS5 for tag search).
 rusqlite = { version = "0.31", features = ["bundled"] }

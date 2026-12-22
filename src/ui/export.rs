@@ -343,7 +343,8 @@ mod tests {
             .unwrap();
         let prefs = pichouse::prefs::Prefs::load(&lib);
         let gen = Arc::new(pichouse::thumb::Generator::new(0));
-        let shared = Shared { lib, gen, prefs: std::sync::RwLock::new(prefs) };
+        let videos = crate::video_thumbs::Worker::new(lib.clone());
+        let shared = Shared { lib, videos, gen, prefs: std::sync::RwLock::new(prefs) };
         let photo = Photo {
             id: 1,
             path: source.to_string_lossy().into_owned(),

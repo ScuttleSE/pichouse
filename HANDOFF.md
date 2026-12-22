@@ -4,9 +4,9 @@
 
 Start with [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41).
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files.
-The user selected Alhazen and approved a separate video thumbnail database. Issue #18 now has a local implementation.
+The user selected Alhazen and approved a separate video thumbnail database. The user confirmed video discovery for #18.
 The user wants local release builds for tests during development. Keep each test binary under `target/`.
-The next issue is #22. Discuss its implementation before you change files.
+Issue #22 needs a GUI test. The next issue is #25. Discuss its implementation before you change files.
 
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
@@ -22,7 +22,7 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 
 ### What works today
 
-- `playback/` contains `pichouse-playback`. The root application uses its metadata interface with default features disabled.
+- `playback/` contains `pichouse-playback`. The root application uses its metadata and poster interfaces.
   `playback/src/lib.rs` defines `Playback`, `Command`, `Status`, `Update`, `Config` and timestamped BGRA `Frame` values.
   Open a player on a worker. `poll()` returns warnings and a frame when due. The engine owns audio, buffering and timing.
 - Keep engine imports inside `playback/src/alhazen.rs` and `playback/src/alhazen/`.
@@ -33,7 +33,7 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 - The user verified seeking on a Radeon RX 7900 XTX. A 4K HEVC MKV played at 24 fps with 2478×1394 output and audio disabled.
   At full resolution with audio, Alhazen switched to `ffmpeg-cli` and maintained 23.9 fps. The player reported four dropped frames.
   These runs used different settings. See [#27](https://git.hemmalab.se/scuttle/pichouse/issues/27) for the measurements.
-- `playback/src/metadata.rs` uses the system `ffprobe` for metadata. The shared API still needs a poster operation.
+- `playback/src/metadata.rs` uses the system `ffprobe` for metadata. `playback/src/poster.rs` extracts a silent frame through `Playback`.
   Keep Alhazen types out of the scanner, database, cache and UI. Avoid a second playback engine in Pichouse.
 
 ### Approved video thumbnail design
@@ -42,8 +42,8 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
   Keep `thumbs-<N>.db`, face caches and Immich caches independent. Keep video metadata in `library.db`.
 - Generate a poster on demand. Apply display rotation once. Fit the frame within **640 × 640 pixels** and preserve its aspect ratio.
   Reuse the same cached image at every grid size. Use the display renderer to scale it.
-- Use the existing content hash plus a frame identifier. Reserve a stable identifier for the automatic poster.
-  Store the actual timestamp separately if needed. A cache hit must not require opening the video.
+- The user approved the library ID, size and modification time as the cache key. Do not hash the entire video.
+  Check rotation at lookup. Store the actual timestamp separately. A cache hit must not require opening the video.
 - Use a dedicated background worker with bounded concurrency. Give visible items priority. Avoid duplicate jobs for the same key.
   Keep playback audio off during poster extraction. Stop stale work and reject stale results after file changes or profile switches.
 - Provide separate video cache statistics and cleanup. Clearing this cache must preserve photos, video metadata, albums and tags.
@@ -66,15 +66,14 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
    Do not mark videos missing merely because scanning is disabled. Invalidate stale metadata and cache associations when content changes.
 
    `scan::hash_file` streams the entire file. Large videos may reside on a NAS. Avoid whole-file reads on the UI thread.
-   Do not read an entire movie into memory. Reuse valid hashes. Define how to handle pending hashes before writing cache entries.
+   Do not read an entire movie into memory. The video cache does not require a hash.
    Guard photo-only operations as soon as video rows can reach them.
 
 2. **[#22](https://git.hemmalab.se/scuttle/pichouse/issues/22) — Implement the separate cache described above.**
-   Inspect `src/db/thumbs.rs` (`Thumbs::open_at`, `get`, `put`, `clear`), `src/thumb.rs` and `src/ui/thumbs.rs` (`Request`, `pump`, `load`).
-   Reuse SQLite and JPEG helpers where practical. Keep video extraction out of the photo generator and its worker queue.
-   A possible cache key is `(content_hash, frame_id, recipe_version)`. JPEG and the version field are suggestions.
-   Define a deterministic poster position and a fallback for short clips. Use a bounded wait after seeking.
-   Test extraction independently of the playback window. The existing player tests do not verify poster generation.
+   `src/db/video_thumbs.rs` stores JPEG data. `src/ui/video_thumbs.rs` owns the worker and the images for each view.
+   Use the first frame for clips shorter than one second. Otherwise request 10% of the duration, up to 30 seconds.
+   Set `PICHOUSE_POSTER_CLIP` to an absolute video path for the poster tests.
+   Run `cargo test --release --bin pichouse video_thumbs -- --include-ignored`.
 
 3. **[#25](https://git.hemmalab.se/scuttle/pichouse/issues/25) — Add grid badges and filters.**
    Show a play icon and duration. Handle unknown duration. Combine All, Photos and Videos with album selection and search.

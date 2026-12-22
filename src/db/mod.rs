@@ -23,6 +23,7 @@ pub mod tags;
 mod thumbs;
 mod virtual_albums;
 mod videos;
+pub mod video_thumbs;
 
 pub use config::{
     data_dir, profile, set_profile, shared_dir, valid_profile_name, write_configured_data_dir,

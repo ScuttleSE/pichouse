@@ -53,6 +53,7 @@ mod sidebar_albumtree;
 mod sidebar_dialogs;
 mod sidebar_nftree;
 mod thumbs;
+mod video_thumbs;
 mod tagmanager;
 mod viewer;
 mod vrules;
@@ -65,6 +66,7 @@ use log::LevelFilter;
 use pichouse::db::{self, Library};
 
 pub struct Shared {
+    videos: video_thumbs::Worker,
     pub lib: Arc<Library>,
     pub gen: Arc<pichouse::thumb::Generator>,
     prefs: std::sync::RwLock<pichouse::prefs::Prefs>,
@@ -104,7 +106,8 @@ fn main() {
     if prefs.save_all_sizes {
         gen.set_all_sizes(&prefs.sizes);
     }
-    let shared = Arc::new(Shared { lib, gen, prefs: std::sync::RwLock::new(prefs) });
+    let videos = video_thumbs::Worker::new(lib.clone());
+    let shared = Arc::new(Shared { lib, videos, gen, prefs: std::sync::RwLock::new(prefs) });
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -147,8 +150,12 @@ fn parse_args() -> Result<LevelFilter, i32> {
             continue;
         }
         match arg.as_str() {
+            "--playback-licenses" => {
+                println!("{}", pichouse_playback::LICENSES);
+                return Err(0);
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: pichouse [-v|-vv|-vvv|-q] [--profile NAME]");
+                eprintln!("Usage: pichouse [-v|-vv|-vvv|-q] [--profile NAME] [--playback-licenses]");
                 return Err(0);
             }
             "-q" | "--quiet" => level = LevelFilter::Error,

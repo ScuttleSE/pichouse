@@ -44,6 +44,7 @@ pub struct NewFilesView {
     thumbs: ThumbCache,
     list: ListState,
     acc: Vec<Request>,
+    video_rows: Vec<usize>,
     keep: HashSet<i64>,
     loading: bool,
     generation: u64,
@@ -62,6 +63,10 @@ impl HasThumbs for NewFilesView {
 }
 
 impl NewFilesView {
+    pub fn cancel_posters(&self) {
+        self.thumbs.posters.cancel();
+    }
+
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let cell = shared.prefs().active_size() as f32 * 0.75 + 8.0;
         let mut this = NewFilesView {
@@ -80,6 +85,7 @@ impl NewFilesView {
             thumbs: ThumbCache::default(),
             list: ListState::new(0, ListAlignment::Top, px(400.0)),
             acc: Vec::new(),
+            video_rows: Vec::new(),
             keep: HashSet::new(),
             loading: false,
             generation: 0,
@@ -248,7 +254,9 @@ impl NewFilesView {
                     let id = self.photos[i].id;
                     self.keep.insert(id);
                     self.thumbs.touch(id);
-                    if !self.photos[i].is_video && self.thumbs.needs(id) {
+                    if self.photos[i].is_video {
+                        self.video_rows.push(i);
+                    } else if self.thumbs.needs(id) {
                         let r = self.request(i);
                         self.acc.push(r);
                     }
@@ -270,7 +278,13 @@ impl NewFilesView {
                         .bg(rgb(0x26262b))
                         .border_2()
                         .border_color(if sel { rgb(0x4a90e2) } else { rgb(0x1c1c1f) });
-                    if let Some(image) = self.thumbs.get(p.id) {
+                    if p.is_video {
+                        if let Some(image) = self.thumbs.posters.get(p, &self.shared.videos) {
+                            inner = inner.child(img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain));
+                        } else {
+                            inner = inner.child(crate::video_thumbs::placeholder());
+                        }
+                    } else if let Some(image) = self.thumbs.get(p.id) {
                         inner = inner.child(img(image.clone()).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Cover));
                     }
                     r = r.child(
@@ -295,6 +309,14 @@ impl Render for NewFilesView {
             self.rebuild_items(cols);
         }
         self.acc.clear();
+        self.video_rows.clear();
+        // The list can request rows in either order. Submit the complete viewport once.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let videos = this.video_rows.iter().filter_map(|i| this.photos.get(*i));
+                this.thumbs.posters.request(videos, &this.shared.videos, cx);
+            });
+        }).detach();
         self.keep.clear();
         let body = if self.photos.is_empty() {
             let msg = if self.loading {

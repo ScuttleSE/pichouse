@@ -171,7 +171,7 @@ The debug build cache fills the disk fast on this machine.
 
 ## System prerequisites (Debian 13; also required on the Gitea runner)
 
-    sudo apt-get update && sudo apt-get install -y gcc pkg-config libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
+    sudo apt-get update && sudo apt-get install -y gcc pkg-config libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev nasm libasound2-dev
 
 The build needs Rust 1.100 or later. At run time, the binary needs a Vulkan
 driver and a Wayland or X11 session.
@@ -249,9 +249,11 @@ virtual albums when these tables are empty.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
     HANDOFF.md           Current video decisions, milestone 2 work order and tests. Read before video work.
     playback/            Shared playback interface. Keep engine types and dependencies inside this crate.
-                         The library uses the metadata interface without the playback feature.
+                         The library uses the metadata and poster interfaces.
                          The metadata worker needs ffprobe at run time.
                          Only its Alhazen adapter imports alhazen_core. It owns VA-API and FFmpeg selection.
+    src/db/video_thumbs.rs  One video-thumbs.db per profile. Use the library ID, size and modification time.
+    src/ui/video_thumbs.rs  One worker serves the grid and New Files. Keep videos outside the photo queue.
     alhazen-test/        Standalone playback client. Build it with NASM and ALSA development files.
                          Use cargo test --release --locked --manifest-path alhazen-test/Cargo.toml.
     video-test/          Separate OxideAV test app. Keep decoder dependencies in this package.

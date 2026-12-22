@@ -15,6 +15,7 @@ use crate::Shared;
 const SIZE_LABELS: [&str; 4] = ["Smallest", "Small", "Large", "Largest"];
 
 pub struct ThumbsPane {
+    video_stats: String,
     shared: Arc<Shared>,
     sizes: Vec<Entity<InputState>>,
     margin: Entity<InputState>,
@@ -99,6 +100,7 @@ impl ThumbsPane {
         );
         subs.push(sub);
         ThumbsPane {
+            video_stats: "".into(),
             clip_jpeg: s::get_bool(&shared, prefs::KEY_CLIP_JPEG, false),
             clip_side,
             crop: s::get_bool(&shared, prefs::KEY_GRID_CROP, true),
@@ -127,6 +129,26 @@ impl ThumbsPane {
         }
         s::set_str(&self.shared, prefs::KEY_THUMB_SIZES, &prefs::format_sizes(&vals));
         cx.emit(SettingsEvent::PrefsChanged);
+    }
+
+    fn video_cache(&mut self, clear: bool, cx: &mut Context<Self>) {
+        let result = self.shared.videos.maintenance(clear);
+        self.video_stats = "Reading the video cache…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = result.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                this.video_stats = match result {
+                    Ok(Ok((n, bytes))) => {
+                        if clear { cx.emit(SettingsEvent::GridChanged); }
+                        format!("{n} video thumbnails, {:.2} MiB of JPEG data", bytes as f64 / 1048576.)
+                    }
+                    Ok(Err(e)) => format!("Video cache error: {e}"),
+                    Err(_) => "The video worker stopped.".into(),
+                };
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn clear_cache(&mut self, cx: &mut Context<Self>) {
@@ -370,18 +392,27 @@ impl Render for ThumbsPane {
                     cx.notify();
                 }),
             ))
+            .child(s::section("Video thumbnails"))
+            .child(s::button("video-stats", "Show Video Cache Size", cx.listener(|this, _, _, cx| this.video_cache(false, cx))))
+            .child(div().text_sm().child(self.video_stats.clone()))
+            .child(s::button("clear-video-cache", "Clear Video Thumbnail Cache", cx.listener(|_, _, window, cx| {
+                let view = cx.entity();
+                confirm_dialog(window, cx, "Clear video cache", "Delete all cached video thumbnails? Pichouse keeps the video files and metadata.".into(), "Clear", Rc::new(move |_, cx| {
+                    view.update(cx, |this, cx| this.video_cache(true, cx));
+                }));
+            })))
             .child(s::section("Maintenance"));
         let this = cx.entity();
         p.child(s::button(
             "clear-cache",
-            "Clear Thumbnail Cache",
+            "Clear Photo Thumbnail Cache",
             cx.listener(move |_, _, window, cx| {
                 let this = this.clone();
                 confirm_dialog(
                     window,
                     cx,
                     "Clear cache",
-                    "Delete all cached thumbnails? They will be regenerated on demand.".into(),
+                    "Delete all cached photo thumbnails? Pichouse keeps video thumbnails.".into(),
                     "Clear",
                     Rc::new(move |_, cx| {
                         this.update(cx, |this, cx| this.clear_cache(cx));

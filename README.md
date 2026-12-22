@@ -379,7 +379,7 @@ by default and the app runs normally without Ollama present.
 
 ## System prerequisites (Debian 13)
 
-    sudo apt-get update && sudo apt-get install -y gcc pkg-config libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
+    sudo apt-get update && sudo apt-get install -y gcc pkg-config libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev nasm libasound2-dev
 
 The build needs Rust 1.100 or later. At run time, the binary needs a Vulkan
 driver and a Wayland or X11 session.
@@ -396,7 +396,19 @@ Pichouse keeps the videos that it already indexed. When you enable discovery aga
 
 Install `ffprobe` from the Debian `ffmpeg` package for video metadata. A background worker reads the metadata into `library.db`.
 If `ffprobe` is unavailable, Pichouse still lists the files. Restart Pichouse after you install `ffprobe`.
-This version does not display video thumbnails or play videos in the library.
+
+The grid and New Files request video thumbnails on demand. One worker extracts each frame with audio disabled.
+The worker requests a frame at 10% of the duration, up to 30 seconds. For clips shorter than one second, it uses the first frame.
+It uses the display rotation from the metadata and preserves the aspect ratio. The maximum dimensions are 640 × 640 pixels.
+If extraction fails, the cell shows **Video**.
+
+Each profile has a separate `video-thumbs.db`. All grid sizes use the same JPEG for a video.
+The cache checks the library ID, file size, modification time and display rotation. A cache hit requires no video file access.
+If you replace a video with a file of the same size and modification time, clear the video cache.
+Use **Settings → Thumbnails → Show Video Cache Size** to see the count and JPEG data size.
+**Clear Video Thumbnail Cache** preserves the photo caches and library metadata. Visible videos can generate new thumbnails immediately.
+
+The library does not yet play videos. Run `pichouse --playback-licenses` to read the playback notices and license.
 
 ## Alhazen playback test
 

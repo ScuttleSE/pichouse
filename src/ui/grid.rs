@@ -107,6 +107,10 @@ impl HasThumbs for Grid {
 }
 
 impl Grid {
+    pub fn cancel_posters(&self) {
+        self.thumbs.posters.cancel();
+    }
+
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let cell = shared.prefs().active_size() as f32 * 0.75 + 8.0;
         let cfg = CellCfg::load(&shared.lib);
@@ -669,6 +673,7 @@ impl Grid {
             }
         }
         self.thumbs.set_wanted(want);
+        self.thumbs.posters.request((start..end).map(|i| &self.photos[visible[i]]), &self.shared.videos, cx);
         let enrich: Vec<i64> = (start..end)
             .map(|vi| &self.photos[visible[vi]])
             .filter(|p| !p.is_video && p.id > 0 && p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
@@ -725,7 +730,13 @@ impl Grid {
                 if p.missing {
                     inner = inner.opacity(0.4);
                 }
-                if let (true, Some(image)) = (self.show_faces, self.thumbs.get(pid).cloned()) {
+                if p.is_video {
+                    if let Some(image) = self.thumbs.posters.get(p, &self.shared.videos) {
+                        inner = inner.child(img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain));
+                    } else {
+                        inner = inner.child(crate::video_thumbs::placeholder());
+                    }
+                } else if let (true, Some(image)) = (self.show_faces, self.thumbs.get(pid).cloned()) {
                     let size = image.size(0);
                     let rect = crate::faceboxes::fit(
                         size.width.0 as f32,

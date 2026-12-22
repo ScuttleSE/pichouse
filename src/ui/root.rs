@@ -208,10 +208,12 @@ impl Root {
                     this.close_viewer(window, cx);
                     this.show_newfiles = *src == crate::grid::Source::NewFiles;
                     if this.show_newfiles {
+                        this.grid.update(cx, |g, _| g.cancel_posters());
                         this.newfiles.update(cx, |v, cx| v.reload(cx));
                         cx.notify();
                         return;
                     }
+                    this.newfiles.update(cx, |v, _| v.cancel_posters());
                     this.grid.update(cx, |g, cx| g.show(src.clone(), cx));
                     let f = this.grid.read(cx).focus.clone();
                     f.focus(window, cx);
@@ -570,6 +572,7 @@ impl Root {
         match ev {
             SettingsEvent::GridChanged => {
                 crate::smoothscroll::load(&self.shared.lib);
+                self.newfiles.update(cx, |_, cx| cx.notify());
                 self.grid.update(cx, |g, cx| g.reload_settings(cx));
             }
             SettingsEvent::PrefsChanged => {

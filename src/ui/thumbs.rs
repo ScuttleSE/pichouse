@@ -28,6 +28,7 @@ pub struct Request {
 
 #[derive(Default)]
 pub struct ThumbCache {
+    pub posters: crate::video_thumbs::Posters,
     images: HashMap<i64, Arc<RenderImage>>,
     lru: VecDeque<i64>,
     failed: HashSet<i64>,

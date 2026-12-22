@@ -8,6 +8,10 @@ use std::{sync::Arc, time::Duration};
 mod alhazen;
 #[cfg(feature = "alhazen")]
 pub use alhazen::{open, ENGINE, LICENSES};
+#[cfg(feature = "alhazen")]
+mod poster;
+#[cfg(feature = "alhazen")]
+pub use poster::poster;
 
 #[derive(Default, Clone, Copy)]
 pub struct Config {
