@@ -1,3 +1,4 @@
+mod hevc;
 mod ui;
 
 use alhazen_core::{
@@ -117,14 +118,26 @@ struct Session {
 }
 
 impl Session {
-    fn open(path: PathBuf, config: PlayerConfig) -> Result<Self> {
-        let player = Player::open(Source::File(path), config)?;
+    fn open(path: PathBuf, mut config: PlayerConfig) -> Result<Self> {
+        let adapter = hevc::Hevc::install(&mut config);
+        let player = Player::open(Source::File(path), config).map_err(|error| {
+            let error = anyhow::Error::new(error);
+            match adapter.failure() {
+                Some(reason) => error.context(reason),
+                None => error,
+            }
+        })?;
+        let mut warnings = VecDeque::new();
+        if let Some(reason) = adapter.failure() {
+            eprintln!("{reason}");
+            warnings.push_back(reason);
+        }
         ensure!(player.has_video(), "No video track");
         Ok(Self {
             player,
             frame: None,
             samples: VecDeque::new(),
-            warnings: VecDeque::new(),
+            warnings,
             seeking: None,
             last_seek: String::new(),
             lag: 0.,

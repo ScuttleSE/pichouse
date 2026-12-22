@@ -404,6 +404,8 @@ Use the timeline or the arrow keys to seek. **Save PNG** exports the current out
 
 The default output follows the window size. Use `--full` for source resolution or `--preview 1080` to limit the output height.
 The engine can use the system FFmpeg executable as a fallback. Use `--no-ffmpeg` to disable it.
+On Linux the test program registers Alhazen 0.9.1's VA-API decoder for HEVC. The report identifies it as `vaapi-hevc`.
+Use `--stats --no-ffmpeg --no-audio` to test HEVC hardware playback independently of audio support.
 Use `--software` to exclude hardware decoding. Software H.264 and HEVC playback requires FFmpeg on Linux.
 Use `--no-audio` to disable audio. `--bench FILE` measures 30 seconds of real-time playback without display or audio.
 Use `--licenses` to read the Alhazen notices and license.
