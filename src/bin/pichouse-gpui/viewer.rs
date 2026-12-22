@@ -16,6 +16,7 @@ const KEEP: usize = 2;
 
 pub enum ViewerEvent {
     Close,
+    Rotate(i64),
 }
 
 pub struct Viewer {
@@ -146,6 +147,18 @@ impl Viewer {
         }
     }
 
+    fn rotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.photos.get_mut(self.index) else { return };
+        p.orientation = (p.orientation + 90) % 360;
+        let id = p.id;
+        if let Some(img) = self.images.remove(&id) {
+            cx.drop_image(img, Some(window));
+        }
+        cx.emit(ViewerEvent::Rotate(id));
+        self.ensure(cx);
+        cx.notify();
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
             "left" | "pageup" | "backspace" => self.step(-1, window, cx),
@@ -153,6 +166,7 @@ impl Viewer {
             "home" => self.step(-(self.photos.len() as isize), window, cx),
             "end" => self.step(self.photos.len() as isize, window, cx),
             "escape" | "enter" => cx.emit(ViewerEvent::Close),
+            "r" => self.rotate(window, cx),
             _ => {}
         }
     }

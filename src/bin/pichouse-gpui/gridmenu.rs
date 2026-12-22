@@ -1,0 +1,170 @@
+//! The grid context menu and its actions.
+
+use std::cell::Cell;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::model::Photo;
+
+use crate::grid::{Grid, GridEvent, Source};
+
+/// Build the menu for the current selection.
+pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    let Some(g) = grid.upgrade() else { return menu };
+    let (photos, source, valbums) = {
+        let g = g.read(cx);
+        let mut va = g.shared.lib.virtual_albums().unwrap_or_default();
+        va.sort_by_key(|v| v.name.to_lowercase());
+        (g.selected_photos(), g.source.clone(), va)
+    };
+    if photos.is_empty() {
+        return menu.item(PopupMenuItem::new("No photo selected").disabled(true));
+    }
+    let n = photos.len();
+    let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
+    let mut menu = menu;
+
+    if n == 1 {
+        let p = photos[0].clone();
+        let gw = grid.clone();
+        menu = menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
+            if let Some(g) = gw.upgrade() {
+                g.update(cx, |g, cx| copy_image(g, p.clone(), cx));
+            }
+        }));
+        let folder_id = photos[0].folder_id;
+        let gw = grid.clone();
+        menu = menu.item(PopupMenuItem::new("Show source folder").on_click(move |_, _, cx| {
+            if let Some(g) = gw.upgrade() {
+                g.update(cx, |_, cx| cx.emit(GridEvent::ShowFolder(folder_id)));
+            }
+        }));
+    }
+    {
+        let gw = grid.clone();
+        let ids = ids.clone();
+        let label = if n == 1 { "Rotate 90°".to_string() } else { format!("Rotate {n} photos 90°") };
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            if let Some(g) = gw.upgrade() {
+                g.update(cx, |g, cx| g.rotate(&ids, window, cx));
+            }
+        }));
+    }
+
+    menu = menu.separator();
+    {
+        let gw = grid.clone();
+        let ids = ids.clone();
+        menu = menu.submenu("Add to Virtual Album", window, cx, move |mut sub, _, _| {
+            if valbums.is_empty() {
+                return sub.item(PopupMenuItem::new("No virtual albums").disabled(true));
+            }
+            for v in &valbums {
+                let gw = gw.clone();
+                let ids = ids.clone();
+                let vid = v.id;
+                sub = sub.item(PopupMenuItem::new(v.name.clone()).on_click(move |_, _, cx| {
+                    if let Some(g) = gw.upgrade() {
+                        g.update(cx, |g, cx| {
+                            let _ = g.shared.lib.add_photos_to_virtual_album(vid, &ids);
+                            cx.emit(GridEvent::LibraryChanged);
+                        });
+                    }
+                }));
+            }
+            sub
+        });
+    }
+    {
+        let gw = grid.clone();
+        let ids = ids.clone();
+        menu = menu.item(PopupMenuItem::new("New Virtual Album from selection…").on_click(move |_, window, cx| {
+            new_virtual_album_dialog(gw.clone(), ids.clone(), window, cx);
+        }));
+    }
+    if let Some(Source::VirtualAlbum(vid)) = source {
+        let gw = grid.clone();
+        menu = menu.item(PopupMenuItem::new("Remove from this album").on_click(move |_, _, cx| {
+            if let Some(g) = gw.upgrade() {
+                g.update(cx, |g, cx| {
+                    let _ = g.shared.lib.remove_photos_from_virtual_album(vid, &ids);
+                    g.reload(cx);
+                    cx.emit(GridEvent::LibraryChanged);
+                });
+            }
+        }));
+    }
+    menu
+}
+
+fn new_virtual_album_dialog(grid: WeakEntity<Grid>, ids: Vec<i64>, window: &mut Window, cx: &mut App) {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("Album name"));
+    let first = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        let create = {
+            let input = input.clone();
+            let grid = grid.clone();
+            let ids = ids.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let name = input.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                if let Some(g) = grid.upgrade() {
+                    g.update(cx, |g, cx| {
+                        if let Ok(vid) = g.shared.lib.create_virtual_album(&name, 0) {
+                            let _ = g.shared.lib.add_photos_to_virtual_album(vid, &ids);
+                        }
+                        cx.emit(GridEvent::LibraryChanged);
+                    });
+                }
+                window.close_dialog(cx);
+            }
+        };
+        dialog
+            .title("New Virtual Album")
+            .w(px(420.0))
+            .child(div().py_2().child(Input::new(&input)))
+            .footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("create").primary().label("Create").on_click(create)),
+            )
+    });
+}
+
+fn copy_image(g: &mut Grid, p: Photo, cx: &mut Context<Grid>) {
+    let edit = g.edit_of(p.id);
+    let work = cx.background_executor().spawn(async move {
+        let img = pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, 0).ok()?;
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+        Some(png)
+    });
+    cx.emit(GridEvent::Status("Copying image to clipboard…".into()));
+    cx.spawn(async move |this, cx| {
+        let png = work.await;
+        let _ = this.update(cx, |_, cx| match png {
+            Some(png) => {
+                let image = gpui_kit::Image::from_bytes(ImageFormat::Png, png);
+                cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                cx.emit(GridEvent::Status("Image copied to clipboard.".into()));
+            }
+            None => cx.emit(GridEvent::Status("Could not copy the image to the clipboard.".into())),
+        });
+    })
+    .detach();
+}

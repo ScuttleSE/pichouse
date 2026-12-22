@@ -8,11 +8,13 @@ use gpui_kit::*;
 
 use crate::bg::{Background, BgEvent};
 use crate::grid::{Grid, GridEvent};
+use crate::properties::Properties;
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
 use crate::Shared;
 
 pub const SIDEBAR_W: f32 = 300.0;
+pub const PROPS_W: f32 = 300.0;
 
 pub fn cell_for(size: i32) -> f32 {
     size as f32 + 8.0
@@ -25,6 +27,8 @@ pub struct Root {
     viewer: Entity<Viewer>,
     search: Entity<InputState>,
     bg: Entity<Background>,
+    props: Entity<Properties>,
+    props_visible: bool,
     message: String,
     viewer_open: bool,
     title: String,
@@ -43,6 +47,7 @@ impl Root {
         let viewer = cx.new(|cx| Viewer::new(shared.clone(), cx));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
         let bg = cx.new(|cx| Background::new(shared.clone(), cx));
+        let props = cx.new(|cx| Properties::new(shared.clone(), window, cx));
         bg.update(cx, |b, cx| b.reconcile(false, false, cx));
 
         let subs = vec![
@@ -64,7 +69,25 @@ impl Root {
                     f.focus(window, cx);
                     cx.notify();
                 }
-                GridEvent::Changed => cx.notify(),
+                GridEvent::Changed => {
+                    let sel = this.grid.read(cx).selected_photos();
+                    this.props.update(cx, |p, cx| p.set_photos(sel, cx));
+                    cx.notify();
+                }
+                GridEvent::ShowFolder(fid) => {
+                    let fid = *fid;
+                    if let Ok(Some(f)) = this.shared.lib.folder_by_id(fid) {
+                        this.title = f.name.clone();
+                    }
+                    this.grid.update(cx, |g, cx| g.show(crate::grid::Source::Folder(fid), cx));
+                }
+                GridEvent::LibraryChanged => {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                }
+                GridEvent::Status(m) => {
+                    this.message = m.clone();
+                    cx.notify();
+                }
                 GridEvent::NeedEnrich(ids) => {
                     let ids = ids.clone();
                     this.bg.update(cx, |b, _| b.enqueue_visible(ids));
@@ -72,6 +95,10 @@ impl Root {
             }),
             cx.subscribe_in(&viewer, window, |this, _, ev: &ViewerEvent, window, cx| match ev {
                 ViewerEvent::Close => this.close_viewer(window, cx),
+                ViewerEvent::Rotate(id) => {
+                    let id = *id;
+                    this.grid.update(cx, |g, cx| g.rotate(&[id], window, cx));
+                }
             }),
             cx.subscribe_in(&bg, window, |this, _, ev: &BgEvent, _, cx| match ev {
                 BgEvent::PhotosChanged => {
@@ -94,6 +121,7 @@ impl Root {
             }),
         ];
         let active = shared.prefs.active;
+        let shared_props_visible = shared.prefs.props_visible;
         Root {
             shared,
             sidebar,
@@ -101,6 +129,8 @@ impl Root {
             viewer,
             search,
             bg,
+            props,
+            props_visible: shared_props_visible,
             message: String::new(),
             viewer_open: false,
             title: String::new(),
@@ -174,6 +204,12 @@ impl Root {
             .child(tool_button("genthumbs", "Generate thumbnails", cx.listener(|this, _, _, cx| {
                 this.bg.update(cx, |b, _| b.generate_all());
             })))
+            .child(tool_button("props", "Properties", cx.listener(|this, _, _, cx| {
+                this.props_visible = !this.props_visible;
+                let v = if this.props_visible { "1" } else { "0" };
+                let _ = this.shared.lib.set_setting(pichouse::prefs::KEY_PROPS_VISIBLE, v);
+                cx.notify();
+            })))
             .child(div().text_xs().text_color(rgb(0x888888)).child("Size"))
             .child(sizes)
             .child(div().w(px(260.0)).child(Input::new(&self.search).cleanable(true)))
@@ -210,7 +246,8 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - 20.0;
+        let props_w = if self.props_visible { PROPS_W } else { 0.0 };
+        let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - props_w - 20.0;
         self.grid.update(cx, |g, _| g.width = grid_w.max(100.0));
         div()
             .size_full()
@@ -236,7 +273,19 @@ impl Render for Root {
                             .border_color(rgb(0x303036))
                             .child(self.sidebar.clone()),
                     )
-                    .child(div().flex_1().min_w_0().h_full().child(self.grid.clone())),
+                    .child(div().flex_1().min_w_0().h_full().child(self.grid.clone()))
+                    .when(self.props_visible, |d| {
+                        d.child(
+                            div()
+                                .w(px(PROPS_W))
+                                .flex_none()
+                                .h_full()
+                                .bg(rgb(0x202024))
+                                .border_l_1()
+                                .border_color(rgb(0x303036))
+                                .child(self.props.clone()),
+                        )
+                    }),
             )
             .child(self.status(cx))
             .when(self.viewer_open, |d| d.child(self.viewer.clone()))

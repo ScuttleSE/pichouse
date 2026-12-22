@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::prelude::*;
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::*;
 use pichouse::model::{Photo, PhotoEdit};
 
@@ -25,10 +26,13 @@ pub enum GridEvent {
     Open(Vec<Photo>, usize),
     Changed,
     NeedEnrich(Vec<i64>),
+    ShowFolder(i64),
+    LibraryChanged,
+    Status(String),
 }
 
 pub struct Grid {
-    shared: Arc<Shared>,
+    pub shared: Arc<Shared>,
     pub source: Option<Source>,
     photos: Arc<Vec<Photo>>,
     edits: HashMap<i64, PhotoEdit>,
@@ -253,6 +257,45 @@ impl Grid {
         }
     }
 
+    pub fn selected_photos(&self) -> Vec<Photo> {
+        self.visible
+            .iter()
+            .map(|i| &self.photos[*i])
+            .filter(|p| self.selected.contains(&p.id))
+            .cloned()
+            .collect()
+    }
+
+    /// Rotate photos 90 degrees clockwise. The rotation is stored in the DB
+    /// only. The file does not change.
+    pub fn rotate(&mut self, ids: &[i64], window: &mut Window, cx: &mut Context<Self>) {
+        let set: HashSet<i64> = ids.iter().copied().collect();
+        let mut photos = (*self.photos).clone();
+        for p in photos.iter_mut().filter(|p| set.contains(&p.id)) {
+            p.orientation = (p.orientation + 90) % 360;
+            let _ = self.shared.lib.set_orientation(p.id, p.orientation);
+            if !p.hash.is_empty() {
+                let _ = self.shared.gen.invalidate(&p.hash);
+            }
+            self.thumbs.invalidate(p.id, window, cx);
+        }
+        self.photos = Arc::new(photos);
+        cx.notify();
+    }
+
+    fn right_click(&mut self, vix: usize, cx: &mut Context<Self>) {
+        let Some(&pix) = self.visible.get(vix) else { return };
+        let id = self.photos[pix].id;
+        if !self.selected.contains(&id) {
+            self.selected.clear();
+            self.selected.insert(id);
+            self.anchor = Some(vix);
+            self.cursor = Some(vix);
+            cx.emit(GridEvent::Changed);
+            cx.notify();
+        }
+    }
+
     pub fn edit_of(&self, id: i64) -> PhotoEdit {
         self.edits.get(&id).cloned().unwrap_or_default()
     }
@@ -392,6 +435,10 @@ impl Grid {
                         .size(cell)
                         .p(px(3.0))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(vi, ev, cx)))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| this.right_click(vi, cx)),
+                        )
                         .child(inner),
                 );
             }
@@ -427,5 +474,9 @@ impl Render for Grid {
             .size_full()
             .p_2()
             .child(body)
+            .context_menu({
+                let grid = cx.entity().downgrade();
+                move |menu, window, cx| crate::gridmenu::build(grid.clone(), menu, window, cx)
+            })
     }
 }

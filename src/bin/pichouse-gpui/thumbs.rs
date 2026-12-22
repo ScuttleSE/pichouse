@@ -81,7 +81,6 @@ impl ThumbCache {
         }
     }
 
-    #[allow(dead_code)]
     pub fn invalidate(&mut self, id: i64, window: &mut Window, cx: &mut App) {
         if let Some(img) = self.images.remove(&id) {
             cx.drop_image(img, Some(window));

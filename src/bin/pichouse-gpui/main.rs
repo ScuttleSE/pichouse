@@ -2,6 +2,8 @@
 
 mod bg;
 mod grid;
+mod gridmenu;
+mod properties;
 mod root;
 mod sidebar;
 mod thumbs;
