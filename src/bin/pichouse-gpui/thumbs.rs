@@ -144,9 +144,6 @@ pub fn pump<T: HasThumbs>(this: &mut T, cx: &mut Context<T>) {
 }
 
 fn load(gen: &Generator, r: &Request) -> Option<Arc<RenderImage>> {
-    if r.hash.is_empty() {
-        return None;
-    }
     let jpeg = match gen.get_edited(&r.hash, &r.path, r.rotation, &r.edit) {
         Ok(b) => b,
         Err(e) => {
