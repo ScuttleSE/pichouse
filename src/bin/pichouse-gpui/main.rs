@@ -12,6 +12,7 @@ mod dnd;
 #[allow(dead_code)]
 mod editor;
 mod export;
+mod faceboxes;
 mod grid;
 mod grid_cell;
 mod newfiles;

@@ -497,6 +497,10 @@ impl Root {
                 let _ = this.shared.lib.set_setting(pichouse::prefs::KEY_PROPS_VISIBLE, v);
                 cx.notify();
             })))
+            .child(tool_button("faces", if self.grid.read(cx).show_faces { "Hide faces" } else { "Show faces" }, cx.listener(|this, _, _, cx| {
+                this.grid.update(cx, |g, cx| g.toggle_faces(cx));
+                cx.notify();
+            })))
             .child(tool_button("slideshow", "Slideshow", cx.listener(|this, _, window, cx| {
                 this.play_slideshow(window, cx);
             })))

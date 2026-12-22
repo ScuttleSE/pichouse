@@ -31,6 +31,18 @@ pub enum Source {
     Ignored(bool),
 }
 
+impl Source {
+    /// The face tables that the face boxes of this source read.
+    pub fn face_kind(&self) -> crate::faceboxes::Kind {
+        use crate::faceboxes::Kind;
+        match self {
+            Source::Person(_) | Source::Cluster(_) | Source::Ignored(false) => Kind::Human,
+            Source::Character(_) | Source::StyleCluster(_) | Source::Ignored(true) => Kind::Style,
+            _ => Kind::Both,
+        }
+    }
+}
+
 pub enum GridEvent {
     Open(Vec<Photo>, usize),
     Changed,
@@ -69,6 +81,9 @@ pub struct Grid {
     tag_matches: HashSet<i64>,
     /// The photos with a finished face or character scan.
     face_scanned: HashSet<i64>,
+    /// True while the cells show the face boxes.
+    pub show_faces: bool,
+    face_boxes: HashMap<i64, Vec<crate::faceboxes::FaceBox>>,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
@@ -111,6 +126,8 @@ impl Grid {
             crops: HashMap::new(),
             tag_matches: HashSet::new(),
             face_scanned: HashSet::new(),
+            show_faces: false,
+            face_boxes: HashMap::new(),
         }
     }
 
@@ -152,6 +169,7 @@ impl Grid {
         cx.notify();
         let lib = self.shared.lib.clone();
         let max_age = self.shared.prefs().new_max_age_secs();
+        let face_kind = if self.show_faces { Some(source.face_kind()) } else { None };
         let work = cx.background_executor().spawn(async move {
             let t = Instant::now();
             let photos = match source {
@@ -179,10 +197,11 @@ impl Grid {
             let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
             let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
-            (photos, edits, tag_state, focus, scanned, t.elapsed().as_millis())
+            let boxes = face_kind.map(|k| crate::faceboxes::load(&lib, &ids, k)).unwrap_or_default();
+            (photos, edits, tag_state, focus, scanned, boxes, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, tag_state, focus, scanned, ms) = work.await;
+            let (photos, edits, tag_state, focus, scanned, boxes, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
@@ -219,6 +238,7 @@ impl Grid {
                 this.tag_state = tag_state;
                 this.crop_focus = focus;
                 this.face_scanned = scanned;
+                this.face_boxes = boxes;
                 this.refilter();
                 if !keep {
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -228,6 +248,30 @@ impl Grid {
             });
         })
         .detach();
+    }
+
+    /// Show or hide the face boxes. Showing them loads the boxes again.
+    pub fn toggle_faces(&mut self, cx: &mut Context<Self>) {
+        self.show_faces = !self.show_faces;
+        log::debug!("grid: face boxes {}", self.show_faces);
+        if self.show_faces {
+            self.reload(cx);
+        } else {
+            self.face_boxes.clear();
+            cx.notify();
+        }
+    }
+
+    /// Report whether a box belongs to the person, character, or group of
+    /// the current source. Such a box draws thick.
+    fn box_is_scoped(&self, b: &crate::faceboxes::FaceBox) -> bool {
+        match self.source {
+            Some(Source::Person(id)) => !b.style && b.owner == id,
+            Some(Source::Character(id)) => b.style && b.owner == id,
+            Some(Source::Cluster(id)) => !b.style && b.owner == 0 && b.cluster == id,
+            Some(Source::StyleCluster(id)) => b.style && b.owner == 0 && b.cluster == id,
+            _ => false,
+        }
     }
 
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -626,7 +670,19 @@ impl Grid {
                 if p.missing {
                     inner = inner.opacity(0.4);
                 }
-                if let Some(image) = self.thumbs.get(pid).cloned() {
+                if let (true, Some(image)) = (self.show_faces, self.thumbs.get(pid).cloned()) {
+                    let size = image.size(0);
+                    let rect = crate::faceboxes::fit(
+                        size.width.0 as f32,
+                        size.height.0 as f32,
+                        inner_side,
+                        inner_side,
+                    );
+                    inner = inner.child(img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain));
+                    for b in self.face_boxes.get(&pid).into_iter().flatten() {
+                        inner = inner.child(crate::faceboxes::element(b, rect, self.box_is_scoped(b)));
+                    }
+                } else if let Some(image) = self.thumbs.get(pid).cloned() {
                     let crop = self.crop_for(pid, &image, window, cx);
                     inner = inner.child(grid_cell::thumb(&image, crop.as_ref(), &self.cfg, inner_side, vi));
                 }
