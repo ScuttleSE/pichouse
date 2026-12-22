@@ -220,6 +220,14 @@ impl Posters {
             .flatten()
     }
 
+    fn cancel_hidden(&self, keep: &HashSet<Version>) {
+        for (key, stop) in &self.active {
+            if !keep.contains(key) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Each view can submit up to four requests. Cancel requests that left the viewport.
     pub fn request<'a, T: HasThumbs>(
         &mut self,
@@ -235,11 +243,7 @@ impl Posters {
             return;
         }
         let keep: HashSet<_> = visible.iter().copied().collect();
-        for (key, stop) in &self.active {
-            if !keep.contains(key) {
-                stop.store(true, Ordering::Relaxed);
-            }
-        }
+        self.cancel_hidden(&keep);
         if self.images.len() > 96 {
             self.images.retain(|key, img| {
                 if keep.contains(key) {
@@ -288,6 +292,37 @@ impl Posters {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn stationary_viewport_keeps_both_jobs_until_scroll() {
+        let mut posters = Posters::default();
+        let version = |id| Version(Key { id, size: 1, mtime: 1 }, true, 0);
+        let (a, b) = (version(1), version(2));
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        posters.active.insert(a, first.clone());
+        posters.active.insert(b, second.clone());
+        let viewport = HashSet::from([a, b]);
+
+        // Replay the old callback sequence. A measurement of row zero cancels
+        // both jobs when the videos are in later rows.
+        let measured = HashSet::new();
+        for range in [&measured, &measured, &viewport] {
+            posters.cancel_hidden(range);
+        }
+        assert!(first.swap(false, Ordering::Relaxed));
+        assert!(second.swap(false, Ordering::Relaxed));
+
+        // The viewport callback only receives the final visible range.
+        for _ in 0..100 {
+            posters.cancel_hidden(&viewport);
+        }
+        assert!(!first.load(Ordering::Relaxed));
+        assert!(!second.load(Ordering::Relaxed));
+        posters.cancel_hidden(&HashSet::from([b]));
+        assert!(first.load(Ordering::Relaxed));
+        assert!(!second.load(Ordering::Relaxed));
+    }
 
     #[test]
     #[ignore = "Set PICHOUSE_POSTER_CLIP to a local video"]

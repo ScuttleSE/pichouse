@@ -673,7 +673,6 @@ impl Grid {
             }
         }
         self.thumbs.set_wanted(want);
-        self.thumbs.posters.request((start..end).map(|i| &self.photos[visible[i]]), &self.shared.videos, cx);
         let enrich: Vec<i64> = (start..end)
             .map(|vi| &self.photos[visible[vi]])
             .filter(|p| !p.is_video && p.id > 0 && p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
@@ -802,6 +801,32 @@ impl Grid {
     }
 }
 
+// GPUI also calls render_rows to measure row zero. Only the decoration receives
+// the actual visible range without those measurement calls.
+struct PosterViewport(Entity<Grid>);
+
+impl UniformListDecoration for PosterViewport {
+    fn compute(
+        &self,
+        rows: Range<usize>,
+        _: Bounds<Pixels>,
+        _: Point<Pixels>,
+        _: Pixels,
+        _: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.0.update(cx, |grid, cx| {
+            let cols = grid.columns();
+            let end = (rows.end * cols).min(grid.visible.len());
+            let start = (rows.start * cols).min(end);
+            let photos = grid.visible[start..end].iter().map(|&i| &grid.photos[i]);
+            grid.thumbs.posters.request(photos, &grid.shared.videos, cx);
+        });
+        div().into_any_element()
+    }
+}
+
 impl Render for Grid {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.visible.len().div_ceil(self.columns());
@@ -820,6 +845,7 @@ impl Render for Grid {
                 .relative()
                 .child(
                     uniform_list("grid", rows, cx.processor(Self::render_rows))
+                        .with_decoration(PosterViewport(cx.entity()))
                         .track_scroll(&self.scroll)
                         .size_full(),
                 )
