@@ -781,11 +781,7 @@ impl Grid {
                 }
                 if p.is_video {
                     if let Some(image) = self.thumbs.posters.get(p, &self.shared.videos) {
-                        use crate::viewer_video::paint;
-                        let item = paint::Item::Poster(pid, image.id.0);
-                        inner = inner.child(paint::observe(
-                            img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain), item,
-                        ));
+                        inner = inner.child(img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain));
                     } else {
                         inner = inner.child(crate::video_thumbs::placeholder());
                     }
@@ -919,9 +915,6 @@ impl Render for Grid {
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
             .p_2()
-            .when(log::log_enabled!(log::Level::Debug), |d| {
-                d.child(crate::viewer_video::paint::marker("grid"))
-            })
             .child(body)
             .context_menu({
                 let grid = cx.entity().downgrade();

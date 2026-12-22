@@ -1115,7 +1115,6 @@ impl Render for Root {
             )
             .child(self.status(cx))
             .when(self.viewer_open && slideshow, |d| d.child(self.viewer.clone()))
-            .map(|root| crate::viewer_video::paint::observe(root, crate::viewer_video::paint::Item::Panel))
     }
 }
 
