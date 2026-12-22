@@ -86,6 +86,7 @@ notify = "6"
 # GPUI front end (gpui branch). Needs Rust 1.100 or later.
 gpui-kit = "1"
 smallvec = "1"
+async-channel = "2"
 
 [profile.release]
 opt-level = 3

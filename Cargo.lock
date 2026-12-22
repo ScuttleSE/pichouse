@@ -5554,6 +5554,7 @@ dependencies = [
 name = "pichouse"
 version = "0.3.26"
 dependencies = [
+ "async-channel",
  "base64 0.22.1",
  "dirs 5.0.1",
  "env_logger",

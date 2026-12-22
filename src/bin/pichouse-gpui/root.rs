@@ -6,6 +6,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::bg::{Background, BgEvent};
 use crate::grid::{Grid, GridEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
@@ -23,6 +24,8 @@ pub struct Root {
     grid: Entity<Grid>,
     viewer: Entity<Viewer>,
     search: Entity<InputState>,
+    bg: Entity<Background>,
+    message: String,
     viewer_open: bool,
     title: String,
     active: usize,
@@ -39,6 +42,8 @@ impl Root {
         });
         let viewer = cx.new(|cx| Viewer::new(shared.clone(), cx));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
+        let bg = cx.new(|cx| Background::new(shared.clone(), cx));
+        bg.update(cx, |b, cx| b.reconcile(false, false, cx));
 
         let subs = vec![
             cx.subscribe_in(&sidebar, window, |this, _, ev: &SidebarEvent, window, cx| match ev {
@@ -60,9 +65,26 @@ impl Root {
                     cx.notify();
                 }
                 GridEvent::Changed => cx.notify(),
+                GridEvent::NeedEnrich(ids) => {
+                    let ids = ids.clone();
+                    this.bg.update(cx, |b, _| b.enqueue_visible(ids));
+                }
             }),
             cx.subscribe_in(&viewer, window, |this, _, ev: &ViewerEvent, window, cx| match ev {
                 ViewerEvent::Close => this.close_viewer(window, cx),
+            }),
+            cx.subscribe_in(&bg, window, |this, _, ev: &BgEvent, _, cx| match ev {
+                BgEvent::PhotosChanged => {
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                }
+                BgEvent::LibraryChanged => {
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                }
+                BgEvent::Status(m) => {
+                    this.message = m.clone();
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&search, window, |this, state, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -78,6 +100,8 @@ impl Root {
             grid,
             viewer,
             search,
+            bg,
+            message: String::new(),
             viewer_open: false,
             title: String::new(),
             active,
@@ -141,6 +165,15 @@ impl Root {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("pichouse"))
             .child(div().text_color(rgb(0xaaaaaa)).child(self.title.clone()))
             .child(div().flex_1())
+            .child(tool_button("refresh", "Refresh library", cx.listener(|this, _, _, cx| {
+                this.bg.update(cx, |b, cx| b.reconcile(true, false, cx));
+            })))
+            .child(tool_button("fullcheck", "Full check", cx.listener(|this, _, _, cx| {
+                this.bg.update(cx, |b, cx| b.reconcile(true, true, cx));
+            })))
+            .child(tool_button("genthumbs", "Generate thumbnails", cx.listener(|this, _, _, cx| {
+                this.bg.update(cx, |b, _| b.generate_all());
+            })))
             .child(div().text_xs().text_color(rgb(0x888888)).child("Size"))
             .child(sizes)
             .child(div().w(px(260.0)).child(Input::new(&self.search).cleanable(true)))
@@ -162,13 +195,16 @@ impl Root {
             )
         };
         div()
+            .flex()
+            .flex_row()
             .px_3()
             .py_1()
             .text_xs()
             .text_color(rgb(0xaaaaaa))
             .border_t_1()
             .border_color(rgb(0x303036))
-            .child(text)
+            .child(div().flex_1().child(text))
+            .child(self.message.clone())
     }
 }
 
@@ -205,4 +241,22 @@ impl Render for Root {
             .child(self.status(cx))
             .when(self.viewer_open, |d| d.child(self.viewer.clone()))
     }
+}
+
+fn tool_button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .text_xs()
+        .cursor_pointer()
+        .bg(rgb(0x2c2c33))
+        .hover(|d| d.bg(rgb(0x3a3a44)))
+        .on_click(on_click)
+        .child(label)
 }

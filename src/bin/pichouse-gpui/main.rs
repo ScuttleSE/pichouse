@@ -1,5 +1,6 @@
 //! pichouse GPUI front end (work in progress on the `gpui` branch).
 
+mod bg;
 mod grid;
 mod root;
 mod sidebar;

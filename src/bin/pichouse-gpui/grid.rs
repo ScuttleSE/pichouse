@@ -24,6 +24,7 @@ pub enum Source {
 pub enum GridEvent {
     Open(Vec<Photo>, usize),
     Changed,
+    NeedEnrich(Vec<i64>),
 }
 
 pub struct Grid {
@@ -44,6 +45,7 @@ pub struct Grid {
     pub load_ms: u128,
     loading: bool,
     generation: u64,
+    enrich_asked: HashSet<i64>,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
@@ -78,6 +80,7 @@ impl Grid {
             load_ms: 0,
             loading: false,
             generation: 0,
+            enrich_asked: HashSet::new(),
         }
     }
 
@@ -98,6 +101,19 @@ impl Grid {
     }
 
     pub fn show(&mut self, source: Source, cx: &mut Context<Self>) {
+        self.load(source, false, cx);
+    }
+
+    /// Query the current source again. Keep the selection and the scroll.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(src) = self.source.clone() {
+            if !self.loading {
+                self.load(src, true, cx);
+            }
+        }
+    }
+
+    fn load(&mut self, source: Source, keep: bool, cx: &mut Context<Self>) {
         self.source = Some(source.clone());
         self.generation += 1;
         let generation = self.generation;
@@ -132,13 +148,31 @@ impl Grid {
                 }
                 this.loading = false;
                 this.load_ms = ms;
+                if keep {
+                    let ids: HashSet<i64> = photos.iter().map(|p| p.id).collect();
+                    this.selected.retain(|id| ids.contains(id));
+                    let old: HashMap<i64, &str> =
+                        this.photos.iter().map(|p| (p.id, p.hash.as_str())).collect();
+                    let changed: Vec<i64> = photos
+                        .iter()
+                        .filter(|p| old.get(&p.id).is_some_and(|h| *h != p.hash))
+                        .map(|p| p.id)
+                        .collect();
+                    for id in changed {
+                        this.thumbs.forget(id);
+                    }
+                } else {
+                    this.selected.clear();
+                    this.anchor = None;
+                    this.cursor = None;
+                    this.enrich_asked.clear();
+                }
                 this.photos = Arc::new(photos);
                 this.edits = edits;
-                this.selected.clear();
-                this.anchor = None;
-                this.cursor = None;
                 this.refilter();
-                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                if !keep {
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
                 cx.emit(GridEvent::Changed);
                 cx.notify();
             });
@@ -303,6 +337,15 @@ impl Grid {
             }
         }
         self.thumbs.set_wanted(want);
+        let enrich: Vec<i64> = (start..end)
+            .map(|vi| &self.photos[visible[vi]])
+            .filter(|p| p.scan_state == pichouse::model::PhotoScanState::Structured && !p.missing)
+            .map(|p| p.id)
+            .filter(|id| self.enrich_asked.insert(*id))
+            .collect();
+        if !enrich.is_empty() {
+            cx.emit(GridEvent::NeedEnrich(enrich));
+        }
         for vi in start..end {
             let id = self.photos[visible[vi]].id;
             self.thumbs.touch(id);

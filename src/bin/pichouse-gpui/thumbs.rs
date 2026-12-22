@@ -30,6 +30,7 @@ pub struct ThumbCache {
     lru: VecDeque<i64>,
     failed: HashSet<i64>,
     in_flight: HashSet<i64>,
+    stale: HashSet<i64>,
     want: Vec<Request>,
     tasks: usize,
 }
@@ -44,7 +45,7 @@ impl ThumbCache {
     }
 
     pub fn needs(&self, id: i64) -> bool {
-        !self.images.contains_key(&id) && !self.failed.contains(&id) && !self.in_flight.contains(&id)
+        (!self.images.contains_key(&id) || self.stale.contains(&id)) && !self.failed.contains(&id) && !self.in_flight.contains(&id)
     }
 
     /// Replace the wish list. The first entries load first.
@@ -69,6 +70,15 @@ impl ThumbCache {
         self.lru.clear();
         self.failed.clear();
         self.want.clear();
+    }
+
+    /// Drop the failed mark for a photo, so the next view loads it again.
+    /// The old image stays on screen until the new one arrives.
+    pub fn forget(&mut self, id: i64) {
+        self.failed.remove(&id);
+        if self.images.contains_key(&id) {
+            self.stale.insert(id);
+        }
     }
 
     #[allow(dead_code)]
@@ -123,6 +133,7 @@ pub fn pump<T: HasThumbs>(this: &mut T, cx: &mut Context<T>) {
                 cache.tasks -= 1;
                 for (id, img) in results {
                     cache.in_flight.remove(&id);
+                    cache.stale.remove(&id);
                     match img {
                         Some(img) => {
                             cache.lru.push_back(id);
