@@ -1,17 +1,28 @@
-//! Immich UI glue: background album and asset fetches, and grid display.
-//!
-//! Every HTTP call runs on a background thread. Results return to the GTK main
-//! thread through a `glib::MainContext::channel`. This mirrors the AI tagging
-//! wiring in `src/ui/aitag.rs`.
+//! Immich jobs: upload, folder sync, album to local folder, album list
+//! refresh, and album or timeline loads. All HTTP runs on worker threads.
+//! A task on the GPUI main thread reads the channel and emits `ImmichEvent`
+//! values. One long job (upload or sync) runs at a time.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
-use gtk4::glib;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::immich::Client;
+use pichouse::model::{ImmichAlbum, ImmichServer, Photo};
+use pichouse::prefs;
 
-use crate::model::{ImmichAlbum, ImmichAsset, Photo};
+use crate::Shared;
 
-use super::state::AppState;
+/// How often to refresh the album list and pull remote assets down.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Where an album upload should land on the server.
 pub enum UploadTarget {
@@ -30,637 +41,796 @@ pub enum UploadSource {
     Folder(i64),
 }
 
-impl UploadSource {
-    /// The local photos this source contains.
-    fn photos(self, state: &Rc<AppState>) -> Vec<Photo> {
-        match self {
-            UploadSource::Album(id) => state.lib.photos_in_album(id).unwrap_or_default(),
-            UploadSource::Folder(id) => state.lib.photos_in_folder(id).unwrap_or_default(),
-        }
-    }
+pub enum ImmichEvent {
+    Status(String),
+    /// Local photos or folders changed (sync down, album to local): reload sidebar and grid.
+    LibraryChanged,
+    /// The cached album list changed: reload the sidebar.
+    AlbumsChanged,
+    /// Assets of an album or the timeline are loaded. The lead shows them in the grid.
+    Assets { title: String, photos: Vec<Photo> },
+    Done,
 }
 
-/// A progress message from the upload coordinator to the GTK main thread.
-enum UploadMsg {
-    Progress { done: usize, total: usize },
-    Done { uploaded: usize, duplicate: usize, failed: usize },
-    Error(String),
+enum Msg {
+    Event(ImmichEvent),
+    Albums(i64, Vec<ImmichAlbum>),
+    Finished,
 }
 
-/// Show the "Upload to Immich" dialog for a local folder or album, then start
-/// the upload.
-///
-/// The dialog lets the user pick a server, and either create a new album
-/// (default named after the source) or add to an existing one.
-pub fn show_upload_dialog(state: &Rc<AppState>, source: UploadSource, source_name: &str) {
-    use gtk4::prelude::*;
-    use gtk4::{
-        Box as GtkBox, Button, CheckButton, DropDown, Entry, Label, Orientation, StringList, Window,
-    };
+pub struct Immich {
+    shared: Arc<Shared>,
+    tx: async_channel::Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+    running: bool,
+    albums: HashMap<i64, Vec<ImmichAlbum>>,
+    pending_auto: Vec<i64>,
+    _reader: Task<()>,
+    _periodic: Task<()>,
+}
 
-    let servers = state.lib.immich_servers().unwrap_or_default();
-    if servers.is_empty() {
-        state
-            .status()
-            .set_message("Add an Immich server first (Settings → Immich).");
-        return;
+impl EventEmitter<ImmichEvent> for Immich {}
+
+/// The pseudo path of an Immich asset.
+pub fn immich_path(server_id: i64, asset_id: &str) -> String {
+    format!("immich://{server_id}/{asset_id}")
+}
+
+/// Parse an `immich://<server_id>/<asset_id>` path into its parts.
+pub fn parse_immich_path(path: &str) -> Option<(i64, String)> {
+    let rest = path.strip_prefix("immich://")?;
+    let (sid, asset) = rest.split_once('/')?;
+    let server_id: i64 = sid.parse().ok()?;
+    if asset.is_empty() {
+        return None;
     }
+    Some((server_id, asset.to_string()))
+}
 
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-
-    root.append(&Label::new(Some(&format!(
-        "Upload \"{source_name}\" to Immich."
-    ))));
-
-    // Server picker.
-    let server_names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
-    let server_list = StringList::new(&server_names);
-    let server_drop = DropDown::new(Some(server_list), gtk4::Expression::NONE);
-    let server_row = GtkBox::new(Orientation::Horizontal, 6);
-    server_row.append(&Label::new(Some("Server")));
-    server_row.append(&server_drop);
-    root.append(&server_row);
-
-    // New vs. existing album.
-    let new_radio = CheckButton::with_label("Create new album");
-    new_radio.set_active(true);
-    let existing_radio = CheckButton::with_label("Add to existing album");
-    existing_radio.set_group(Some(&new_radio));
-    root.append(&new_radio);
-
-    let name_entry = Entry::new();
-    name_entry.set_text(source_name);
-    name_entry.set_hexpand(true);
-    root.append(&name_entry);
-
-    root.append(&existing_radio);
-
-    // Existing-album picker, filled from the cached album list for the chosen
-    // server. Rebuilt when the server changes.
-    let existing_list = StringList::new(&[]);
-    let existing_drop = DropDown::new(Some(existing_list.clone()), gtk4::Expression::NONE);
-    existing_drop.set_sensitive(false);
-    root.append(&existing_drop);
-
-    // Track album ids parallel to the existing-album dropdown rows.
-    let existing_ids: Rc<std::cell::RefCell<Vec<String>>> =
-        Rc::new(std::cell::RefCell::new(Vec::new()));
-
-    let fill_existing = {
-        let state = state.clone();
-        let servers = servers.clone();
-        let existing_list = existing_list.clone();
-        let existing_ids = existing_ids.clone();
-        Rc::new(move |server_index: u32| {
-            while existing_list.n_items() > 0 {
-                existing_list.remove(0);
-            }
-            existing_ids.borrow_mut().clear();
-            let Some(server) = servers.get(server_index as usize) else {
-                return;
-            };
-            let cache = state.immich_albums.borrow();
-            if let Some(albums) = cache.get(&server.id) {
-                let mut albums: Vec<crate::model::ImmichAlbum> = albums.clone();
-                albums.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-                for a in albums {
-                    existing_list.append(&a.name);
-                    existing_ids.borrow_mut().push(a.id);
+impl Immich {
+    pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = async_channel::unbounded::<Msg>();
+        let reader = cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                if this.update(cx, |this, cx| this.handle(msg, cx)).is_err() {
+                    break;
                 }
             }
-        })
-    };
-    fill_existing(0);
-    {
-        let fill_existing = fill_existing.clone();
-        server_drop.connect_selected_notify(move |d| fill_existing(d.selected()));
-    }
-
-    // Toggle which input is active with the radio choice.
-    {
-        let name_entry = name_entry.clone();
-        let existing_drop = existing_drop.clone();
-        new_radio.connect_toggled(move |b| {
-            let new_mode = b.is_active();
-            name_entry.set_sensitive(new_mode);
-            existing_drop.set_sensitive(!new_mode);
         });
-    }
-
-    let ok = Button::with_label("Upload");
-    ok.add_css_class("suggested-action");
-    let cancel = Button::with_label("Cancel");
-    let buttons = GtkBox::new(Orientation::Horizontal, 6);
-    buttons.set_halign(gtk4::Align::End);
-    buttons.append(&cancel);
-    buttons.append(&ok);
-    root.append(&buttons);
-
-    let window = Window::builder()
-        .title("Upload to Immich")
-        .modal(true)
-        .default_width(400)
-        .child(&root)
-        .build();
-    if let Some(w) = state.window() {
-        window.set_transient_for(Some(&w));
-    }
-
-    {
-        let window = window.clone();
-        cancel.connect_clicked(move |_| window.close());
-    }
-    {
-        let state = state.clone();
-        let window = window.clone();
-        let source_name = source_name.to_string();
-        let servers = servers.clone();
-        let new_radio = new_radio.clone();
-        let name_entry = name_entry.clone();
-        let existing_drop = existing_drop.clone();
-        let existing_ids = existing_ids.clone();
-        let server_drop = server_drop.clone();
-        ok.connect_clicked(move |_| {
-            let Some(server) = servers.get(server_drop.selected() as usize) else {
-                return;
-            };
-            let target = if new_radio.is_active() {
-                let name = name_entry.text().to_string();
-                if name.trim().is_empty() {
-                    return;
-                }
-                UploadTarget::NewAlbum(name)
-            } else {
-                let idx = existing_drop.selected() as usize;
-                let Some(id) = existing_ids.borrow().get(idx).cloned() else {
-                    return;
-                };
-                UploadTarget::ExistingAlbum(id)
-            };
-            upload_photos(&state, source, &source_name, server.id, target);
-            window.close();
-        });
-    }
-
-    window.set_visible(true);
-}
-
-/// Upload a local folder's or album's photos to an Immich server in the
-/// background.
-///
-/// The coordinator uploads each photo, skips ones with no readable file, and
-/// treats server-reported duplicates as already present. It then creates a new
-/// album or adds the assets to an existing one. Progress and the final result
-/// show in the status bar. The `immich_upload` controller cancels the run.
-pub fn upload_photos(
-    state: &Rc<AppState>,
-    source: UploadSource,
-    source_name: &str,
-    server_id: i64,
-    target: UploadTarget,
-) {
-    let Ok(Some(server)) = state.lib.immich_server(server_id) else {
-        return;
-    };
-    let photos = source.photos(state);
-    if photos.is_empty() {
-        state
-            .status()
-            .set_message(&format!("{source_name}: no photos to upload."));
-        return;
-    }
-
-    let cancel = state.immich_upload.begin();
-    state
-        .status()
-        .set_message(&format!("Uploading {} photos to Immich…", photos.len()));
-    state.status().set_progress(0.0);
-
-    let (tx, rx) = glib::MainContext::channel::<UploadMsg>(glib::Priority::DEFAULT);
-    std::thread::spawn(move || {
-        let client = crate::immich::Client::new(&server.base_url, &server.api_key);
-        let total = photos.len();
-        let mut asset_ids: Vec<String> = Vec::new();
-        let mut uploaded = 0usize;
-        let mut duplicate = 0usize;
-        let mut failed = 0usize;
-
-        for (i, p) in photos.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+        let periodic = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(REFRESH_INTERVAL).await;
+            if this
+                .update(cx, |this, cx| {
+                    this.refresh_albums(cx);
+                    this.sync_all_down_inner(true, cx);
+                })
+                .is_err()
+            {
                 break;
             }
-            let path = std::path::Path::new(&p.path);
-            let created = if p.taken_at > 0 { p.taken_at } else { p.mod_time };
-            match client.upload_asset(path, &p.filename, created, p.mod_time) {
-                Ok(outcome) => {
-                    if outcome.duplicate {
-                        duplicate += 1;
-                    } else {
-                        uploaded += 1;
-                    }
-                    asset_ids.push(outcome.asset_id);
-                }
-                Err(_) => failed += 1,
-            }
-            let _ = tx.send(UploadMsg::Progress {
-                done: i + 1,
-                total,
-            });
+        });
+        Immich {
+            shared,
+            tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            running: false,
+            albums: HashMap::new(),
+            pending_auto: Vec::new(),
+            _reader: reader,
+            _periodic: periodic,
         }
+    }
 
-        if cancel.load(Ordering::Relaxed) {
-            let _ = tx.send(UploadMsg::Done {
-                uploaded,
-                duplicate,
-                failed,
-            });
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// The cached album list per server id.
+    pub fn shared_lib(&self) -> Arc<pichouse::db::Library> {
+        self.shared.lib.clone()
+    }
+
+    pub fn albums(&self) -> &HashMap<i64, Vec<ImmichAlbum>> {
+        &self.albums
+    }
+
+    fn handle(&mut self, msg: Msg, cx: &mut Context<Self>) {
+        match msg {
+            Msg::Event(ev) => cx.emit(ev),
+            Msg::Albums(server_id, albums) => {
+                self.albums.insert(server_id, albums);
+                cx.emit(ImmichEvent::AlbumsChanged);
+            }
+            Msg::Finished => {
+                self.running = false;
+                cx.emit(ImmichEvent::Done);
+                if !self.pending_auto.is_empty() {
+                    let ids = std::mem::take(&mut self.pending_auto);
+                    self.autoupload_added(ids, cx);
+                }
+            }
+        }
+    }
+
+    /// Start a long job. Returns the cancel flag, or None when a job runs.
+    fn begin(&mut self, quiet: bool, cx: &mut Context<Self>) -> Option<Arc<AtomicBool>> {
+        if self.running {
+            if !quiet {
+                cx.emit(ImmichEvent::Status("An Immich job is already running.".into()));
+            }
+            return None;
+        }
+        self.running = true;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        Some(self.cancel.clone())
+    }
+
+    fn page_size(&self) -> i32 {
+        self.shared
+            .lib
+            .get_setting(prefs::KEY_IMMICH_PAGE_SIZE, &prefs::DEFAULT_IMMICH_PAGE_SIZE.to_string())
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(prefs::DEFAULT_IMMICH_PAGE_SIZE)
+    }
+
+    /// Refresh the album list for every server in the background.
+    pub fn refresh_albums(&mut self, cx: &mut Context<Self>) {
+        let servers = self.shared.lib.immich_servers().unwrap_or_default();
+        if servers.is_empty() {
+            self.albums.clear();
+            cx.emit(ImmichEvent::AlbumsChanged);
             return;
         }
-
-        // Place the uploaded (and duplicate) assets into the target album.
-        let album_res = match target {
-            UploadTarget::NewAlbum(name) => client.create_album(&name, &asset_ids).map(|_| ()),
-            UploadTarget::ExistingAlbum(id) => client.add_assets_to_album(&id, &asset_ids),
-        };
-        match album_res {
-            Ok(()) => {
-                let _ = tx.send(UploadMsg::Done {
-                    uploaded,
-                    duplicate,
-                    failed,
-                });
-            }
-            Err(e) => {
-                let _ = tx.send(UploadMsg::Error(format!("album step failed: {e}")));
-            }
+        for s in servers {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let client = Client::new(&s.base_url, &s.api_key);
+                let albums = client.albums().unwrap_or_default();
+                let _ = tx.send_blocking(Msg::Albums(s.id, albums));
+            });
         }
-    });
-
-    let state = state.clone();
-    rx.attach(None, move |msg| match msg {
-        UploadMsg::Progress { done, total } => {
-            state.status().set_progress(done as f64 / total as f64);
-            state
-                .status()
-                .set_message(&format!("Uploading to Immich… {done}/{total}"));
-            glib::ControlFlow::Continue
-        }
-        UploadMsg::Done {
-            uploaded,
-            duplicate,
-            failed,
-        } => {
-            state.immich_upload.finish();
-            state.status().set_progress(0.0);
-            state.status().set_message(&format!(
-                "Immich upload done: {uploaded} new, {duplicate} already present, {failed} failed."
-            ));
-            // Refresh album list so a newly created album appears.
-            refresh_albums(&state);
-            glib::ControlFlow::Break
-        }
-        UploadMsg::Error(e) => {
-            state.immich_upload.finish();
-            state.status().set_progress(0.0);
-            state.status().set_message(&format!("Immich upload error: {e}"));
-            glib::ControlFlow::Break
-        }
-    });
-}
-
-/// Show the "Sync folder with Immich album" dialog. Links the folder to a
-/// chosen album so photos sync both ways. An initial two-way sync runs right
-/// after linking. The user may create a new album or use an existing one.
-pub fn show_sync_dialog(state: &Rc<AppState>, folder_id: i64, folder_name: &str) {
-    use gtk4::prelude::*;
-    use gtk4::{
-        Box as GtkBox, Button, CheckButton, DropDown, Entry, Label, Orientation, StringList, Window,
-    };
-
-    let servers = state.lib.immich_servers().unwrap_or_default();
-    if servers.is_empty() {
-        state
-            .status()
-            .set_message("Add an Immich server first (Settings → Immich).");
-        return;
     }
 
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-    root.append(&Label::new(Some(&format!(
-        "Keep folder \"{folder_name}\" synced with an Immich album.\n\
-         Photos sync both ways: new local photos upload, and new Immich\n\
-         photos download into this folder."
-    ))));
-
-    let server_names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
-    let server_list = StringList::new(&server_names);
-    let server_drop = DropDown::new(Some(server_list), gtk4::Expression::NONE);
-    let server_row = GtkBox::new(Orientation::Horizontal, 6);
-    server_row.append(&Label::new(Some("Server")));
-    server_row.append(&server_drop);
-    root.append(&server_row);
-
-    // New vs. existing album.
-    let new_radio = CheckButton::with_label("Create new album");
-    new_radio.set_active(true);
-    let existing_radio = CheckButton::with_label("Use existing album");
-    existing_radio.set_group(Some(&new_radio));
-    root.append(&new_radio);
-
-    let name_entry = Entry::new();
-    name_entry.set_text(folder_name);
-    name_entry.set_hexpand(true);
-    root.append(&name_entry);
-
-    root.append(&existing_radio);
-
-    let album_list = StringList::new(&[]);
-    let album_drop = DropDown::new(Some(album_list.clone()), gtk4::Expression::NONE);
-    album_drop.set_sensitive(false);
-    root.append(&album_drop);
-
-    let album_ids: Rc<std::cell::RefCell<Vec<String>>> =
-        Rc::new(std::cell::RefCell::new(Vec::new()));
-    let fill = {
-        let state = state.clone();
-        let servers = servers.clone();
-        let album_list = album_list.clone();
-        let album_ids = album_ids.clone();
-        Rc::new(move |server_index: u32| {
-            while album_list.n_items() > 0 {
-                album_list.remove(0);
-            }
-            album_ids.borrow_mut().clear();
-            let Some(server) = servers.get(server_index as usize) else {
-                return;
-            };
-            let cache = state.immich_albums.borrow();
-            if let Some(albums) = cache.get(&server.id) {
-                let mut albums = albums.clone();
-                albums.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-                for a in albums {
-                    album_list.append(&a.name);
-                    album_ids.borrow_mut().push(a.id);
-                }
-            }
-        })
-    };
-    fill(0);
-    {
-        let fill = fill.clone();
-        server_drop.connect_selected_notify(move |d| fill(d.selected()));
-    }
-    {
-        let name_entry = name_entry.clone();
-        let album_drop = album_drop.clone();
-        new_radio.connect_toggled(move |b| {
-            let new_mode = b.is_active();
-            name_entry.set_sensitive(new_mode);
-            album_drop.set_sensitive(!new_mode);
+    pub fn show_album(&mut self, server_id: i64, album_id: String, name: String, cx: &mut Context<Self>) {
+        let Ok(Some(server)) = self.shared.lib.immich_server(server_id) else { return };
+        cx.emit(ImmichEvent::Status(format!("{name} — loading from Immich…")));
+        let page_size = self.page_size();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = Client::new(&server.base_url, &server.api_key);
+            let assets = client.album_assets(&album_id, page_size).unwrap_or_default();
+            send_assets(&tx, server_id, name, assets);
         });
     }
 
-    let ok = Button::with_label("Sync");
-    ok.add_css_class("suggested-action");
-    let cancel = Button::with_label("Cancel");
-    let buttons = GtkBox::new(Orientation::Horizontal, 6);
-    buttons.set_halign(gtk4::Align::End);
-    buttons.append(&cancel);
-    buttons.append(&ok);
-    root.append(&buttons);
+    pub fn show_timeline(&mut self, server_id: i64, name: String, cx: &mut Context<Self>) {
+        let Ok(Some(server)) = self.shared.lib.immich_server(server_id) else { return };
+        cx.emit(ImmichEvent::Status(format!("{name} — loading from Immich…")));
+        let page_size = self.page_size();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = Client::new(&server.base_url, &server.api_key);
+            let assets = client.timeline_assets(page_size).unwrap_or_default();
+            send_assets(&tx, server_id, name, assets);
+        });
+    }
 
-    let window = Window::builder()
-        .title("Sync with Immich")
-        .modal(true)
-        .default_width(400)
-        .child(&root)
-        .build();
-    if let Some(w) = state.window() {
-        window.set_transient_for(Some(&w));
-    }
-    {
-        let window = window.clone();
-        cancel.connect_clicked(move |_| window.close());
-    }
-    {
-        let state = state.clone();
-        let window = window.clone();
-        let servers = servers.clone();
-        let album_ids = album_ids.clone();
-        let album_drop = album_drop.clone();
-        let server_drop = server_drop.clone();
-        let new_radio = new_radio.clone();
-        let name_entry = name_entry.clone();
-        let folder_name = folder_name.to_string();
-        ok.connect_clicked(move |_| {
-            let Some(server) = servers.get(server_drop.selected() as usize) else {
-                return;
+    /// Test a server connection. Emits Status with the result.
+    pub fn test_connection(&mut self, base_url: String, api_key: String, cx: &mut Context<Self>) {
+        if base_url.trim().is_empty() {
+            cx.emit(ImmichEvent::Status("Enter a URL first.".into()));
+            return;
+        }
+        cx.emit(ImmichEvent::Status("Checking…".into()));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let client = Client::new(&base_url, &api_key);
+            let msg = match client.test() {
+                Ok(true) => "Server OK. API key accepted.".to_string(),
+                Ok(false) => "Could not reach the server, or the API key is wrong.".to_string(),
+                Err(e) => format!("Error: {e}"),
             };
-            let server = server.clone();
-            if new_radio.is_active() {
-                let name = name_entry.text().to_string();
-                if name.trim().is_empty() {
-                    return;
-                }
-                // Create the album in the background, then link and sync.
-                let (tx, rx) =
-                    glib::MainContext::channel::<Option<String>>(glib::Priority::DEFAULT);
-                let server_c = server.clone();
-                let name_c = name.clone();
-                std::thread::spawn(move || {
-                    let client =
-                        crate::immich::Client::new(&server_c.base_url, &server_c.api_key);
-                    let _ = tx.send(client.create_album(&name_c, &[]).ok());
-                });
-                let state2 = state.clone();
-                let folder_name2 = folder_name.clone();
-                rx.attach(None, move |album_id| {
-                    match album_id {
-                        Some(id) => {
-                            link_and_sync(&state2, folder_id, &folder_name2, &server, &id);
-                            refresh_albums(&state2);
-                        }
-                        None => state2
-                            .status()
-                            .set_message("Immich: could not create the album."),
+            let _ = tx.send_blocking(Msg::Event(ImmichEvent::Status(msg)));
+        });
+    }
+
+    // ---- upload ----
+
+    pub fn upload_to(&mut self, server_id: i64, source: UploadSource, target: UploadTarget, cx: &mut Context<Self>) {
+        let Ok(Some(server)) = self.shared.lib.immich_server(server_id) else { return };
+        let Some(cancel) = self.begin(false, cx) else { return };
+        cx.emit(ImmichEvent::Status("Uploading to Immich…".into()));
+        let lib = self.shared.lib.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let photos = source_photos(&lib, source);
+            upload_job(&tx, &cancel, &server, photos, target, false);
+            let _ = tx.send_blocking(Msg::Finished);
+        });
+    }
+
+    /// Auto-upload newly added photos that live in a linked folder.
+    pub fn autoupload_added(&mut self, added: Vec<i64>, cx: &mut Context<Self>) {
+        if added.is_empty() {
+            return;
+        }
+        if self.running {
+            self.pending_auto.extend(added);
+            return;
+        }
+        let lib = self.shared.lib.clone();
+        let linked = lib.linked_immich_folders().unwrap_or_default();
+        if linked.is_empty() {
+            return;
+        }
+        let Some(cancel) = self.begin(true, cx) else { return };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut by_folder: HashMap<i64, Vec<Photo>> = HashMap::new();
+            for id in added {
+                if let Ok(Some(p)) = lib.photo_by_id(id) {
+                    if linked.contains(&p.folder_id) {
+                        by_folder.entry(p.folder_id).or_default().push(p);
                     }
-                    glib::ControlFlow::Break
-                });
-            } else {
-                let idx = album_drop.selected() as usize;
-                let Some(album_id) = album_ids.borrow().get(idx).cloned() else {
-                    state
-                        .status()
-                        .set_message("Choose an Immich album to sync with.");
-                    return;
-                };
-                link_and_sync(&state, folder_id, &folder_name, &server, &album_id);
+                }
             }
-            window.close();
+            for (folder_id, photos) in by_folder {
+                let Ok(Some(link)) = lib.immich_folder_link(folder_id) else { continue };
+                let Ok(Some(server)) = lib.immich_server(link.server_id) else { continue };
+                upload_job(&tx, &cancel, &server, photos, UploadTarget::ExistingAlbum(link.immich_album_id), true);
+            }
+            let _ = tx.send_blocking(Msg::Finished);
         });
     }
 
-    window.set_visible(true);
-}
+    // ---- sync ----
 
-/// Store the folder→album link, refresh the tree, and run an initial two-way
-/// sync (download Immich-only assets, then upload local-only photos).
-fn link_and_sync(
-    state: &Rc<AppState>,
-    folder_id: i64,
-    folder_name: &str,
-    server: &crate::model::ImmichServer,
-    album_id: &str,
-) {
-    if let Err(e) = state
-        .lib
-        .set_immich_folder_link(folder_id, server.id, album_id)
-    {
-        super::state::show_error(state, &e.to_string());
-        return;
+    /// Download Immich-only assets of one linked folder.
+    pub fn sync_folder_down(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        let Some(cancel) = self.begin(false, cx) else { return };
+        let lib = self.shared.lib.clone();
+        let page_size = self.page_size();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            sync_down(&lib, &tx, &cancel, folder_id, page_size);
+            let _ = tx.send_blocking(Msg::Finished);
+        });
     }
-    if let Some(sb) = state.sidebar.borrow().as_ref() {
-        sb.reload();
-    }
-    // Pull first (bring down Immich-only assets), then push local photos.
-    sync_folder_down(state, folder_id);
-    upload_photos(
-        state,
-        UploadSource::Folder(folder_id),
-        folder_name,
-        server.id,
-        UploadTarget::ExistingAlbum(album_id.to_string()),
-    );
-}
 
-/// Auto-upload newly added photos that live in a folder linked to an Immich
-/// album. Called after reconcile/watcher inserts new rows. Groups the added
-/// photos by their linked folder and uploads each group to that folder's Immich
-/// album in the background.
-pub fn autoupload_added(state: &Rc<AppState>, added: &[i64]) {
-    if added.is_empty() {
-        return;
+    /// Download Immich-only assets of every linked folder.
+    pub fn sync_all_down(&mut self, cx: &mut Context<Self>) {
+        self.sync_all_down_inner(false, cx);
     }
-    let linked = state.lib.linked_immich_folders().unwrap_or_default();
-    if linked.is_empty() {
-        return;
-    }
-    // Group added photos by folder, keeping only linked folders.
-    let mut by_folder: std::collections::HashMap<i64, Vec<Photo>> = std::collections::HashMap::new();
-    for &id in added {
-        if let Ok(Some(p)) = state.lib.photo_by_id(id) {
-            if linked.contains(&p.folder_id) {
-                by_folder.entry(p.folder_id).or_default().push(p);
-            }
+
+    fn sync_all_down_inner(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        let linked = self.shared.lib.linked_immich_folders().unwrap_or_default();
+        if linked.is_empty() {
+            return;
         }
+        let Some(cancel) = self.begin(quiet, cx) else { return };
+        let lib = self.shared.lib.clone();
+        let page_size = self.page_size();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for folder_id in linked {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                sync_down(&lib, &tx, &cancel, folder_id, page_size);
+            }
+            let _ = tx.send_blocking(Msg::Finished);
+        });
     }
-    for (folder_id, photos) in by_folder {
-        let Ok(Some(link)) = state.lib.immich_folder_link(folder_id) else {
-            continue;
+
+    /// Link a folder to an album, pull down, then push local photos up.
+    fn link_and_sync(&mut self, folder_id: i64, server: ImmichServer, target: UploadTarget, cx: &mut Context<Self>) {
+        let Some(cancel) = self.begin(false, cx) else { return };
+        let lib = self.shared.lib.clone();
+        let page_size = self.page_size();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let album_id = match target {
+                UploadTarget::ExistingAlbum(id) => id,
+                UploadTarget::NewAlbum(name) => {
+                    let client = Client::new(&server.base_url, &server.api_key);
+                    match client.create_album(&name, &[]) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            send(&tx, ImmichEvent::Status("Immich: could not create the album.".into()));
+                            let _ = tx.send_blocking(Msg::Finished);
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Err(e) = lib.set_immich_folder_link(folder_id, server.id, &album_id) {
+                send(&tx, ImmichEvent::Status(format!("Immich link failed: {e}")));
+                let _ = tx.send_blocking(Msg::Finished);
+                return;
+            }
+            send(&tx, ImmichEvent::LibraryChanged);
+            sync_down(&lib, &tx, &cancel, folder_id, page_size);
+            let photos = lib.photos_in_folder(folder_id).unwrap_or_default();
+            upload_job(&tx, &cancel, &server, photos, UploadTarget::ExistingAlbum(album_id), false);
+            let client = Client::new(&server.base_url, &server.api_key);
+            if let Ok(albums) = client.albums() {
+                let _ = tx.send_blocking(Msg::Albums(server.id, albums));
+            }
+            let _ = tx.send_blocking(Msg::Finished);
+        });
+    }
+
+    /// Create the local folder, link it to the album, and pull the album down.
+    fn album_to_local(&mut self, server_id: i64, album_id: String, root: String, sub: String, cx: &mut Context<Self>) {
+        let dir = std::path::Path::new(&root).join(&sub);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            cx.emit(ImmichEvent::Status(format!("Could not create folder: {e}")));
+            return;
+        }
+        let folder = pichouse::model::Folder {
+            path: dir.to_string_lossy().into_owned(),
+            name: sub,
+            mtime: 0,
+            year: 0,
+            ..Default::default()
         };
-        let Ok(Some(server)) = state.lib.immich_server(link.server_id) else {
-            continue;
+        let folder_id = match self.shared.lib.upsert_folder(&folder) {
+            Ok(id) => id,
+            Err(e) => {
+                cx.emit(ImmichEvent::Status(format!("Could not add the folder: {e}")));
+                return;
+            }
         };
-        upload_photo_list(
-            state,
-            photos,
-            server,
-            UploadTarget::ExistingAlbum(link.immich_album_id),
+        if let Err(e) = self.shared.lib.set_immich_folder_link(folder_id, server_id, &album_id) {
+            cx.emit(ImmichEvent::Status(format!("Immich link failed: {e}")));
+            return;
+        }
+        cx.emit(ImmichEvent::LibraryChanged);
+        self.sync_folder_down(folder_id, cx);
+    }
+
+    // ---- dialogs ----
+
+    pub fn open_upload_dialog(
+        &mut self,
+        source: UploadSource,
+        source_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let servers = self.shared.lib.immich_servers().unwrap_or_default();
+        if servers.is_empty() {
+            cx.emit(ImmichEvent::Status("Add an Immich server first (Settings → Immich).".into()));
+            return;
+        }
+        let this = cx.weak_entity();
+        let on_ok: Rc<dyn Fn(i64, UploadTarget, &mut App)> = Rc::new(move |server_id, target, cx| {
+            if let Some(t) = this.upgrade() {
+                t.update(cx, |t, cx| t.upload_to(server_id, source, target, cx));
+            }
+        });
+        target_dialog(
+            TargetDialog {
+                title: "Upload to Immich",
+                ok_label: "Upload",
+                desc: format!("Upload \"{source_name}\" to Immich."),
+                existing_label: "Add to existing album",
+                default_name: source_name,
+                servers,
+                albums: self.albums.clone(),
+            },
+            on_ok,
+            window,
+            cx,
         );
     }
-}
 
-/// Download Immich-only assets of every linked folder's album into that folder.
-/// Called from the periodic refresh so remote additions arrive automatically.
-pub fn sync_all_down(state: &Rc<AppState>) {
-    let linked = state.lib.linked_immich_folders().unwrap_or_default();
-    for folder_id in linked {
-        sync_folder_down(state, folder_id);
+    pub fn open_sync_dialog(&mut self, folder_id: i64, folder_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let servers = self.shared.lib.immich_servers().unwrap_or_default();
+        if servers.is_empty() {
+            cx.emit(ImmichEvent::Status("Add an Immich server first (Settings → Immich).".into()));
+            return;
+        }
+        let this = cx.weak_entity();
+        let lib = self.shared.lib.clone();
+        let on_ok: Rc<dyn Fn(i64, UploadTarget, &mut App)> = Rc::new(move |server_id, target, cx| {
+            let Ok(Some(server)) = lib.immich_server(server_id) else { return };
+            if let Some(t) = this.upgrade() {
+                t.update(cx, |t, cx| t.link_and_sync(folder_id, server, target, cx));
+            }
+        });
+        target_dialog(
+            TargetDialog {
+                title: "Sync with Immich",
+                ok_label: "Sync",
+                desc: format!(
+                    "Keep folder \"{folder_name}\" synced with an Immich album. New local photos upload, and new Immich photos download into this folder."
+                ),
+                existing_label: "Use existing album",
+                default_name: folder_name,
+                servers,
+                albums: self.albums.clone(),
+            },
+            on_ok,
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_album_to_local_dialog(
+        &mut self,
+        server_id: i64,
+        album_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roots = self.shared.lib.library_folders().unwrap_or_default();
+        if roots.is_empty() {
+            cx.emit(ImmichEvent::Status("Add a library folder first (Settings → Library Folders).".into()));
+            return;
+        }
+        let paths: Vec<String> = roots.into_iter().map(|r| r.path).collect();
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let initial = sanitize_folder_name(&name);
+        input.update(cx, |i, cx| i.set_value(initial, window, cx));
+        let selected = Rc::new(RefCell::new(0usize));
+        let this = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let mut roots_col = div().flex().flex_col().gap_1();
+            for (i, p) in paths.iter().enumerate() {
+                let sel = *selected.borrow() == i;
+                let selected = selected.clone();
+                roots_col = roots_col.child(
+                    choice_row(format!("root-{i}"), p.clone(), sel).on_click(move |_, window, _| {
+                        *selected.borrow_mut() = i;
+                        window.refresh();
+                    }),
+                );
+            }
+            let ok = {
+                let input = input.clone();
+                let paths = paths.clone();
+                let selected = selected.clone();
+                let this = this.clone();
+                let album_id = album_id.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let sub = sanitize_folder_name(input.read(cx).value().as_ref());
+                    let Some(root) = paths.get(*selected.borrow()).cloned() else { return };
+                    if sub.is_empty() {
+                        return;
+                    }
+                    if let Some(t) = this.upgrade() {
+                        let album_id = album_id.clone();
+                        t.update(cx, |t, cx| t.album_to_local(server_id, album_id, root, sub, cx));
+                    }
+                    window.close_dialog(cx);
+                }
+            };
+            dialog
+                .title("Sync Immich album to local")
+                .w(px(460.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .py_2()
+                        .child(format!(
+                            "Download Immich album \"{name}\" into a local folder and keep it synced both ways."
+                        ))
+                        .child("Library root")
+                        .child(roots_col)
+                        .child("Subfolder")
+                        .child(Input::new(&input)),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("ok").primary().label("Sync").on_click(ok)),
+                )
+        });
     }
 }
 
-/// Download the assets that exist in a linked folder's Immich album but not yet
-/// in the local folder, then reconcile the folder so the new files become local
-/// photos. Matching is by original filename, which also stops re-download loops
-/// (a downloaded file exists locally next cycle) and re-upload (the forward
-/// path finds a server-side duplicate).
-pub fn sync_folder_down(state: &Rc<AppState>, folder_id: i64) {
-    let Ok(Some(link)) = state.lib.immich_folder_link(folder_id) else {
-        return;
-    };
-    let Ok(Some(server)) = state.lib.immich_server(link.server_id) else {
-        return;
-    };
-    let Ok(Some(folder)) = state.lib.folder_by_id(folder_id) else {
-        return;
-    };
-    let folder_path = folder.path.clone();
+// ---- dialog helpers ----
 
-    // Filenames already present locally (from the DB) — the set to skip.
-    let local: std::collections::HashSet<String> = state
-        .lib
+struct TargetDialog {
+    title: &'static str,
+    ok_label: &'static str,
+    desc: String,
+    existing_label: &'static str,
+    default_name: String,
+    servers: Vec<ImmichServer>,
+    albums: HashMap<i64, Vec<ImmichAlbum>>,
+}
+
+struct TargetState {
+    server: usize,
+    new_mode: bool,
+    album: Option<usize>,
+}
+
+fn choice_row(id: String, label: String, selected: bool) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_color(rgb(0xdddddd))
+        .bg(if selected { rgb(0x2f4f7f) } else { rgb(0x202024) })
+        .hover(|s| s.bg(rgb(0x2c2c33)))
+        .child(label)
+}
+
+fn sorted_albums(d: &TargetDialog, server: usize) -> Vec<ImmichAlbum> {
+    let mut v = d
+        .servers
+        .get(server)
+        .and_then(|s| d.albums.get(&s.id))
+        .cloned()
+        .unwrap_or_default();
+    v.sort_by_key(|a| a.name.to_lowercase());
+    v
+}
+
+/// A dialog that picks a server and a new or existing album.
+fn target_dialog(
+    d: TargetDialog,
+    on_ok: Rc<dyn Fn(i64, UploadTarget, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx));
+    let initial = d.default_name.clone();
+    input.update(cx, |i, cx| i.set_value(initial, window, cx));
+    let st = Rc::new(RefCell::new(TargetState { server: 0, new_mode: true, album: None }));
+    let d = Rc::new(d);
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (server, new_mode, album) = {
+            let s = st.borrow();
+            (s.server, s.new_mode, s.album)
+        };
+        let mut servers_col = div().flex().flex_col().gap_1();
+        if d.servers.len() > 1 {
+            servers_col = servers_col.child("Server");
+            for (i, s) in d.servers.iter().enumerate() {
+                let st = st.clone();
+                servers_col = servers_col.child(choice_row(format!("srv-{i}"), s.name.clone(), i == server).on_click(
+                    move |_, window, _| {
+                        let mut g = st.borrow_mut();
+                        g.server = i;
+                        g.album = None;
+                        window.refresh();
+                    },
+                ));
+            }
+        }
+        let mode_row = |id: &str, label: &str, on: bool, value: bool| {
+            let st = st.clone();
+            choice_row(id.to_string(), label.to_string(), on).on_click(move |_, window, _| {
+                st.borrow_mut().new_mode = value;
+                window.refresh();
+            })
+        };
+        let mut albums_col = div()
+            .id("albums")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(200.0))
+            .overflow_y_scroll();
+        if !new_mode {
+            for (i, a) in sorted_albums(&d, server).into_iter().enumerate() {
+                let st = st.clone();
+                albums_col = albums_col.child(choice_row(format!("alb-{i}"), a.name, album == Some(i)).on_click(
+                    move |_, window, _| {
+                        st.borrow_mut().album = Some(i);
+                        window.refresh();
+                    },
+                ));
+            }
+        }
+        let ok = {
+            let st = st.clone();
+            let d = d.clone();
+            let input = input.clone();
+            let on_ok = on_ok.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let (server, new_mode, album) = {
+                    let s = st.borrow();
+                    (s.server, s.new_mode, s.album)
+                };
+                let Some(srv) = d.servers.get(server) else { return };
+                let target = if new_mode {
+                    let name = input.read(cx).value().trim().to_string();
+                    if name.is_empty() {
+                        return;
+                    }
+                    UploadTarget::NewAlbum(name)
+                } else {
+                    let Some(a) = album.and_then(|i| sorted_albums(&d, server).into_iter().nth(i)) else {
+                        return;
+                    };
+                    UploadTarget::ExistingAlbum(a.id)
+                };
+                on_ok(srv.id, target, cx);
+                window.close_dialog(cx);
+            }
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .py_2()
+            .child(d.desc.clone())
+            .child(servers_col)
+            .child(mode_row("mode-new", "Create new album", new_mode, true));
+        if new_mode {
+            body = body.child(Input::new(&input));
+        }
+        body = body.child(mode_row("mode-existing", d.existing_label, !new_mode, false));
+        if !new_mode {
+            body = body.child(albums_col);
+        }
+        dialog
+            .title(d.title)
+            .w(px(460.0))
+            .child(body)
+            .footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("ok").primary().label(d.ok_label).on_click(ok)),
+            )
+    });
+}
+
+// ---- worker helpers ----
+
+fn send(tx: &async_channel::Sender<Msg>, ev: ImmichEvent) {
+    let _ = tx.send_blocking(Msg::Event(ev));
+}
+
+fn send_assets(tx: &async_channel::Sender<Msg>, server_id: i64, title: String, assets: Vec<pichouse::model::ImmichAsset>) {
+    let photos: Vec<Photo> = assets
+        .iter()
+        .map(|a| Photo {
+            path: immich_path(server_id, &a.id),
+            filename: a.filename.clone(),
+            width: a.width,
+            height: a.height,
+            taken_at: a.taken_at,
+            ..Default::default()
+        })
+        .collect();
+    send(tx, ImmichEvent::Status(format!("{title} — {} photos (Immich)", photos.len())));
+    send(tx, ImmichEvent::Assets { title, photos });
+}
+
+fn source_photos(lib: &pichouse::db::Library, source: UploadSource) -> Vec<Photo> {
+    match source {
+        UploadSource::Album(id) => lib.photos_in_album(id).unwrap_or_default(),
+        UploadSource::Folder(id) => lib.photos_in_folder(id).unwrap_or_default(),
+    }
+}
+
+/// Upload photos, then put the assets in the target album. Runs on a worker
+/// thread. `auto` makes the messages brief and skips new album creation.
+fn upload_job(
+    tx: &async_channel::Sender<Msg>,
+    cancel: &AtomicBool,
+    server: &ImmichServer,
+    photos: Vec<Photo>,
+    target: UploadTarget,
+    auto: bool,
+) {
+    let total = photos.len();
+    if total == 0 {
+        if !auto {
+            send(tx, ImmichEvent::Status("No photos to upload.".into()));
+        }
+        return;
+    }
+    let client = Client::new(&server.base_url, &server.api_key);
+    let mut asset_ids: Vec<String> = Vec::new();
+    let (mut uploaded, mut duplicate, mut failed) = (0usize, 0usize, 0usize);
+    let label = if auto { "Auto-uploading to Immich…" } else { "Uploading to Immich…" };
+    for (i, p) in photos.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let created = if p.taken_at > 0 { p.taken_at } else { p.mod_time };
+        match client.upload_asset(std::path::Path::new(&p.path), &p.filename, created, p.mod_time) {
+            Ok(o) => {
+                if o.duplicate {
+                    duplicate += 1;
+                } else {
+                    uploaded += 1;
+                }
+                asset_ids.push(o.asset_id);
+            }
+            Err(_) => failed += 1,
+        }
+        send(tx, ImmichEvent::Status(format!("{label} {}/{total}", i + 1)));
+    }
+    let summary = format!("Immich upload done: {uploaded} new, {duplicate} already present, {failed} failed.");
+    if cancel.load(Ordering::Relaxed) {
+        send(tx, ImmichEvent::Status(summary));
+        return;
+    }
+    let res = match target {
+        UploadTarget::NewAlbum(name) => client.create_album(&name, &asset_ids).map(|_| ()),
+        UploadTarget::ExistingAlbum(id) => client.add_assets_to_album(&id, &asset_ids),
+    };
+    match res {
+        Ok(()) => {
+            send(tx, ImmichEvent::Status(summary));
+            if let Ok(albums) = client.albums() {
+                let _ = tx.send_blocking(Msg::Albums(server.id, albums));
+            }
+        }
+        Err(e) => send(tx, ImmichEvent::Status(format!("Immich upload error: album step failed: {e}"))),
+    }
+}
+
+/// Download the assets of a linked folder's album that the folder lacks.
+/// Match by file name, so a file never downloads or uploads twice.
+fn sync_down(
+    lib: &pichouse::db::Library,
+    tx: &async_channel::Sender<Msg>,
+    cancel: &AtomicBool,
+    folder_id: i64,
+    page_size: i32,
+) {
+    let Ok(Some(link)) = lib.immich_folder_link(folder_id) else { return };
+    let Ok(Some(server)) = lib.immich_server(link.server_id) else { return };
+    let Ok(Some(folder)) = lib.folder_by_id(folder_id) else { return };
+    let local: std::collections::HashSet<String> = lib
         .photos_in_folder(folder_id)
         .unwrap_or_default()
         .into_iter()
         .map(|p| p.filename.to_lowercase())
         .collect();
-
-    let page_size = state
-        .lib
-        .get_setting(
-            super::prefs::KEY_IMMICH_PAGE_SIZE,
-            &super::prefs::DEFAULT_IMMICH_PAGE_SIZE.to_string(),
-        )
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(super::prefs::DEFAULT_IMMICH_PAGE_SIZE);
-
-    let album_id = link.immich_album_id.clone();
-    let (tx, rx) = glib::MainContext::channel::<usize>(glib::Priority::DEFAULT);
-    std::thread::spawn(move || {
-        let client = crate::immich::Client::new(&server.base_url, &server.api_key);
-        let assets = client.album_assets(&album_id, page_size).unwrap_or_default();
-        let mut downloaded = 0usize;
-        for a in assets {
-            if a.filename.is_empty() || local.contains(&a.filename.to_lowercase()) {
-                continue;
-            }
-            let dest = unique_dest(&folder_path, &a.filename);
-            match client.asset_original(&a.id) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    if std::fs::write(&dest, &bytes).is_ok() {
-                        downloaded += 1;
-                    }
-                }
-                _ => {}
+    let client = Client::new(&server.base_url, &server.api_key);
+    let assets = client.album_assets(&link.immich_album_id, page_size).unwrap_or_default();
+    let mut downloaded = 0usize;
+    for a in assets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if a.filename.is_empty() || local.contains(&a.filename.to_lowercase()) {
+            continue;
+        }
+        let dest = unique_dest(&folder.path, &a.filename);
+        if let Ok(bytes) = client.asset_original(&a.id) {
+            if !bytes.is_empty() && std::fs::write(&dest, &bytes).is_ok() {
+                downloaded += 1;
+                send(tx, ImmichEvent::Status(format!("Downloading from Immich… {downloaded}")));
             }
         }
-        let _ = tx.send(downloaded);
-    });
-
-    let state = state.clone();
-    rx.attach(None, move |downloaded| {
-        if downloaded > 0 {
-            state.status().set_message(&format!(
-                "Downloaded {downloaded} photo(s) from Immich."
-            ));
-            // Reconcile so the new files become local photos and show in the grid.
-            super::freshness::reconcile_now(&state, "immich download");
-        }
-        glib::ControlFlow::Break
-    });
+    }
+    if downloaded > 0 {
+        pichouse::reconcile::reconcile_one_dir(lib, std::path::Path::new(&folder.path));
+        send(tx, ImmichEvent::Status(format!("Downloaded {downloaded} photo(s) from Immich.")));
+        send(tx, ImmichEvent::LibraryChanged);
+    }
 }
 
-/// Choose a destination path in `dir` for `filename`, adding a numeric suffix if
-/// a different file already occupies that name.
+/// Choose a path in `dir` for `filename`. Add a number if the name is taken.
 fn unique_dest(dir: &str, filename: &str) -> std::path::PathBuf {
     let base = std::path::Path::new(dir).join(filename);
     if !base.exists() {
@@ -683,131 +853,6 @@ fn unique_dest(dir: &str, filename: &str) -> std::path::PathBuf {
     base
 }
 
-/// Show a dialog to sync an Immich album down to a new local folder. The user
-/// picks a library root and a subfolder name; the album's assets download into
-/// `root/subfolder`, which is then linked for two-way sync.
-pub fn show_album_to_local_dialog(
-    state: &Rc<AppState>,
-    server_id: i64,
-    album_uuid: &str,
-    album_name: &str,
-) {
-    use gtk4::prelude::*;
-    use gtk4::{Box as GtkBox, Button, DropDown, Entry, Label, Orientation, StringList, Window};
-
-    let roots = state.lib.library_folders().unwrap_or_default();
-    if roots.is_empty() {
-        state
-            .status()
-            .set_message("Add a library folder first (Settings → Library Folders).");
-        return;
-    }
-
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-    root.append(&Label::new(Some(&format!(
-        "Download Immich album \"{album_name}\" into a local folder and keep\n\
-         it synced both ways."
-    ))));
-
-    let root_names: Vec<&str> = roots.iter().map(|r| r.path.as_str()).collect();
-    let root_list = StringList::new(&root_names);
-    let root_drop = DropDown::new(Some(root_list), gtk4::Expression::NONE);
-    let root_row = GtkBox::new(Orientation::Horizontal, 6);
-    root_row.append(&Label::new(Some("Library root")));
-    root_row.append(&root_drop);
-    root.append(&root_row);
-
-    let name_row = GtkBox::new(Orientation::Horizontal, 6);
-    name_row.append(&Label::new(Some("Subfolder")));
-    let name_entry = Entry::new();
-    name_entry.set_text(&sanitize_folder_name(album_name));
-    name_entry.set_hexpand(true);
-    name_row.append(&name_entry);
-    root.append(&name_row);
-
-    let ok = Button::with_label("Sync");
-    ok.add_css_class("suggested-action");
-    let cancel = Button::with_label("Cancel");
-    let buttons = GtkBox::new(Orientation::Horizontal, 6);
-    buttons.set_halign(gtk4::Align::End);
-    buttons.append(&cancel);
-    buttons.append(&ok);
-    root.append(&buttons);
-
-    let window = Window::builder()
-        .title("Sync Immich album to local")
-        .modal(true)
-        .default_width(420)
-        .child(&root)
-        .build();
-    if let Some(w) = state.window() {
-        window.set_transient_for(Some(&w));
-    }
-    {
-        let window = window.clone();
-        cancel.connect_clicked(move |_| window.close());
-    }
-    {
-        let state = state.clone();
-        let window = window.clone();
-        let roots = roots.clone();
-        let album_uuid = album_uuid.to_string();
-        let name_entry = name_entry.clone();
-        let root_drop = root_drop.clone();
-        ok.connect_clicked(move |_| {
-            let Some(root) = roots.get(root_drop.selected() as usize) else {
-                return;
-            };
-            let sub = sanitize_folder_name(&name_entry.text());
-            if sub.is_empty() {
-                return;
-            }
-            let dir = std::path::Path::new(&root.path).join(&sub);
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                super::state::show_error(&state, &format!("Could not create folder: {e}"));
-                return;
-            }
-            let dir_str = dir.to_string_lossy().into_owned();
-            // Create the folder row so it has an id we can link immediately.
-            let folder = crate::model::Folder {
-                path: dir_str.clone(),
-                name: sub.clone(),
-                mtime: 0,
-                year: 0,
-                ..Default::default()
-            };
-            let folder_id = match state.lib.upsert_folder(&folder) {
-                Ok(id) => id,
-                Err(e) => {
-                    super::state::show_error(&state, &e.to_string());
-                    return;
-                }
-            };
-            if let Err(e) =
-                state
-                    .lib
-                    .set_immich_folder_link(folder_id, server_id, &album_uuid)
-            {
-                super::state::show_error(&state, &e.to_string());
-                return;
-            }
-            if let Some(sb) = state.sidebar.borrow().as_ref() {
-                sb.reload();
-            }
-            // Pull the album's assets down; the reconcile turns them into local
-            // photos. No initial upload (the folder starts empty locally).
-            sync_folder_down(&state, folder_id);
-            window.close();
-        });
-    }
-
-    window.set_visible(true);
-}
-
 /// Make a filesystem-safe folder name from an album name.
 fn sanitize_folder_name(name: &str) -> String {
     let cleaned: String = name
@@ -815,236 +860,4 @@ fn sanitize_folder_name(name: &str) -> String {
         .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
         .collect();
     cleaned.trim().to_string()
-}
-
-/// Background upload of an explicit photo list to a target album. Shared by the
-/// auto-upload path. Runs on the immich_upload controller and reports a brief
-/// status message. Does not touch the album list on completion.
-fn upload_photo_list(    state: &Rc<AppState>,
-    photos: Vec<Photo>,
-    server: crate::model::ImmichServer,
-    target: UploadTarget,
-) {
-    if photos.is_empty() {
-        return;
-    }
-    let cancel = state.immich_upload.begin();
-    let total = photos.len();
-    state
-        .status()
-        .set_message(&format!("Auto-uploading {total} new photo(s) to Immich…"));
-
-    let (tx, rx) = glib::MainContext::channel::<UploadMsg>(glib::Priority::DEFAULT);
-    std::thread::spawn(move || {
-        let client = crate::immich::Client::new(&server.base_url, &server.api_key);
-        let mut asset_ids: Vec<String> = Vec::new();
-        let mut uploaded = 0usize;
-        let mut duplicate = 0usize;
-        let mut failed = 0usize;
-        for p in &photos {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let path = std::path::Path::new(&p.path);
-            let created = if p.taken_at > 0 { p.taken_at } else { p.mod_time };
-            match client.upload_asset(path, &p.filename, created, p.mod_time) {
-                Ok(o) => {
-                    if o.duplicate {
-                        duplicate += 1;
-                    } else {
-                        uploaded += 1;
-                    }
-                    asset_ids.push(o.asset_id);
-                }
-                Err(_) => failed += 1,
-            }
-        }
-        if !cancel.load(Ordering::Relaxed) {
-            if let UploadTarget::ExistingAlbum(id) = &target {
-                let _ = client.add_assets_to_album(id, &asset_ids);
-            }
-        }
-        let _ = tx.send(UploadMsg::Done {
-            uploaded,
-            duplicate,
-            failed,
-        });
-    });
-
-    let state = state.clone();
-    rx.attach(None, move |msg| {
-        if let UploadMsg::Done {
-            uploaded,
-            duplicate,
-            failed,
-        } = msg
-        {
-            state.immich_upload.finish();
-            state.status().set_message(&format!(
-                "Auto-upload done: {uploaded} new, {duplicate} already present, {failed} failed."
-            ));
-        }
-        glib::ControlFlow::Break
-    });
-}
-
-/// Refresh the album list for every Immich server in the background.
-///
-/// The function fetches all servers' albums on a worker thread, stores them in
-/// `AppState::immich_albums`, and then rebuilds the sidebar on the main thread.
-pub fn refresh_albums(state: &Rc<AppState>) {
-    let servers = state.lib.immich_servers().unwrap_or_default();
-    if servers.is_empty() {
-        state.immich_albums.borrow_mut().clear();
-        if let Some(sb) = state.sidebar.borrow().as_ref() {
-            sb.reload();
-        }
-        return;
-    }
-
-    let (tx, rx) =
-        glib::MainContext::channel::<(i64, Vec<ImmichAlbum>)>(glib::Priority::DEFAULT);
-    for s in servers {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let client = crate::immich::Client::new(&s.base_url, &s.api_key);
-            let albums = client.albums().unwrap_or_default();
-            let _ = tx.send((s.id, albums));
-        });
-    }
-
-    let state = state.clone();
-    rx.attach(None, move |(server_id, albums)| {
-        state.immich_albums.borrow_mut().insert(server_id, albums);
-        if let Some(sb) = state.sidebar.borrow().as_ref() {
-            sb.reload();
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
-/// How often to auto-refresh the Immich album list, so albums added or deleted
-/// on the server directly appear without a manual refresh.
-const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// Start the periodic Immich album refresh timer. Runs on the GLib main loop
-/// and simply calls `refresh_albums` on each tick, then pulls any new remote
-/// assets of linked folders down.
-pub fn start_periodic_refresh(state: &Rc<AppState>) {
-    let state = state.clone();
-    glib::timeout_add_local(REFRESH_INTERVAL, move || {
-        refresh_albums(&state);
-        sync_all_down(&state);
-        glib::ControlFlow::Continue
-    });
-}
-
-/// Open an Immich album in the grid. Fetches the album's assets in the
-/// background, maps them to `Photo` values with `immich://` paths, and shows
-/// them. The grid downloads the thumbnails over HTTP.
-pub fn show_album(state: &Rc<AppState>, server_id: i64, album_id: &str, name: &str) {
-    let Ok(Some(server)) = state.lib.immich_server(server_id) else {
-        return;
-    };
-    *state.current_folder.borrow_mut() = 0;
-    state.show_grid();
-    state
-        .status()
-        .set_message(&format!("{name} — loading from Immich…"));
-
-    let album_id = album_id.to_string();
-    let name = name.to_string();
-    let page_size = state
-        .lib
-        .get_setting(
-            super::prefs::KEY_IMMICH_PAGE_SIZE,
-            &super::prefs::DEFAULT_IMMICH_PAGE_SIZE.to_string(),
-        )
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(super::prefs::DEFAULT_IMMICH_PAGE_SIZE);
-    let (tx, rx) = glib::MainContext::channel::<Vec<ImmichAsset>>(glib::Priority::DEFAULT);
-    {
-        let album_id = album_id.clone();
-        std::thread::spawn(move || {
-            let client = crate::immich::Client::new(&server.base_url, &server.api_key);
-            let assets = client.album_assets(&album_id, page_size).unwrap_or_default();
-            let _ = tx.send(assets);
-        });
-    }
-
-    let state = state.clone();
-    rx.attach(None, move |assets| {
-        let photos: Vec<Photo> = assets
-            .iter()
-            .map(|a| Photo {
-                path: super::grid::immich_path(server_id, &a.id),
-                filename: a.filename.clone(),
-                width: a.width,
-                height: a.height,
-                taken_at: a.taken_at,
-                ..Default::default()
-            })
-            .collect();
-        let count = photos.len();
-        state
-            .grid()
-            .show_immich_album(server_id, &album_id, &name, photos);
-        state
-            .status()
-            .set_message(&format!("{name} — {count} photos (Immich)"));
-        glib::ControlFlow::Break
-    });
-}
-
-/// Open an Immich server's whole-library timeline in the grid. Fetches every
-/// asset (newest first) in the background, maps them to `Photo` values with
-/// `immich://` paths, and shows them as an ad-hoc grid list.
-pub fn show_timeline(state: &Rc<AppState>, server_id: i64, name: &str) {
-    let Ok(Some(server)) = state.lib.immich_server(server_id) else {
-        return;
-    };
-    *state.current_folder.borrow_mut() = 0;
-    state.show_grid();
-    state
-        .status()
-        .set_message(&format!("{name} — loading from Immich…"));
-
-    let name = name.to_string();
-    let page_size = state
-        .lib
-        .get_setting(
-            super::prefs::KEY_IMMICH_PAGE_SIZE,
-            &super::prefs::DEFAULT_IMMICH_PAGE_SIZE.to_string(),
-        )
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(super::prefs::DEFAULT_IMMICH_PAGE_SIZE);
-    let (tx, rx) = glib::MainContext::channel::<Vec<ImmichAsset>>(glib::Priority::DEFAULT);
-    std::thread::spawn(move || {
-        let client = crate::immich::Client::new(&server.base_url, &server.api_key);
-        let assets = client.timeline_assets(page_size).unwrap_or_default();
-        let _ = tx.send(assets);
-    });
-
-    let state = state.clone();
-    rx.attach(None, move |assets| {
-        let photos: Vec<Photo> = assets
-            .iter()
-            .map(|a| Photo {
-                path: super::grid::immich_path(server_id, &a.id),
-                filename: a.filename.clone(),
-                width: a.width,
-                height: a.height,
-                taken_at: a.taken_at,
-                ..Default::default()
-            })
-            .collect();
-        let count = photos.len();
-        state.grid().show_photos(&name, &photos);
-        state
-            .status()
-            .set_message(&format!("{name} — {count} photos (Immich)"));
-        glib::ControlFlow::Break
-    });
 }

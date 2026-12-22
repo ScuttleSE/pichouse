@@ -1,26 +1,25 @@
 //! Rules editor for a virtual album.
 //!
-//! Lets the user pick an AND/OR match mode and a list of conditions
-//! (tag / date-from / date-to / filename / path / folder / person / character
-//! — person and character pick from a dropdown of known names), plus
-//! optional rule groups that combine a subset of conditions with their own
-//! AND/OR mode as a single term of the album's top-level match. Groups do not
-//! nest. Saving replaces the album's stored rules, groups, and match mode.
+//! The user picks an AND/OR match mode and a list of conditions (tag, date
+//! from, date to, filename, path, folder, person, character). Person and
+//! character pick from a menu of known names. Optional rule groups combine a
+//! subset of conditions with their own AND/OR mode as one term of the top
+//! level match. Groups do not nest. Saving replaces the stored rules, groups,
+//! and match mode.
 
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, DropDown, Entry, Frame, Label, Orientation, ScrolledWindow, StringList,
-    Window,
-};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::db::Library;
+use pichouse::model::{RuleField, RuleGroup, RuleMatch, RuleOp, VirtualRule};
 
-use crate::model::{RuleField, RuleGroup, RuleMatch, RuleOp, VirtualRule};
-
-use super::state::{show_error, AppState};
-
-/// Field choices, in dropdown order.
+/// Field choices, in menu order.
 const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::Tag, "Has tag"),
     (RuleField::DateFrom, "Date on or after (YYYY-MM-DD)"),
@@ -32,448 +31,431 @@ const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::Character, "Contains character"),
 ];
 
-/// The value-entry widget for one rule row: free text, or (for Person/
-/// Character) a dropdown over the known names.
-enum ValueInput {
-    Text(Entry),
-    Picker { drop: DropDown, choices: Vec<String> },
+/// Everything the editor needs, read in the background.
+struct Loaded {
+    rules: Vec<VirtualRule>,
+    groups: Vec<RuleGroup>,
+    mode: RuleMatch,
+    persons: Vec<String>,
+    characters: Vec<String>,
 }
 
-/// One editable rule row: a field dropdown and a value input that swaps
-/// between free text and a name picker depending on the selected field.
-struct RuleRow {
-    container: GtkBox,
-    field: DropDown,
-    value_holder: GtkBox,
-    value: RefCell<ValueInput>,
-}
-
-/// One editable rule group: its own AND/OR mode plus a list of rule rows,
-/// combining as a single term of the album's top-level match. Groups do not
-/// nest.
-struct GroupBox {
-    container: Frame,
-    match_drop: DropDown,
-    remove_btn: Button,
-    rows: Rc<RefCell<Vec<Rc<RuleRow>>>>,
-}
-
-/// Open the rules editor for a virtual album. `on_saved` runs after a
-/// successful save so the caller can refresh the view.
-pub fn open_rules_editor<F: Fn() + 'static>(
-    state: &Rc<AppState>,
-    album_id: i64,
-    name: &str,
-    on_saved: F,
-) {
-    let existing = state.lib.virtual_album_rules(album_id).unwrap_or_default();
-    let existing_groups = state
-        .lib
-        .virtual_album_rule_groups(album_id)
-        .unwrap_or_default();
-    let match_mode = state
-        .lib
-        .virtual_albums()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|a| a.id == album_id)
-        .map(|a| a.rule_match)
-        .unwrap_or(RuleMatch::Or);
-
-    let heading = Label::new(Some(&format!("Rules for \"{name}\"")));
-    heading.set_xalign(0.0);
-    heading.add_css_class("title-4");
-
-    // Match mode: Any (OR) / All (AND).
-    let match_list = StringList::new(&["Match ANY rule (OR)", "Match ALL rules (AND)"]);
-    let match_drop = DropDown::new(Some(match_list), gtk4::Expression::NONE);
-    match_drop.set_selected(match match_mode {
-        RuleMatch::Or => 0,
-        RuleMatch::And => 1,
-    });
-
-    let rows: Rc<RefCell<Vec<Rc<RuleRow>>>> = Rc::new(RefCell::new(Vec::new()));
-    let groups: Rc<RefCell<Vec<Rc<GroupBox>>>> = Rc::new(RefCell::new(Vec::new()));
-
-    let rows_box = GtkBox::new(Orientation::Vertical, 6);
-    rows_box.set_hexpand(true);
-
-    let add_row = {
-        let state = state.clone();
-        let rows = rows.clone();
-        let rows_box = rows_box.clone();
-        Rc::new(move |rule: Option<&VirtualRule>| {
-            add_row_to(&state, &rows_box, &rows, rule);
-        })
-    };
-
-    let add_group = {
-        let state = state.clone();
-        let groups = groups.clone();
-        let rows_box = rows_box.clone();
-        Rc::new(move |group: Option<&RuleGroup>| {
-            let gbox = build_group_box(&state, group);
-            rows_box.append(&gbox.container);
-            let gbox = Rc::new(gbox);
-            // Wire "Remove group" now that the box is in an Rc.
-            let groups2 = groups.clone();
-            let rows_box2 = rows_box.clone();
-            let gbox_weak = Rc::downgrade(&gbox);
-            gbox.remove_btn.connect_clicked(move |_| {
-                if let Some(gbox) = gbox_weak.upgrade() {
-                    rows_box2.remove(&gbox.container);
-                    groups2.borrow_mut().retain(|g| !Rc::ptr_eq(g, &gbox));
-                }
-            });
-            groups.borrow_mut().push(gbox);
-        })
-    };
-
-    if existing.is_empty() && existing_groups.is_empty() {
-        add_row(None);
-    } else {
-        for r in &existing {
-            add_row(Some(r));
-        }
-        for g in &existing_groups {
-            add_group(Some(g));
-        }
-    }
-
-    let btn_row = GtkBox::new(Orientation::Horizontal, 6);
-    btn_row.set_halign(gtk4::Align::Start);
-    let add_btn = Button::with_label("Add rule");
-    let add_group_btn = Button::with_label("Add group");
-    btn_row.append(&add_btn);
-    btn_row.append(&add_group_btn);
-    {
-        let add_row = add_row.clone();
-        add_btn.connect_clicked(move |_| add_row(None));
-    }
-    {
-        let add_group = add_group.clone();
-        add_group_btn.connect_clicked(move |_| add_group(None));
-    }
-
-    let scroll = ScrolledWindow::new();
-    scroll.set_vexpand(true);
-    scroll.set_min_content_height(200);
-    scroll.set_child(Some(&rows_box));
-
-    let save = Button::with_label("Save");
-    save.add_css_class("suggested-action");
-    let cancel = Button::with_label("Cancel");
-
-    let buttons = GtkBox::new(Orientation::Horizontal, 6);
-    buttons.set_halign(gtk4::Align::End);
-    buttons.append(&cancel);
-    buttons.append(&save);
-
-    let root = GtkBox::new(Orientation::Vertical, 10);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-    root.append(&heading);
-    root.append(&match_drop);
-    root.append(&scroll);
-    root.append(&btn_row);
-    root.append(&buttons);
-
-    let window = Window::builder()
-        .title("Edit Rules")
-        .modal(true)
-        .default_width(460)
-        .default_height(420)
-        .child(&root)
-        .build();
-    if let Some(p) = state.window() {
-        window.set_transient_for(Some(&p));
-    }
-
-    {
-        let window = window.clone();
-        cancel.connect_clicked(move |_| window.close());
-    }
-    {
-        let window = window.clone();
-        let state = state.clone();
-        let rows = rows.clone();
-        let groups = groups.clone();
-        let match_drop = match_drop.clone();
-        let on_saved = Rc::new(on_saved);
-        save.connect_clicked(move |_| {
-            let mut collected: Vec<VirtualRule> = Vec::new();
-            for row in rows.borrow().iter() {
-                if let Some(rule) = collect_rule(album_id, row) {
-                    collected.push(rule);
-                }
-            }
-            let mut collected_groups: Vec<RuleGroup> = Vec::new();
-            for gbox in groups.borrow().iter() {
-                let rule_match = if gbox.match_drop.selected() == 1 {
-                    RuleMatch::And
-                } else {
-                    RuleMatch::Or
-                };
-                let rules: Vec<VirtualRule> = gbox
-                    .rows
-                    .borrow()
-                    .iter()
-                    .filter_map(|row| collect_rule(album_id, row))
-                    .collect();
-                // Drop empty groups client-side; the query builder also
-                // ignores them defensively.
-                if !rules.is_empty() {
-                    collected_groups.push(RuleGroup {
-                        id: 0,
-                        rule_match,
-                        rules,
-                    });
-                }
-            }
-            let match_mode = if match_drop.selected() == 1 {
-                RuleMatch::And
-            } else {
-                RuleMatch::Or
-            };
-            if let Err(e) = state.lib.set_virtual_album_rules_grouped(
-                album_id,
-                match_mode,
-                &collected,
-                &collected_groups,
-            ) {
-                show_error(&state, &e.to_string());
-                return;
-            }
-            on_saved();
-            window.close();
-        });
-    }
-
-    window.set_visible(true);
-}
-
-/// Build one rule row and wire its remove button and field-swap handling,
-/// appending it into `rows_box` and pushing it into `rows`.
-fn add_row_to(
-    state: &Rc<AppState>,
-    rows_box: &GtkBox,
-    rows: &Rc<RefCell<Vec<Rc<RuleRow>>>>,
-    rule: Option<&VirtualRule>,
-) {
-    let row = build_rule_row(state, rule);
-    rows_box.append(&row.container);
-    let row = Rc::new(row);
-
-    // Wire the remove button now that the row is in an Rc.
-    if let Some(remove) = row.container.last_child().and_downcast::<Button>() {
-        let rows = rows.clone();
-        let rows_box = rows_box.clone();
-        let row_weak = Rc::downgrade(&row);
-        remove.connect_clicked(move |_| {
-            if let Some(row) = row_weak.upgrade() {
-                rows_box.remove(&row.container);
-                rows.borrow_mut().retain(|r| !Rc::ptr_eq(r, &row));
-            }
-        });
-    }
-    // Swap the value widget (text vs. picker) when the field kind changes.
-    {
-        let state = state.clone();
-        let row_weak = Rc::downgrade(&row);
-        row.field.connect_selected_notify(move |field_dd| {
-            if let Some(row) = row_weak.upgrade() {
-                let idx = field_dd.selected() as usize;
-                let new_field = FIELDS.get(idx).map(|(f, _)| *f).unwrap_or(RuleField::Tag);
-                set_value_widget(&row.value_holder, &row.value, &state, new_field, None);
-            }
-        });
-    }
-    rows.borrow_mut().push(row);
-}
-
-/// Build a rule group's editor box: header (match-mode dropdown + remove
-/// button), its own rows, and an "Add rule to group" button.
-fn build_group_box(state: &Rc<AppState>, group: Option<&RuleGroup>) -> GroupBox {
-    let match_list = StringList::new(&["Match ANY (OR)", "Match ALL (AND)"]);
-    let match_drop = DropDown::new(Some(match_list), gtk4::Expression::NONE);
-    match_drop.set_selected(match group.map(|g| g.rule_match).unwrap_or(RuleMatch::Or) {
-        RuleMatch::Or => 0,
-        RuleMatch::And => 1,
-    });
-
-    let remove_btn = Button::from_icon_name("list-remove-symbolic");
-
-    let header = GtkBox::new(Orientation::Horizontal, 6);
-    header.append(&Label::new(Some("Group:")));
-    header.append(&match_drop);
-    header.append(&remove_btn);
-
-    let rows_box = GtkBox::new(Orientation::Vertical, 6);
-    rows_box.set_hexpand(true);
-
-    let add_row_btn = Button::with_label("Add rule to group");
-    add_row_btn.set_halign(gtk4::Align::Start);
-
-    let inner = GtkBox::new(Orientation::Vertical, 6);
-    inner.set_margin_start(12);
-    inner.set_margin_top(6);
-    inner.set_margin_bottom(6);
-    inner.set_margin_end(6);
-    inner.append(&header);
-    inner.append(&rows_box);
-    inner.append(&add_row_btn);
-
-    let container = Frame::new(None);
-    container.set_child(Some(&inner));
-
-    let rows: Rc<RefCell<Vec<Rc<RuleRow>>>> = Rc::new(RefCell::new(Vec::new()));
-
-    match group {
-        Some(g) if !g.rules.is_empty() => {
-            for r in &g.rules {
-                add_row_to(state, &rows_box, &rows, Some(r));
-            }
-        }
-        _ => add_row_to(state, &rows_box, &rows, None),
-    }
-
-    {
-        let state = state.clone();
-        let rows_box = rows_box.clone();
-        let rows = rows.clone();
-        add_row_btn.connect_clicked(move |_| {
-            add_row_to(&state, &rows_box, &rows, None);
-        });
-    }
-
-    GroupBox {
-        container,
-        match_drop,
-        remove_btn,
-        rows,
-    }
-}
-
-/// The dropdown choices for a field that uses a name picker (person/
-/// character), or `None` for a free-text field.
-fn choices_for_field(state: &Rc<AppState>, field: RuleField) -> Option<Vec<String>> {
-    match field {
-        RuleField::Person => Some(
-            state
-                .lib
-                .persons()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(p, _)| p.name)
-                .collect(),
-        ),
-        RuleField::Character => Some(
-            state
-                .lib
-                .characters()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(c, _)| c.name)
-                .collect(),
-        ),
-        _ => None,
-    }
-}
-
-/// Replace `value_holder`'s child with the widget appropriate for `field`
-/// (a name picker for Person/Character, free text otherwise), pre-selected or
-/// pre-filled from `preset` when given.
-fn set_value_widget(
-    value_holder: &GtkBox,
-    value: &RefCell<ValueInput>,
-    state: &Rc<AppState>,
+/// One editable rule row.
+struct RowState {
     field: RuleField,
-    preset: Option<&str>,
-) {
-    while let Some(child) = value_holder.first_child() {
-        value_holder.remove(&child);
-    }
-    match choices_for_field(state, field) {
-        Some(choices) => {
-            let label_refs: Vec<&str> = choices.iter().map(|s| s.as_str()).collect();
-            let sl = StringList::new(&label_refs);
-            let drop = DropDown::new(Some(sl), gtk4::Expression::NONE);
-            drop.set_hexpand(true);
-            if let Some(v) = preset {
-                if let Some(idx) = choices.iter().position(|c| c == v) {
-                    drop.set_selected(idx as u32);
-                }
-            }
-            value_holder.append(&drop);
-            *value.borrow_mut() = ValueInput::Picker { drop, choices };
-        }
-        None if field == RuleField::Tag => {
-            // A tag entry with autocomplete. The entry keeps the helper alive.
-            let input = super::tagentry::TagEntry::new(state.lib.clone(), "Tag name");
-            let entry = input.entry.clone();
-            if let Some(v) = preset {
-                input.set_text(v);
-            }
-            unsafe {
-                entry.set_data("tag-entry", input);
-            }
-            value_holder.append(&entry);
-            *value.borrow_mut() = ValueInput::Text(entry);
-        }
-        None => {
-            let entry = Entry::new();
-            entry.set_hexpand(true);
-            if let Some(v) = preset {
-                entry.set_text(v);
-            }
-            value_holder.append(&entry);
-            *value.borrow_mut() = ValueInput::Text(entry);
-        }
+    input: Entity<InputState>,
+    /// Index into the person or character names, for picker fields.
+    choice: Option<usize>,
+}
+
+struct GroupState {
+    mode: RuleMatch,
+    rows: Vec<RowState>,
+}
+
+/// Where a row lives: `None` is the top level, `Some(i)` is group `i`.
+type Loc = Option<usize>;
+
+struct RulesEditor {
+    album_name: String,
+    mode: RuleMatch,
+    rows: Vec<RowState>,
+    groups: Vec<GroupState>,
+    persons: Vec<String>,
+    characters: Vec<String>,
+    error: Option<String>,
+}
+
+fn mode_label(m: RuleMatch, short: bool) -> &'static str {
+    match (m, short) {
+        (RuleMatch::Or, false) => "Match ANY rule (OR)",
+        (RuleMatch::And, false) => "Match ALL rules (AND)",
+        (RuleMatch::Or, true) => "Match ANY (OR)",
+        (RuleMatch::And, true) => "Match ALL (AND)",
     }
 }
 
-/// Build an editable rule row, pre-filled from `rule` when given.
-fn build_rule_row(state: &Rc<AppState>, rule: Option<&VirtualRule>) -> RuleRow {
-    let labels: Vec<&str> = FIELDS.iter().map(|(_, l)| *l).collect();
-    let list = StringList::new(&labels);
-    let field = DropDown::new(Some(list), gtk4::Expression::NONE);
+fn field_label(f: RuleField) -> &'static str {
+    FIELDS.iter().find(|(x, _)| *x == f).map(|(_, l)| *l).unwrap_or("")
+}
 
-    let initial_field = rule.map(|r| r.field).unwrap_or(FIELDS[0].0);
-    if let Some(rule) = rule {
-        let idx = FIELDS
-            .iter()
-            .position(|(f, _)| *f == rule.field)
-            .unwrap_or(0);
-        field.set_selected(idx as u32);
+fn placeholder(f: RuleField) -> &'static str {
+    match f {
+        RuleField::Tag => "Tag name",
+        RuleField::DateFrom | RuleField::DateTo => "YYYY-MM-DD",
+        RuleField::Folder => "Folder id",
+        _ => "",
+    }
+}
+
+impl RulesEditor {
+    fn new(data: Loaded, album_name: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut me = RulesEditor {
+            album_name: album_name.to_string(),
+            mode: data.mode,
+            rows: Vec::new(),
+            groups: Vec::new(),
+            persons: data.persons,
+            characters: data.characters,
+            error: None,
+        };
+        if data.rules.is_empty() && data.groups.is_empty() {
+            let row = me.new_row(None, window, cx);
+            me.rows.push(row);
+        } else {
+            for r in &data.rules {
+                let row = me.new_row(Some(r), window, cx);
+                me.rows.push(row);
+            }
+            for g in &data.groups {
+                let mut rows = Vec::new();
+                for r in &g.rules {
+                    rows.push(me.new_row(Some(r), window, cx));
+                }
+                if rows.is_empty() {
+                    rows.push(me.new_row(None, window, cx));
+                }
+                me.groups.push(GroupState { mode: g.rule_match, rows });
+            }
+        }
+        me
     }
 
-    let value_holder = GtkBox::new(Orientation::Horizontal, 0);
-    value_holder.set_hexpand(true);
-    let value = RefCell::new(ValueInput::Text(Entry::new()));
-    let preset = rule.map(display_value);
-    set_value_widget(
-        &value_holder,
-        &value,
-        state,
-        initial_field,
-        preset.as_deref(),
-    );
-
-    let remove = Button::from_icon_name("list-remove-symbolic");
-
-    let container = GtkBox::new(Orientation::Horizontal, 6);
-    container.append(&field);
-    container.append(&value_holder);
-    container.append(&remove);
-
-    RuleRow {
-        container,
-        field,
-        value_holder,
-        value,
+    fn names_for(&self, f: RuleField) -> Option<&Vec<String>> {
+        match f {
+            RuleField::Person => Some(&self.persons),
+            RuleField::Character => Some(&self.characters),
+            _ => None,
+        }
     }
+
+    fn new_row(&self, rule: Option<&VirtualRule>, window: &mut Window, cx: &mut Context<Self>) -> RowState {
+        let field = rule.map(|r| r.field).unwrap_or(FIELDS[0].0);
+        let preset = rule.map(display_value);
+        let mut choice = None;
+        let mut text = String::new();
+        match self.names_for(field) {
+            Some(names) => {
+                let pos = preset.as_ref().and_then(|v| names.iter().position(|n| n == v));
+                choice = pos.or(if names.is_empty() { None } else { Some(0) });
+            }
+            None => text = preset.unwrap_or_default(),
+        }
+        let input = make_input(field, &text, window, cx);
+        RowState { field, input, choice }
+    }
+
+    fn rows_mut(&mut self, loc: Loc) -> &mut Vec<RowState> {
+        match loc {
+            None => &mut self.rows,
+            Some(g) => &mut self.groups[g].rows,
+        }
+    }
+
+    fn add_row(&mut self, loc: Loc, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.new_row(None, window, cx);
+        self.rows_mut(loc).push(row);
+        cx.notify();
+    }
+
+    fn remove_row(&mut self, loc: Loc, i: usize, cx: &mut Context<Self>) {
+        let rows = self.rows_mut(loc);
+        if i < rows.len() {
+            rows.remove(i);
+        }
+        cx.notify();
+    }
+
+    fn add_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.new_row(None, window, cx);
+        self.groups.push(GroupState { mode: RuleMatch::Or, rows: vec![row] });
+        cx.notify();
+    }
+
+    fn set_field(&mut self, loc: Loc, i: usize, field: RuleField, window: &mut Window, cx: &mut Context<Self>) {
+        let has_names = self.names_for(field).map(|n| !n.is_empty());
+        let input = make_input(field, "", window, cx);
+        let rows = self.rows_mut(loc);
+        if let Some(row) = rows.get_mut(i) {
+            row.field = field;
+            row.input = input;
+            row.choice = match has_names {
+                Some(true) => Some(0),
+                _ => None,
+            };
+        }
+        cx.notify();
+    }
+
+    /// Read one row into a rule, or `None` when the value is empty or invalid.
+    fn collect_rule(&self, album_id: i64, row: &RowState, cx: &App) -> Option<VirtualRule> {
+        let raw = match self.names_for(row.field) {
+            Some(names) => row.choice.and_then(|i| names.get(i).cloned()).unwrap_or_default(),
+            None => row.input.read(cx).value().to_string(),
+        };
+        let raw = raw.trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let field = row.field;
+        let (op, value) = match field {
+            RuleField::Tag => (RuleOp::Has, raw.clone()),
+            RuleField::DateFrom => (RuleOp::Gte, date_to_unix(&raw)?.to_string()),
+            RuleField::DateTo => (RuleOp::Lte, date_to_unix(&raw)?.to_string()),
+            RuleField::Filename => (RuleOp::Contains, raw.clone()),
+            RuleField::Path => (RuleOp::Contains, raw.clone()),
+            RuleField::Folder => (RuleOp::Eq, raw.parse::<i64>().ok()?.to_string()),
+            RuleField::Person => (RuleOp::Has, raw.clone()),
+            RuleField::Character => (RuleOp::Has, raw.clone()),
+        };
+        Some(VirtualRule { id: 0, album_id, field, op, value })
+    }
+
+    /// Collect the mode, the rules, and the non-empty groups.
+    fn collect(&self, album_id: i64, cx: &App) -> (RuleMatch, Vec<VirtualRule>, Vec<RuleGroup>) {
+        let rules: Vec<VirtualRule> = self.rows.iter().filter_map(|r| self.collect_rule(album_id, r, cx)).collect();
+        let mut groups = Vec::new();
+        for g in &self.groups {
+            let rules: Vec<VirtualRule> = g.rows.iter().filter_map(|r| self.collect_rule(album_id, r, cx)).collect();
+            // Drop empty groups. The query builder also ignores them.
+            if !rules.is_empty() {
+                groups.push(RuleGroup { id: 0, rule_match: g.mode, rules });
+            }
+        }
+        (self.mode, rules, groups)
+    }
+
+    fn mode_button(&self, id: String, mode: RuleMatch, short: bool, loc: Loc, cx: &mut Context<Self>) -> impl IntoElement {
+        let ed = cx.entity();
+        Button::new(SharedString::from(id)).label(mode_label(mode, short)).dropdown_menu(move |mut menu, _, _| {
+            for m in [RuleMatch::Or, RuleMatch::And] {
+                let ed = ed.clone();
+                menu = menu.item(PopupMenuItem::new(mode_label(m, short)).on_click(move |_, _, cx| {
+                    ed.update(cx, |this, cx| {
+                        match loc {
+                            None => this.mode = m,
+                            Some(g) => this.groups[g].mode = m,
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+            menu
+        })
+    }
+
+    fn render_row(&self, loc: Loc, i: usize, row: &RowState, cx: &mut Context<Self>) -> Div {
+        let key = match loc {
+            None => format!("r{i}"),
+            Some(g) => format!("g{g}r{i}"),
+        };
+        let ed = cx.entity();
+        let field_btn =
+            Button::new(SharedString::from(format!("{key}-field"))).label(field_label(row.field)).dropdown_menu(
+                move |mut menu, _, _| {
+                    for (f, l) in FIELDS {
+                        let ed = ed.clone();
+                        let f = *f;
+                        menu = menu.item(PopupMenuItem::new(*l).on_click(move |_, window, cx| {
+                            ed.update(cx, |this, cx| this.set_field(loc, i, f, window, cx));
+                        }));
+                    }
+                    menu
+                },
+            );
+        let value: AnyElement = match self.names_for(row.field) {
+            Some(names) => {
+                let text = row.choice.and_then(|c| names.get(c).cloned()).unwrap_or_else(|| "(none known)".into());
+                let names = names.clone();
+                let ed = cx.entity();
+                Button::new(SharedString::from(format!("{key}-pick")))
+                    .label(text)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.max_h(px(300.0)).scrollable(true);
+                        for (ci, n) in names.iter().enumerate() {
+                            let ed = ed.clone();
+                            menu = menu.item(PopupMenuItem::new(n.clone()).on_click(move |_, _, cx| {
+                                ed.update(cx, |this, cx| {
+                                    if let Some(r) = this.rows_mut(loc).get_mut(i) {
+                                        r.choice = Some(ci);
+                                    }
+                                    cx.notify();
+                                });
+                            }));
+                        }
+                        menu
+                    })
+                    .into_any_element()
+            }
+            None => Input::new(&row.input).into_any_element(),
+        };
+        let remove = Button::new(SharedString::from(format!("{key}-rm")))
+            .label("✕")
+            .on_click(cx.listener(move |this, _, _, cx| this.remove_row(loc, i, cx)));
+        div().flex().flex_row().items_center().gap_2().child(field_btn).child(div().flex_1().child(value)).child(remove)
+    }
+
+    fn render_group(&self, g: usize, cx: &mut Context<Self>) -> Div {
+        let state = &self.groups[g];
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x303036))
+            .bg(rgb(0x202024));
+        let remove = Button::new(SharedString::from(format!("g{g}-del")))
+            .label("Remove group")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if g < this.groups.len() {
+                    this.groups.remove(g);
+                }
+                cx.notify();
+            }));
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_sm().text_color(rgb(0xdddddd)).child("Group:"))
+                .child(self.mode_button(format!("g{g}-mode"), state.mode, true, Some(g), cx))
+                .child(remove),
+        );
+        for (i, row) in state.rows.iter().enumerate() {
+            col = col.child(self.render_row(Some(g), i, row, cx));
+        }
+        col.child(
+            div().flex().flex_row().child(
+                Button::new(SharedString::from(format!("g{g}-add")))
+                    .label("Add rule to group")
+                    .on_click(cx.listener(move |this, _, window, cx| this.add_row(Some(g), window, cx))),
+            ),
+        )
+    }
+}
+
+fn make_input(field: RuleField, text: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let ph = placeholder(field);
+    let text = text.to_string();
+    cx.new(|cx| {
+        let mut st = InputState::new(window, cx).placeholder(ph);
+        if !text.is_empty() {
+            st.set_value(text, window, cx);
+        }
+        st
+    })
+}
+
+impl Render for RulesEditor {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap_2().pr_2();
+        for (i, row) in self.rows.iter().enumerate() {
+            list = list.child(self.render_row(None, i, row, cx));
+        }
+        for g in 0..self.groups.len() {
+            list = list.child(self.render_group(g, cx));
+        }
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .py_2()
+            .text_color(rgb(0xdddddd))
+            .child(div().text_sm().child(format!("Rules for \"{}\"", self.album_name)))
+            .child(div().flex().flex_row().child(self.mode_button("top-mode".into(), self.mode, false, None, cx)))
+            .child(div().id("rules-scroll").max_h(px(380.0)).overflow_y_scroll().child(list))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        Button::new("add-rule")
+                            .label("Add rule")
+                            .on_click(cx.listener(|this, _, window, cx| this.add_row(None, window, cx))),
+                    )
+                    .child(
+                        Button::new("add-group")
+                            .label("Add group")
+                            .on_click(cx.listener(|this, _, window, cx| this.add_group(window, cx))),
+                    ),
+            );
+        if let Some(e) = &self.error {
+            col = col.child(div().text_sm().text_color(rgb(0xe06060)).child(e.clone()));
+        }
+        col
+    }
+}
+
+/// Open the rules editor for virtual album `album_id` as a dialog in `window`. `on_saved` runs after the rules are saved (the lead reloads the sidebar and the grid).
+pub fn open_rules_editor(
+    shared: Arc<crate::Shared>,
+    album_id: i64,
+    album_name: &str,
+    on_saved: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let lib: Arc<Library> = shared.lib.clone();
+    let name = album_name.to_string();
+    let on_saved: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_saved);
+    let task = cx.background_executor().spawn({
+        let lib = lib.clone();
+        async move {
+            Loaded {
+                rules: lib.virtual_album_rules(album_id).unwrap_or_default(),
+                groups: lib.virtual_album_rule_groups(album_id).unwrap_or_default(),
+                mode: lib
+                    .virtual_albums()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|a| a.id == album_id)
+                    .map(|a| a.rule_match)
+                    .unwrap_or(RuleMatch::Or),
+                persons: lib.persons().unwrap_or_default().into_iter().map(|(p, _)| p.name).collect(),
+                characters: lib.characters().unwrap_or_default().into_iter().map(|(c, _)| c.name).collect(),
+            }
+        }
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let data = task.await;
+            let _ = cx.update(|window, cx| {
+                let ed = cx.new(|cx| RulesEditor::new(data, &name, window, cx));
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let save = {
+                        let ed = ed.clone();
+                        let lib = lib.clone();
+                        let on_saved = on_saved.clone();
+                        Button::new("save").primary().label("Save").on_click(move |_, window, cx| {
+                            let (mode, rules, groups) = ed.read(cx).collect(album_id, cx);
+                            match lib.set_virtual_album_rules_grouped(album_id, mode, &rules, &groups) {
+                                Ok(_) => {
+                                    window.close_dialog(cx);
+                                    on_saved(window, cx);
+                                }
+                                Err(e) => {
+                                    ed.update(cx, |this, cx| {
+                                        this.error = Some(e.to_string());
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
+                    };
+                    let cancel = Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx));
+                    dialog
+                        .title("Edit Rules")
+                        .w(px(560.0))
+                        .child(ed.clone())
+                        .footer(div().flex().flex_row().justify_end().gap_2().child(cancel).child(save))
+                });
+            });
+        })
+        .detach();
 }
 
 /// The human-facing value for a rule (dates shown as YYYY-MM-DD).
@@ -485,40 +467,6 @@ fn display_value(rule: &VirtualRule) -> String {
         }
         _ => rule.value.clone(),
     }
-}
-
-/// Read one row into a `VirtualRule`, or `None` when the value is empty/invalid.
-fn collect_rule(album_id: i64, row: &RuleRow) -> Option<VirtualRule> {
-    let idx = row.field.selected() as usize;
-    let (field, _) = FIELDS.get(idx).copied()?;
-    let raw = match &*row.value.borrow() {
-        ValueInput::Text(entry) => entry.text().to_string(),
-        ValueInput::Picker { drop, choices } => choices
-            .get(drop.selected() as usize)
-            .cloned()
-            .unwrap_or_default(),
-    };
-    let raw = raw.trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let (op, value) = match field {
-        RuleField::Tag => (RuleOp::Has, raw.clone()),
-        RuleField::DateFrom => (RuleOp::Gte, date_to_unix(&raw)?.to_string()),
-        RuleField::DateTo => (RuleOp::Lte, date_to_unix(&raw)?.to_string()),
-        RuleField::Filename => (RuleOp::Contains, raw.clone()),
-        RuleField::Path => (RuleOp::Contains, raw.clone()),
-        RuleField::Folder => (RuleOp::Eq, raw.parse::<i64>().ok()?.to_string()),
-        RuleField::Person => (RuleOp::Has, raw.clone()),
-        RuleField::Character => (RuleOp::Has, raw.clone()),
-    };
-    Some(VirtualRule {
-        id: 0,
-        album_id,
-        field,
-        op,
-        value,
-    })
 }
 
 /// Parse a `YYYY-MM-DD` date into a Unix timestamp (UTC midnight). Returns
@@ -547,7 +495,7 @@ fn unix_to_date(ts: i64) -> String {
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as i64;
+    let yoe = y - era * 400;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
@@ -571,7 +519,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn date_roundtrip() {
         for s in ["1970-01-01", "2010-05-01", "2024-02-29", "1999-12-31"] {
             let ts = date_to_unix(s).unwrap();

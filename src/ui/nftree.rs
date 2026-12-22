@@ -287,7 +287,7 @@ mod tests {
         p.to_string()
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn single_folder_shows_standalone() {
         let tree = build_flat(
             &[(1, format!("{ROOT}/single_folder"))],
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(fids(&tree), vec![1]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn folder_with_subfolders_groups_under_synthetic_dir() {
         // Scenario 2: vacation (no folder row, no images) with italy + greece.
         let tree = build_flat(
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(fids(&tree[0].children), vec![11, 10]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn parent_dir_already_filed_shows_standalone() {
         // Scenario 3: vacation was filed (italy assigned); spain is new.
         let tree = build_flat(
@@ -326,7 +326,7 @@ mod tests {
         assert!(tree[0].id.starts_with("folder:"));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn deep_new_folder_with_subfolders_nests() {
         // Scenario 4: italy filed; winter_vacations (no folder row) is new
         // with three subfolders. It stays as a synthetic group.
@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(tree[0].children.len(), 3);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn new_folder_row_nests_under_unassigned_parent_folder() {
         // winter_vacations HAS a folder row and its parent italy is also
         // unassigned: it nests under the italy folder node.
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(fids(&tree[0].children), vec![31]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn synthetic_chain_collapses_single_children() {
         // a/b/c with only c unassigned: synthetic a and a/b collapse away.
         let tree = build_flat(
@@ -377,14 +377,14 @@ mod tests {
         assert!(tree[0].id.starts_with("folder:"));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn nothing_assigned_uses_roots_as_stop() {
         // Only y unassigned under root/x/y: synthetic x collapses.
         let tree = build_flat(&[(50, format!("{ROOT}/x/y"))], &[], &[s(ROOT)]);
         assert_eq!(fids(&tree), vec![50]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn mixed_multi_level_tree_keeps_multi_child_synthetics() {
         let tree = build_flat(
             &[
@@ -413,7 +413,7 @@ mod tests {
         assert!(solo.children.is_empty());
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn find_locates_nested_node() {
         // Two folders under trip so the synthetic dir survives the collapse.
         let tree = build_flat(
@@ -441,7 +441,7 @@ mod tests {
         assert!(NfNode::find(&single, "folder:72").is_some());
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn groups_new_folders_under_filed_parents() {
         let tree = build(
             &[

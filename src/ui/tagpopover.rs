@@ -1,230 +1,205 @@
-//! The tag popover of a grid cell.
+//! The tag popover of a grid cell. It shows in a dialog.
 //!
-//! The popover lists the tags of the target photos. With more than one
-//! target photo, each tag shows a count ("cat (3/5)"). A user tag uses the
-//! normal text color. An unconfirmed AI tag uses the `tag-ai` color (muted
-//! blue) and has a confirm button. Each tag has a remove button. The entry at
-//! the bottom adds a tag to all target photos, with autocomplete.
-//!
-//! When the PTR tag database is on, a second list shows the PTR tags that the
-//! photos do not have yet, in the `tag-ptr` color. Each has an add button.
+//! It lists the tags of the target photos. With more than one target photo,
+//! each tag shows a count ("cat (3/5)"). An unconfirmed AI tag has a confirm
+//! button. Each tag has a remove button. The entry at the bottom adds a tag
+//! to all target photos.
+//! A PTR section lists the PTR tags that the photos do not have yet.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
-use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, Label, Orientation, Popover, ScrolledWindow};
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::db::tags::GroupTag;
+use pichouse::db::Library;
 
-use super::tagentry::TagEntry;
-use crate::db::Library;
+use crate::tagentry::{TagEntry, TagEntryEvent};
 
-/// Open the popover on `anchor`. `on_changed` runs after each change.
-pub fn show(anchor: &impl IsA<gtk4::Widget>, lib: Arc<Library>, ids: Vec<i64>, on_changed: Rc<dyn Fn()>) {
-    let popover = Popover::new();
-    popover.set_parent(anchor);
-    popover.set_position(gtk4::PositionType::Bottom);
-
-    let root = GtkBox::new(Orientation::Vertical, 3);
-    root.set_width_request(190);
-    popover.add_css_class("tag-popover");
-
-    let title = Label::new(None);
-    title.set_xalign(0.0);
-    title.add_css_class("heading");
-    root.append(&title);
-
-    let list = GtkBox::new(Orientation::Vertical, 0);
-    let scroll = ScrolledWindow::new();
-    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    scroll.set_propagate_natural_height(true);
-    scroll.set_max_content_height(300);
-    scroll.set_child(Some(&list));
-    root.append(&scroll);
-
-    // PTR tags (potential tags). Hidden when the PTR is off.
-    // The list scrolls, so a photo with many PTR tags cannot make the popover
-    // taller than the screen. On Wayland, the compositor closes such a popup.
-    let ptr_box = GtkBox::new(Orientation::Vertical, 0);
-    let ptr_scroll = ScrolledWindow::new();
-    ptr_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    ptr_scroll.set_propagate_natural_height(true);
-    ptr_scroll.set_max_content_height(250);
-    ptr_scroll.set_child(Some(&ptr_box));
-    root.append(&ptr_scroll);
-
-    let entry = TagEntry::new(lib.clone(), "Add a tag…");
-    root.append(&entry.entry);
-    popover.set_child(Some(&root));
-
-    let ids = Rc::new(ids);
-    let reload: Rc<Box<dyn Fn()>> = {
-        let (lib, ids, list, title, on_changed, ptr_box) =
-            (lib.clone(), ids.clone(), list.clone(), title.clone(), on_changed.clone(), ptr_box.clone());
-        Rc::new_cyclic(|weak: &std::rc::Weak<Box<dyn Fn()>>| {
-            let weak = weak.clone();
-            Box::new(move || {
-                while let Some(c) = list.first_child() {
-                    list.remove(&c);
-                }
-                let n = ids.len();
-                title.set_text(&if n == 1 { "Tags".to_string() } else { format!("Tags of {n} photos") });
-                let tags = lib.tags_for_photos(&ids).unwrap_or_default();
-                fill_ptr(&ptr_box, &lib, &ids, &tags, &on_changed, &weak);
-                if tags.is_empty() {
-                    let l = Label::new(Some("No tags yet."));
-                    l.set_xalign(0.0);
-                    l.add_css_class("dim-label");
-                    list.append(&l);
-                }
-                for t in tags {
-                    let row = GtkBox::new(Orientation::Horizontal, 2);
-                    let text = if n == 1 { t.name.clone() } else { format!("{} ({}/{n})", t.name, t.count) };
-                    let l = Label::new(Some(&text));
-                    l.set_xalign(0.0);
-                    l.set_hexpand(true);
-                    l.set_wrap(true);
-                    if t.ai_only {
-                        l.add_css_class("tag-ai");
-                        l.set_tooltip_text(Some("AI tag (not confirmed)"));
-                    }
-                    row.append(&l);
-                    let act = |icon: &str, tip: &str, f: Box<dyn Fn(&Library, &[i64], &str)>| {
-                        let b = Button::from_icon_name(icon);
-                        b.set_has_frame(false);
-                        b.add_css_class("tag-row-btn");
-                        b.set_tooltip_text(Some(tip));
-                        let (lib, ids, name, weak, on_changed) = (lib.clone(), ids.clone(), t.name.clone(), weak.clone(), on_changed.clone());
-                        b.connect_clicked(move |_| {
-                            f(&lib, &ids, &name);
-                            on_changed();
-                            if let Some(r) = weak.upgrade() {
-                                (*r)();
-                            }
-                        });
-                        b
-                    };
-                    if t.ai_only {
-                        row.append(&act("object-select-symbolic", "Confirm this AI tag", Box::new(|l, i, n| {
-                            let _ = l.confirm_tag_on_photos(i, n);
-                        })));
-                    }
-                    row.append(&act("window-close-symbolic", "Remove this tag", Box::new(|l, i, n| {
-                        let _ = l.remove_tag_from_photos(i, n);
-                    })));
-                    list.append(&row);
-                }
-            })
-        })
-    };
-    (*reload)();
-
-    {
-        let (lib, ids, on_changed, reload) = (lib.clone(), ids.clone(), on_changed.clone(), reload.clone());
-        entry.set_on_submit(move |name| {
-            let _ = lib.add_tags_to_photos(&ids, &[name]);
-            on_changed();
-            (*reload)();
-        });
-    }
-
-    // Keep the entry alive while the popover lives. Remove the popover on
-    // close.
-    {
-        let keep = entry.clone();
-        popover.connect_closed(move |p| {
-            let _ = &keep;
-            let p = p.clone();
-            gtk4::glib::idle_add_local_once(move || p.unparent());
-        });
-    }
-    // Keep the anchor visible while the popover is open. A `tag-none` icon
-    // hides when the cell loses the hover.
-    anchor.as_ref().add_css_class("tag-open");
-    {
-        let a = anchor.as_ref().clone();
-        popover.connect_closed(move |_| a.remove_css_class("tag-open"));
-    }
-    popover.popup();
-    entry.entry.grab_focus();
+pub enum TagPopoverEvent {
+    Changed,
 }
 
-/// Fill the PTR list: the PTR tags that not all target photos have.
-fn fill_ptr(
-    ptr_box: &GtkBox,
-    lib: &Arc<Library>,
-    ids: &Rc<Vec<i64>>,
-    have: &[crate::db::tags::GroupTag],
-    on_changed: &Rc<dyn Fn()>,
-    weak: &std::rc::Weak<Box<dyn Fn()>>,
-) {
-    while let Some(c) = ptr_box.first_child() {
-        ptr_box.remove(&c);
-    }
-    let Some(map) = super::ptrui::lookup(lib, ids) else { return };
-    let n = ids.len();
-    // Tag name -> the photos with it in the PTR.
-    let mut by_tag: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
-    for (id, tags) in &map {
-        for t in tags {
-            by_tag.entry(t.clone()).or_default().push(*id);
-        }
-    }
-    by_tag.retain(|name, pids| {
-        let on = have.iter().find(|g| &g.name == name).map(|g| g.count).unwrap_or(0);
-        (on as usize) < pids.len()
-    });
-    let head = GtkBox::new(Orientation::Horizontal, 2);
-    let l = Label::new(Some(&format!("PTR tags ({})", by_tag.len())));
-    l.set_xalign(0.0);
-    l.set_hexpand(true);
-    l.add_css_class("heading");
-    head.append(&l);
-    if by_tag.is_empty() {
-        let none = Label::new(Some(if map.values().all(|v| v.is_empty()) { "No PTR match." } else { "All PTR tags added." }));
-        none.add_css_class("dim-label");
-        head.append(&none);
-        ptr_box.append(&head);
-        return;
-    }
-    let all = Button::with_label("Add all");
-    all.set_has_frame(false);
-    all.set_tooltip_text(Some("Add all PTR tags to the photos"));
-    head.append(&all);
-    ptr_box.append(&head);
+pub struct TagPopover {
+    lib: Arc<Library>,
+    ids: Vec<i64>,
+    tags: Vec<GroupTag>,
+    entry: Entity<TagEntry>,
+    /// PTR tag name to the target photos with it. None when the PTR is off.
+    ptr: Option<Vec<(String, Vec<i64>)>>,
+    _sub: Subscription,
+}
 
-    let run = |lib: &Arc<Library>, items: Vec<(Vec<i64>, String)>, on_changed: &Rc<dyn Fn()>, weak: &std::rc::Weak<Box<dyn Fn()>>| {
-        for (pids, name) in items {
+impl EventEmitter<TagPopoverEvent> for TagPopover {}
+
+impl TagPopover {
+    pub fn new(lib: Arc<Library>, ids: Vec<i64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let entry = cx.new(|cx| TagEntry::new(lib.clone(), "Add a tag…", window, cx));
+        let sub = cx.subscribe(&entry, |this, _, ev: &TagEntryEvent, cx| {
+            let TagEntryEvent::Submit(names) = ev;
+            if let Err(e) = this.lib.add_tags_to_photos(&this.ids, names) {
+                log::warn!("add tags failed: {e}");
+            }
+            this.changed(cx);
+        });
+        let mut me = TagPopover { lib, ids, tags: Vec::new(), entry, ptr: None, _sub: sub };
+        me.reload();
+        me
+    }
+
+    fn reload(&mut self) {
+        self.tags = self.lib.tags_for_photos(&self.ids).unwrap_or_default();
+        self.ptr = crate::ptrjobs::lookup(&self.lib, &self.ids).map(|map| {
+            let mut by_tag: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
+            for (id, tags) in &map {
+                for t in tags {
+                    by_tag.entry(t.clone()).or_default().push(*id);
+                }
+            }
+            by_tag
+                .into_iter()
+                .filter(|(name, pids)| {
+                    let on = self.tags.iter().find(|g| &g.name == name).map(|g| g.count).unwrap_or(0);
+                    (on as usize) < pids.len()
+                })
+                .collect()
+        });
+    }
+
+    /// Add PTR tags as user tags.
+    fn add_ptr(&mut self, items: Vec<(String, Vec<i64>)>, cx: &mut Context<Self>) {
+        for (name, pids) in items {
             for id in pids {
-                let _ = lib.add_photo_tags(id, &[name.clone()], crate::model::TagSource::User);
+                let _ = self.lib.add_photo_tags(id, &[name.clone()], pichouse::model::TagSource::User);
             }
         }
-        on_changed();
-        if let Some(r) = weak.upgrade() {
-            (*r)();
-        }
-    };
-    {
-        let items: Vec<(Vec<i64>, String)> = by_tag.iter().map(|(k, v)| (v.clone(), k.clone())).collect();
-        let (lib, on_changed, weak) = (lib.clone(), on_changed.clone(), weak.clone());
-        all.connect_clicked(move |_| run(&lib, items.clone(), &on_changed, &weak));
+        self.changed(cx);
     }
-    for (name, pids) in by_tag {
-        let row = GtkBox::new(Orientation::Horizontal, 2);
-        let text = if n == 1 { name.clone() } else { format!("{name} ({}/{n})", pids.len()) };
-        let l = Label::new(Some(&text));
-        l.set_xalign(0.0);
-        l.set_hexpand(true);
-        l.set_wrap(true);
-        l.add_css_class("tag-ptr");
-        l.set_tooltip_text(Some("PTR tag (not added)"));
-        row.append(&l);
-        let b = Button::from_icon_name("list-add-symbolic");
-        b.set_has_frame(false);
-        b.add_css_class("tag-row-btn");
-        b.set_tooltip_text(Some("Add this PTR tag"));
-        let (lib, on_changed, weak) = (lib.clone(), on_changed.clone(), weak.clone());
-        b.connect_clicked(move |_| run(&lib, vec![(pids.clone(), name.clone())], &on_changed, &weak));
-        row.append(&b);
-        ptr_box.append(&row);
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.emit(TagPopoverEvent::Changed);
+        cx.notify();
+    }
+
+    fn remove(&mut self, name: &str, cx: &mut Context<Self>) {
+        let _ = self.lib.remove_tag_from_photos(&self.ids, name);
+        self.changed(cx);
+    }
+
+    fn confirm(&mut self, name: &str, cx: &mut Context<Self>) {
+        let _ = self.lib.confirm_tag_on_photos(&self.ids, name);
+        self.changed(cx);
+    }
+}
+
+/// Open the tag dialog for `ids`. The returned entity emits `Changed`
+/// after each change.
+pub fn show(lib: Arc<Library>, ids: Vec<i64>, window: &mut Window, cx: &mut App) -> Entity<TagPopover> {
+    let pop = cx.new(|cx| TagPopover::new(lib, ids, window, cx));
+    let entry = pop.read(cx).entry.clone();
+    let input = entry.read(cx).input.clone();
+    input.focus_handle(cx).focus(window, cx);
+    let view = pop.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title("Tags")
+            .w(px(360.0))
+            .child(view.clone())
+    });
+    pop
+}
+
+impl Render for TagPopover {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.ids.len();
+        let mut list = div().flex().flex_col().gap_1().max_h(px(300.0)).overflow_y_hidden();
+        if n > 1 {
+            list = list.child(
+                div().text_xs().text_color(rgb(0x888888)).child(format!("Tags of {n} photos")),
+            );
+        }
+        if self.tags.is_empty() {
+            list = list.child(div().text_sm().text_color(rgb(0x888888)).child("No tags yet."));
+        }
+        for (i, t) in self.tags.iter().enumerate() {
+            let label = if n > 1 { format!("{} ({}/{n})", t.name, t.count) } else { t.name.clone() };
+            let mut row = div().flex().flex_row().items_center().gap_1().text_sm();
+            row = row.child(div().flex_1().text_color(if t.ai_only { rgb(0x6a8fc0) } else { rgb(0xdddddd) }).child(label));
+            if t.ai_only {
+                let nm = t.name.clone();
+                row = row.child(
+                    div()
+                        .id(("confirm", i))
+                        .px_1()
+                        .cursor_pointer()
+                        .text_color(rgb(0x6a8fc0))
+                        .hover(|d| d.bg(rgb(0x2c2c33)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.confirm(&nm, cx)))
+                        .child("✓"),
+                );
+            }
+            let nm = t.name.clone();
+            row = row.child(
+                div()
+                    .id(("remove", i))
+                    .px_1()
+                    .cursor_pointer()
+                    .text_color(rgb(0x888888))
+                    .hover(|d| d.bg(rgb(0x2c2c33)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove(&nm, cx)))
+                    .child("×"),
+            );
+            list = list.child(row);
+        }
+        let mut out = div().flex().flex_col().gap_2().py_2().child(list).child(self.entry.clone());
+        if let Some(ptr) = &self.ptr {
+            let all = ptr.clone();
+            let mut sec = div().flex().flex_col().gap_1().max_h(px(200.0)).id("ptr-list").overflow_y_scroll();
+            let mut head = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().flex_1().child(format!("PTR tags ({})", ptr.len())));
+            if ptr.is_empty() {
+                head = head.child(div().text_xs().text_color(rgb(0x888888)).child("No PTR tags to add."));
+            } else {
+                head = head.child(
+                    div()
+                        .id("ptr-all")
+                        .px_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .hover(|d| d.bg(rgb(0x2c2c33)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.add_ptr(all.clone(), cx)))
+                        .child("Add all"),
+                );
+            }
+            for (i, (name, pids)) in ptr.iter().enumerate() {
+                let text = if n == 1 { name.clone() } else { format!("{name} ({}/{n})", pids.len()) };
+                let item = vec![(name.clone(), pids.clone())];
+                sec = sec.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .text_sm()
+                        .child(div().flex_1().text_color(rgb(0xb08a5a)).child(text))
+                        .child(
+                            div()
+                                .id(("ptr-add", i))
+                                .px_1()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgb(0x2c2c33)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.add_ptr(item.clone(), cx)))
+                                .child("+"),
+                        ),
+                );
+            }
+            out = out.child(head).child(sec);
+        }
+        out
     }
 }

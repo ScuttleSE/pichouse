@@ -1,6 +1,6 @@
-//! The "New folders" tree logic. It is shared with the GTK UI.
+//! The "New folders" tree logic.
 
-#[path = "../../ui/nftree.rs"]
+#[path = "nftree.rs"]
 #[allow(dead_code)]
 mod nftree_impl;
 

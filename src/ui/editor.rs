@@ -1,937 +1,123 @@
-//! Non-destructive edit panel, hosted as the "Edit" tab of the right-hand
-//! properties panel.
-//!
-//! The panel is built once and reused. `load(photo)` binds it to a photo: it
-//! reads the photo's [`PhotoEdit`] record, computes a histogram, and refreshes
-//! every control. Editing a control writes the record with
-//! [`Library::set_photo_edit`], invalidates the photo's thumbnails, and
-//! re-renders the viewer live. The original file on disk is never changed.
-//!
-//! Controls: flip H/V, straighten, brightness/contrast, per-channel color
-//! levels with a live draggable histogram and an auto-levels button, crop
-//! (numeric per-mille), a levels-preset chooser with save/delete/apply-to-
-//! folder, a "view original" toggle, revert, and export of a baked copy.
-//!
-//! Immich photos are supported: their full-resolution asset is downloaded for
-//! the histogram, auto-levels, and export; view-time edits apply to the preview.
+//! The non-destructive edit panel, hosted as the "Edit" tab of the properties
+//! panel. Every change writes the `photo_edits` row and sends
+//! `EditEvent::Changed`. The original file never changes.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
 
-use gtk4::glib;
-use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, CheckButton, DrawingArea, DropDown, Label, Orientation, Scale,
-    ScrolledWindow, SpinButton, StringList,
-};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::model::{LevelPreset, Levels, Photo, PhotoEdit};
 
-use crate::model::{Levels, LevelPreset, Photo, PhotoEdit};
+use crate::settings as s;
+use crate::Shared;
 
-use super::state::{show_error, AppState};
+/// Crop rectangle in per-mille: x, y, width, height. Width or height 0 means no crop.
+pub type CropPermille = (i32, i32, i32, i32);
 
-/// Per-channel widgets so auto-levels and presets can push values back.
-struct ChannelWidgets {
-    black: SpinButton,
-    white: SpinButton,
-    gamma: SpinButton,
-    area: DrawingArea,
+pub enum EditEvent {
+    /// The stored edit of this photo changed. The lead reloads the viewer image and the grid thumbnail.
+    Changed(i64),
+    /// Turn the viewer crop overlay on or off, with the start rectangle.
+    CropMode(bool, CropPermille),
+    /// Show the untouched original (true) or the edited image (false).
+    ShowOriginal(bool),
+    /// Export this photo.
+    Export(Photo),
 }
 
-/// Other controls that must reflect a newly loaded photo's edit record.
-struct Controls {
-    flip_h: CheckButton,
-    flip_v: CheckButton,
-    straighten: Scale,
-    brightness: Scale,
-    contrast: Scale,
-    crop_x: SpinButton,
-    crop_y: SpinButton,
-    crop_w: SpinButton,
-    crop_h: SpinButton,
-    view_original: CheckButton,
+const HIST_W: f32 = 256.0;
+const HIST_H: f32 = 60.0;
+const BARS: usize = 128;
+const CH_COLORS: [u32; 3] = [0xd94d4d, 0x4dcc4d, 0x6680e6];
+const CH_NAMES: [&str; 3] = ["Red", "Green", "Blue"];
+
+/// A level marker being dragged.
+#[derive(Clone, Copy)]
+struct Drag {
+    ch: usize,
+    marker: u8,
+    start_x: f32,
+    start_val: f32,
 }
 
-/// The Edit tab. Built once, rebound to a photo with [`EditPanel::load`].
+type Hist = [Vec<u32>; 3];
+
 pub struct EditPanel {
-    root: ScrolledWindow,
-    body: GtkBox,
-    empty: Label,
-    state: RefCell<Option<Rc<AppState>>>,
-    photo: RefCell<Option<Photo>>,
-    edit: RefCell<PhotoEdit>,
-    /// Guards callbacks while widgets are set programmatically.
-    loading: std::cell::Cell<bool>,
-    presets: RefCell<Vec<LevelPreset>>,
-    preset_drop: DropDown,
-    histogram: RefCell<[Vec<u32>; 3]>,
-    channels: RefCell<Vec<ChannelWidgets>>,
-    controls: RefCell<Option<Controls>>,
-    /// The interactive "crop by dragging" toggle, so `load` can reset it.
-    crop_btn: RefCell<Option<CheckButton>>,
-    /// Bumped on every `load` so a late async histogram for a previously shown
-    /// photo is discarded instead of overwriting the current one.
-    hist_generation: std::cell::Cell<u64>,
+    shared: Arc<Shared>,
+    photo: Option<Photo>,
+    edit: PhotoEdit,
+    presets: Vec<LevelPreset>,
+    selected_preset: Option<i64>,
+    hist: Option<Arc<Hist>>,
+    small: Option<Arc<image::RgbaImage>>,
+    hist_gen: u64,
+    debounce: u64,
+    committing: bool,
+    dirty: bool,
+    resync: bool,
+    crop_on: bool,
+    show_orig: bool,
+    drag: Option<Drag>,
+    sliders: Vec<Entity<SliderState>>,
+    crop_in: Vec<Entity<InputState>>,
+    lv_in: Vec<Entity<InputState>>,
+    _subs: Vec<Subscription>,
 }
 
-impl EditPanel {
-    /// Build the panel. `bind_state` must be called before use.
-    pub fn new() -> Rc<EditPanel> {
-        let root = ScrolledWindow::new();
-        root.set_hscrollbar_policy(gtk4::PolicyType::Never);
-        root.set_size_request(260, -1);
-        root.set_vexpand(true);
+impl EventEmitter<EditEvent> for EditPanel {}
 
-        let empty = Label::new(Some("Open a photo to edit it."));
-        empty.set_xalign(0.5);
-        empty.set_vexpand(true);
-        empty.add_css_class("dim-label");
-
-        let body = GtkBox::new(Orientation::Vertical, 10);
-        body.set_margin_top(10);
-        body.set_margin_bottom(10);
-        body.set_margin_start(10);
-        body.set_margin_end(10);
-
-        let preset_drop =
-            DropDown::new(Some(StringList::new(&["— presets —"])), gtk4::Expression::NONE);
-
-        let panel = Rc::new(EditPanel {
-            root: root.clone(),
-            body: body.clone(),
-            empty: empty.clone(),
-            state: RefCell::new(None),
-            photo: RefCell::new(None),
-            edit: RefCell::new(PhotoEdit::default()),
-            loading: std::cell::Cell::new(false),
-            presets: RefCell::new(Vec::new()),
-            preset_drop,
-            histogram: RefCell::new([vec![0; 256], vec![0; 256], vec![0; 256]]),
-            channels: RefCell::new(Vec::new()),
-            controls: RefCell::new(None),
-            crop_btn: RefCell::new(None),
-            hist_generation: std::cell::Cell::new(0),
-        });
-
-        panel.build_body();
-        // Show the empty hint until a photo is loaded.
-        root.set_child(Some(&empty));
-        panel
-    }
-
-    /// The panel root widget (added as a Notebook tab).
-    pub fn widget(&self) -> &ScrolledWindow {
-        &self.root
-    }
-
-    /// Give the panel access to shared state.
-    pub fn bind_state(self: &Rc<Self>, state: Rc<AppState>) {
-        *self.state.borrow_mut() = Some(state);
-    }
-
-    fn state(&self) -> Option<Rc<AppState>> {
-        self.state.borrow().clone()
-    }
-
-    /// Bind the panel to `photo`, reading its edit record and refreshing every
-    /// control. Pass `None` to clear the panel (show the empty hint).
-    ///
-    /// Re-binding the *same* photo is a no-op. This matters because the viewer's
-    /// `show()` refreshes the properties panel (and thus this editor) on every
-    /// render, and this method resets the viewer's "view original" flag; without
-    /// the guard, re-showing the same photo would loop (`viewer.show →
-    /// properties.show → editor.load → viewer.set_show_original → viewer.show →
-    /// …`) and also needlessly re-decode the image for the histogram.
-    pub fn load(self: &Rc<Self>, photo: Option<Photo>) {
-        let Some(state) = self.state() else { return };
-
-        // Skip if this is the same photo already bound (id, or path for Immich
-        // photos whose id is 0).
-        {
-            let cur = self.photo.borrow();
-            match (&*cur, &photo) {
-                (Some(a), Some(b)) if a.id == b.id && a.path == b.path => return,
-                (None, None) => return,
-                _ => {}
-            }
-        }
-
-        // Leaving crop mode on across photos would be confusing; reset it.
-        if let Some(b) = self.crop_btn.borrow().as_ref() {
-            if b.is_active() {
-                b.set_active(false);
-            }
-        }
-        match photo {
-            None => {
-                *self.photo.borrow_mut() = None;
-                self.root.set_child(Some(&self.empty));
-            }
-            Some(p) => {
-                let edit = state.lib.photo_edit(p.id).unwrap_or(PhotoEdit {
-                    photo_id: p.id,
-                    ..Default::default()
-                });
-                *self.edit.borrow_mut() = edit;
-                // Clear the histogram and show the panel immediately. Computing
-                // the histogram reads and decodes the full image, which is slow
-                // on a big file or a busy disk — doing it on the main thread here
-                // froze the UI on every photo open during a scan. Compute it on a
-                // background thread and fill it in when ready.
-                *self.histogram.borrow_mut() = [vec![0; 256], vec![0; 256], vec![0; 256]];
-                *self.photo.borrow_mut() = Some(p.clone());
-                self.root.set_child(Some(&self.body));
-                state.viewer().set_show_original(false);
-                self.refresh_presets(None);
-                self.refresh_all();
-                self.load_histogram_async(&state, &p);
-            }
-        }
-    }
-
-    /// The id of the photo currently bound, or 0.
-    fn photo_id(&self) -> i64 {
-        self.photo.borrow().as_ref().map(|p| p.id).unwrap_or(0)
-    }
-
-    /// Compute the histogram off the main thread and apply it when ready.
-    ///
-    /// The image load/decode is slow (a big file, or a disk busy with a scan);
-    /// running it here instead of in `load` keeps opening a photo instant. A
-    /// generation guard discards a result that arrives after the user moved to a
-    /// different photo.
-    fn load_histogram_async(self: &Rc<Self>, state: &Rc<AppState>, photo: &Photo) {
-        let generation = self.hist_generation.get().wrapping_add(1);
-        self.hist_generation.set(generation);
-
-        // Resolve the source on the main thread (owns the non-Send AppState).
-        let source = if let Some((server_id, asset_id)) = parse_immich(&photo.path) {
-            match state.lib.immich_server(server_id) {
-                Ok(Some(s)) => HistSource::Immich(s.base_url, s.api_key, asset_id),
-                _ => return,
-            }
-        } else {
-            HistSource::Local(photo.path.clone())
-        };
-
-        let (tx, rx) = glib::MainContext::channel::<[Vec<u32>; 3]>(glib::Priority::DEFAULT);
-        std::thread::spawn(move || {
-            if let Some(hist) = histogram_from_source(&source) {
-                let _ = tx.send(hist);
-            }
-        });
-
-        let this = self.clone();
-        rx.attach(None, move |hist| {
-            // Ignore a late result for a photo the user already navigated away
-            // from.
-            if this.hist_generation.get() == generation {
-                *this.histogram.borrow_mut() = hist;
-                // Redraw the per-channel histogram areas.
-                for cw in this.channels.borrow().iter() {
-                    cw.area.queue_draw();
-                }
-            }
-            glib::ControlFlow::Break
-        });
-    }
-
-    // --- body construction (once) ---
-
-    fn build_body(self: &Rc<Self>) {
-        let head = Label::new(Some("Edit"));
-        head.set_xalign(0.0);
-        head.add_css_class("title-4");
-        self.body.append(&head);
-
-        self.build_flip();
-        self.build_scales();
-        self.build_crop();
-        self.build_levels();
-        self.build_presets();
-        self.build_actions();
-    }
-
-    fn build_flip(self: &Rc<Self>) {
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        let flip_h = CheckButton::with_label("Flip H");
-        let flip_v = CheckButton::with_label("Flip V");
-        row.append(&flip_h);
-        row.append(&flip_v);
-        self.body.append(&row);
-
-        {
-            let this = self.clone();
-            let w = flip_h.clone();
-            flip_h.connect_toggled(move |_| {
-                if this.loading.get() {
-                    return;
-                }
-                this.edit.borrow_mut().flip_h = w.is_active();
-                this.commit();
-            });
-        }
-        {
-            let this = self.clone();
-            let w = flip_v.clone();
-            flip_v.connect_toggled(move |_| {
-                if this.loading.get() {
-                    return;
-                }
-                this.edit.borrow_mut().flip_v = w.is_active();
-                this.commit();
-            });
-        }
-        self.stash_flip(flip_h, flip_v);
-    }
-
-    fn build_scales(self: &Rc<Self>) {
-        let straighten = labeled_scale(&self.body, "Straighten (°)", -15.0, 15.0, 0.1);
-        {
-            let this = self.clone();
-            let s = straighten.clone();
-            straighten.connect_value_changed(move |_| {
-                if this.loading.get() {
-                    return;
-                }
-                this.edit.borrow_mut().straighten_mdeg = (s.value() * 1000.0).round() as i32;
-                this.commit();
-            });
-        }
-        let brightness = labeled_scale(&self.body, "Brightness", -100.0, 100.0, 1.0);
-        {
-            let this = self.clone();
-            let s = brightness.clone();
-            brightness.connect_value_changed(move |_| {
-                if this.loading.get() {
-                    return;
-                }
-                this.edit.borrow_mut().brightness = s.value().round() as i32;
-                this.commit();
-            });
-        }
-        let contrast = labeled_scale(&self.body, "Contrast", -100.0, 100.0, 1.0);
-        {
-            let this = self.clone();
-            let s = contrast.clone();
-            contrast.connect_value_changed(move |_| {
-                if this.loading.get() {
-                    return;
-                }
-                this.edit.borrow_mut().contrast = s.value().round() as i32;
-                this.commit();
-            });
-        }
-        self.stash_scales(straighten, brightness, contrast);
-    }
-
-    fn build_crop(self: &Rc<Self>) {
-        let label = Label::new(Some("Crop (per-mille; width/height 0 = no crop)"));
-        label.set_xalign(0.0);
-        self.body.append(&label);
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        let mk = |name: &str| {
-            let l = Label::new(Some(name));
-            let sb = SpinButton::with_range(0.0, 1000.0, 10.0);
-            row.append(&l);
-            row.append(&sb);
-            sb
-        };
-        let cx = mk("x");
-        let cy = mk("y");
-        let cw = mk("w");
-        let ch = mk("h");
-        self.body.append(&row);
-
-        for (kind, sb) in [
-            (0, cx.clone()),
-            (1, cy.clone()),
-            (2, cw.clone()),
-            (3, ch.clone()),
-        ] {
-            let this = self.clone();
-            sb.connect_value_changed(move |s| {
-                if this.loading.get() {
-                    return;
-                }
-                let v = s.value().round() as i32;
-                {
-                    let mut e = this.edit.borrow_mut();
-                    match kind {
-                        0 => e.crop_x = v,
-                        1 => e.crop_y = v,
-                        2 => e.crop_w = v,
-                        _ => e.crop_h = v,
-                    }
-                }
-                this.commit();
-            });
-        }
-        self.stash_crop(cx.clone(), cy.clone(), cw.clone(), ch.clone());
-
-        // Interactive drag-to-crop toggle. When on, the viewer shows the image
-        // uncropped with a draggable rectangle overlay; finishing a drag writes
-        // the crop back into the spin buttons (and commits).
-        let crop_btn = CheckButton::with_label("Crop by dragging on the image");
-        self.body.append(&crop_btn);
-        *self.crop_btn.borrow_mut() = Some(crop_btn.clone());
-        let this = self.clone();
-        crop_btn.connect_toggled(move |b| {
-            let Some(state) = this.state() else { return };
-            let on = b.is_active();
-            if on {
-                // Register the callback that receives the new per-mille crop.
-                let this2 = this.clone();
-                state.viewer().set_crop_callback(move |(x, y, w, h)| {
-                    {
-                        let mut e = this2.edit.borrow_mut();
-                        e.crop_x = x;
-                        e.crop_y = y;
-                        e.crop_w = w;
-                        e.crop_h = h;
-                    }
-                    // Reflect in the spin buttons without retriggering commit.
-                    this2.loading.set(true);
-                    if let Some(c) = this2.controls.borrow().as_ref() {
-                        c.crop_x.set_value(x as f64);
-                        c.crop_y.set_value(y as f64);
-                        c.crop_w.set_value(w as f64);
-                        c.crop_h.set_value(h as f64);
-                    }
-                    this2.loading.set(false);
-                    this2.commit();
-                });
-            }
-            let e = this.edit.borrow();
-            let initial = (e.crop_x, e.crop_y, e.crop_w, e.crop_h);
-            drop(e);
-            state.viewer().set_crop_mode(on, initial);
-        });
-    }
-
-    fn build_levels(self: &Rc<Self>) {
-        let head = Label::new(Some("Color levels — drag the markers under each histogram"));
-        head.set_xalign(0.0);
-        head.add_css_class("heading");
-        self.body.append(&head);
-
-        for ch in 0..3usize {
-            let name = ["Red", "Green", "Blue"][ch];
-            let lbl = Label::new(Some(name));
-            lbl.set_xalign(0.0);
-            self.body.append(&lbl);
-
-            let area = DrawingArea::new();
-            area.set_content_height(80);
-            area.set_hexpand(true);
-            self.attach_histogram_draw(&area, ch);
-            self.attach_marker_drag(&area, ch);
-            self.body.append(&area);
-
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            row.append(&Label::new(Some("blk")));
-            let black = SpinButton::with_range(0.0, 255.0, 1.0);
-            row.append(&black);
-            row.append(&Label::new(Some("wht")));
-            let white = SpinButton::with_range(0.0, 255.0, 1.0);
-            row.append(&white);
-            row.append(&Label::new(Some("γ×1000")));
-            let gamma = SpinButton::with_range(10.0, 5000.0, 10.0);
-            row.append(&gamma);
-            self.body.append(&row);
-
-            for (kind, sb) in [(0, black.clone()), (1, white.clone()), (2, gamma.clone())] {
-                let this = self.clone();
-                sb.connect_value_changed(move |s| {
-                    if this.loading.get() {
-                        return;
-                    }
-                    let v = s.value().round() as i32;
-                    set_channel_val(&mut this.edit.borrow_mut().levels, ch, kind, v);
-                    this.commit();
-                    if let Some(cw) = this.channels.borrow().get(ch) {
-                        cw.area.queue_draw();
-                    }
-                });
-            }
-
-            self.channels.borrow_mut().push(ChannelWidgets {
-                black,
-                white,
-                gamma,
-                area,
-            });
-        }
-
-        let auto = Button::with_label("Auto levels (from histogram)");
-        {
-            let this = self.clone();
-            auto.connect_clicked(move |_| this.auto_levels());
-        }
-        self.body.append(&auto);
-    }
-
-    fn build_presets(self: &Rc<Self>) {
-        let head = Label::new(Some("Levels presets"));
-        head.set_xalign(0.0);
-        head.add_css_class("heading");
-        self.body.append(&head);
-        self.body.append(&self.preset_drop);
-        {
-            let this = self.clone();
-            self.preset_drop.connect_selected_notify(move |d| {
-                if this.loading.get() {
-                    return;
-                }
-                let sel = d.selected();
-                if sel == 0 {
-                    return;
-                }
-                let levels = this.presets.borrow().get(sel as usize - 1).map(|p| p.levels);
-                if let Some(levels) = levels {
-                    this.edit.borrow_mut().levels = levels;
-                    this.commit();
-                    this.refresh_channels();
-                }
-            });
-        }
-
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        let save = Button::with_label("Save…");
-        {
-            let this = self.clone();
-            save.connect_clicked(move |_| this.save_preset());
-        }
-        let delete = Button::with_label("Delete");
-        {
-            let this = self.clone();
-            delete.connect_clicked(move |_| this.delete_preset());
-        }
-        let apply = Button::with_label("Apply to folder");
-        {
-            let this = self.clone();
-            apply.connect_clicked(move |_| this.apply_to_folder());
-        }
-        row.append(&save);
-        row.append(&delete);
-        row.append(&apply);
-        self.body.append(&row);
-    }
-
-    fn build_actions(self: &Rc<Self>) {
-        let view_original = CheckButton::with_label("View original");
-        {
-            let this = self.clone();
-            let w = view_original.clone();
-            view_original.connect_toggled(move |_| {
-                if let Some(s) = this.state() {
-                    s.viewer().set_show_original(w.is_active());
-                }
-            });
-        }
-        self.body.append(&view_original);
-
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        let revert = Button::with_label("Revert all");
-        revert.add_css_class("destructive-action");
-        {
-            let this = self.clone();
-            revert.connect_clicked(move |_| {
-                let id = this.photo_id();
-                *this.edit.borrow_mut() = PhotoEdit {
-                    photo_id: id,
-                    ..Default::default()
-                };
-                this.commit();
-                this.refresh_all();
-            });
-        }
-        let export = Button::with_label("Export copy…");
-        {
-            let this = self.clone();
-            export.connect_clicked(move |_| this.export_copy());
-        }
-        row.append(&revert);
-        row.append(&export);
-        self.body.append(&row);
-
-        self.stash_view_original(view_original);
-    }
-
-    // --- refresh (on load / auto / preset) ---
-
-    fn refresh_all(self: &Rc<Self>) {
-        self.loading.set(true);
-        let e = self.edit.borrow().clone();
-        if let Some(c) = self.controls.borrow().as_ref() {
-            c.flip_h.set_active(e.flip_h);
-            c.flip_v.set_active(e.flip_v);
-            c.straighten.set_value(e.straighten_mdeg as f64 / 1000.0);
-            c.brightness.set_value(e.brightness as f64);
-            c.contrast.set_value(e.contrast as f64);
-            c.crop_x.set_value(e.crop_x as f64);
-            c.crop_y.set_value(e.crop_y as f64);
-            c.crop_w.set_value(e.crop_w as f64);
-            c.crop_h.set_value(e.crop_h as f64);
-            c.view_original.set_active(false);
-        }
-        self.loading.set(false);
-        self.refresh_channels();
-    }
-
-    /// Push levels values into the channel spin buttons and redraw histograms.
-    fn refresh_channels(self: &Rc<Self>) {
-        self.loading.set(true);
-        let lv = self.edit.borrow().levels;
-        for (ch, cw) in self.channels.borrow().iter().enumerate() {
-            let (b, w, g) = channel_vals(&lv, ch);
-            cw.black.set_value(b as f64);
-            cw.white.set_value(w as f64);
-            cw.gamma.set_value(g as f64);
-            cw.area.queue_draw();
-        }
-        self.loading.set(false);
-    }
-
-    // --- persistence ---
-
-    /// Persist the current edit, invalidate thumbnails, refresh viewer + grid.
-    fn commit(self: &Rc<Self>) {
-        let Some(state) = self.state() else { return };
-        let mut edit = self.edit.borrow().clone();
-        match state.lib.set_photo_edit(&edit) {
-            Ok(rev) => edit.edit_rev = rev,
-            Err(e) => {
-                show_error(&state, &e.to_string());
-                return;
-            }
-        }
-        let hash = self.photo.borrow().as_ref().map(|p| p.hash.clone());
-        *self.edit.borrow_mut() = edit;
-        if let Some(h) = hash {
-            if !h.is_empty() {
-                let _ = state.gen.invalidate(&h);
-            }
-        }
-        state.viewer().reload_current();
-        state.grid().reload_from_source();
-    }
-
-    // --- levels helpers ---
-
-    fn attach_histogram_draw(self: &Rc<Self>, area: &DrawingArea, ch: usize) {
-        let this = self.clone();
-        area.set_draw_func(move |_area, cr, w, h| {
-            let w = w as f64;
-            let h = h as f64;
-            let strip = 12.0;
-            let hist_h = (h - strip).max(1.0);
-
-            cr.set_source_rgb(0.12, 0.12, 0.12);
-            let _ = cr.paint();
-
-            let hist = &this.histogram.borrow()[ch];
-            let max = hist.iter().copied().max().unwrap_or(1).max(1) as f64;
-            let max_log = (1.0 + max).ln();
-            let col = [(0.85, 0.3, 0.3), (0.3, 0.8, 0.3), (0.4, 0.5, 0.9)][ch];
-            cr.set_source_rgb(col.0, col.1, col.2);
-            for (i, &count) in hist.iter().enumerate() {
-                let x = i as f64 / 255.0 * w;
-                let bar = (1.0 + count as f64).ln() / max_log * hist_h;
-                cr.rectangle(x, hist_h - bar, (w / 256.0).max(1.0), bar);
-            }
-            let _ = cr.fill();
-
-            let lv = this.edit.borrow().levels;
-            let (black, white, gamma_m) = channel_vals(&lv, ch);
-            let bx = black as f64 / 255.0 * w;
-            let wx = white as f64 / 255.0 * w;
-            let gamma = (gamma_m.max(1) as f64) / 1000.0;
-            let gx = bx + (wx - bx) * 0.5f64.powf(gamma);
-            let y0 = hist_h;
-
-            cr.set_source_rgb(0.0, 0.0, 0.0);
-            draw_triangle(cr, bx, y0, strip);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.set_line_width(1.0);
-            draw_triangle_outline(cr, bx, y0, strip);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            draw_triangle(cr, wx, y0, strip);
-            cr.set_source_rgb(0.0, 0.0, 0.0);
-            draw_triangle_outline(cr, wx, y0, strip);
-            cr.set_source_rgb(0.6, 0.6, 0.6);
-            draw_triangle(cr, gx, y0, strip);
-            cr.set_source_rgb(0.0, 0.0, 0.0);
-            draw_triangle_outline(cr, gx, y0, strip);
-        });
-    }
-
-    fn attach_marker_drag(self: &Rc<Self>, area: &DrawingArea, ch: usize) {
-        let active = Rc::new(std::cell::Cell::new(-1i32));
-        let drag = gtk4::GestureDrag::new();
-        {
-            let this = self.clone();
-            let active = active.clone();
-            let area_w = area.clone();
-            drag.connect_drag_begin(move |_g, sx, _sy| {
-                let w = area_w.width().max(1) as f64;
-                let val = (sx / w * 255.0).clamp(0.0, 255.0);
-                let lv = this.edit.borrow().levels;
-                let (black, white, gamma_m) = channel_vals(&lv, ch);
-                let gamma = (gamma_m.max(1) as f64) / 1000.0;
-                let gx = black as f64 + (white as f64 - black as f64) * 0.5f64.powf(gamma);
-                let db = (val - black as f64).abs();
-                let dw = (val - white as f64).abs();
-                let dg = (val - gx).abs();
-                let pick = if db <= dw && db <= dg {
-                    0
-                } else if dw <= dg {
-                    1
-                } else {
-                    2
-                };
-                active.set(pick);
-                this.apply_marker(ch, pick, val);
-            });
-        }
-        {
-            let this = self.clone();
-            let active = active.clone();
-            let area_w = area.clone();
-            drag.connect_drag_update(move |g, ox, _oy| {
-                let pick = active.get();
-                if pick < 0 {
-                    return;
-                }
-                let w = area_w.width().max(1) as f64;
-                let start = g.start_point().map(|(x, _)| x).unwrap_or(0.0);
-                let val = ((start + ox) / w * 255.0).clamp(0.0, 255.0);
-                this.apply_marker(ch, pick, val);
-            });
-        }
-        {
-            let active = active.clone();
-            drag.connect_drag_end(move |_g, _ox, _oy| active.set(-1));
-        }
-        area.add_controller(drag);
-    }
-
-    fn apply_marker(self: &Rc<Self>, ch: usize, marker: i32, val: f64) {
-        if self.photo_id() == 0 {
-            return;
-        }
-        {
-            let mut edit = self.edit.borrow_mut();
-            let lv = &mut edit.levels;
-            let (black, white, _g) = channel_vals(lv, ch);
-            match marker {
-                0 => set_channel_val(lv, ch, 0, (val.round() as i32).min(white - 1).max(0)),
-                1 => set_channel_val(lv, ch, 1, (val.round() as i32).max(black + 1).min(255)),
-                2 => {
-                    let span = (white - black).max(1) as f64;
-                    let t = ((val - black as f64) / span).clamp(0.01, 0.99);
-                    let gamma = (0.5f64.ln() / t.ln()).clamp(0.01, 5.0);
-                    set_channel_val(lv, ch, 2, (gamma * 1000.0).round() as i32);
-                }
-                _ => {}
-            }
-        }
-        self.commit();
-        self.refresh_channels();
-    }
-
-    fn auto_levels(self: &Rc<Self>) {
-        let Some(state) = self.state() else { return };
-        let Some(photo) = self.photo.borrow().clone() else {
-            return;
-        };
-        let img = match load_image_for_edit(&state, &photo) {
-            Some(i) => i,
-            None => {
-                show_error(&state, "Could not read the image for auto levels.");
-                return;
-            }
-        };
-        let small = if img.width().max(img.height()) > 1024 {
-            image::imageops::thumbnail(&img, 1024, 1024)
-        } else {
-            img
-        };
-        let levels = crate::edit::auto_levels(&small, 0.005);
-        self.edit.borrow_mut().levels = levels;
-        self.commit();
-        self.refresh_channels();
-    }
-
-    // --- presets ---
-
-    fn refresh_presets(self: &Rc<Self>, select_name: Option<&str>) {
-        let Some(state) = self.state() else { return };
-        let presets = state.lib.level_presets().unwrap_or_default();
-        let names: Vec<String> = std::iter::once("— presets —".to_string())
-            .chain(presets.iter().map(|p| p.name.clone()))
-            .collect();
-        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        self.loading.set(true);
-        self.preset_drop.set_model(Some(&StringList::new(&refs)));
-        if let Some(n) = select_name {
-            if let Some(pos) = presets.iter().position(|p| p.name == n) {
-                self.preset_drop.set_selected(pos as u32 + 1);
-            }
-        }
-        self.loading.set(false);
-        *self.presets.borrow_mut() = presets;
-    }
-
-    fn save_preset(self: &Rc<Self>) {
-        let Some(state) = self.state() else { return };
-        let levels = self.edit.borrow().levels;
-        let this = self.clone();
-        super::dialogs::prompt_text(
-            &state,
-            None,
-            "Save levels preset",
-            "Preset name",
-            "",
-            move |name| {
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    return;
-                }
-                if let Some(state) = this.state() {
-                    if let Err(e) = state.lib.save_level_preset(&name, &levels) {
-                        show_error(&state, &e.to_string());
-                        return;
-                    }
-                }
-                this.refresh_presets(Some(&name));
-            },
-        );
-    }
-
-    fn delete_preset(self: &Rc<Self>) {
-        let Some(state) = self.state() else { return };
-        let sel = self.preset_drop.selected();
-        if sel == 0 {
-            return;
-        }
-        let id = self.presets.borrow().get(sel as usize - 1).map(|p| p.id);
-        if let Some(id) = id {
-            if let Err(e) = state.lib.delete_level_preset(id) {
-                show_error(&state, &e.to_string());
-                return;
-            }
-            self.refresh_presets(None);
-        }
-    }
-
-    fn apply_to_folder(self: &Rc<Self>) {
-        let Some(state) = self.state() else { return };
-        let Some(photo) = self.photo.borrow().clone() else {
-            return;
-        };
-        let levels = self.edit.borrow().levels;
-        match state.lib.apply_levels_to_folder(photo.folder_id, &levels) {
-            Ok(touched) => {
-                for (_, hash) in &touched {
-                    if !hash.is_empty() {
-                        let _ = state.gen.invalidate(hash);
-                    }
-                }
-                state.viewer().reload_current();
-                state.grid().reload_from_source();
-            }
-            Err(e) => show_error(&state, &e.to_string()),
-        }
-    }
-
-    fn export_copy(self: &Rc<Self>) {
-        let Some(state) = self.state() else { return };
-        let Some(photo) = self.photo.borrow().clone() else {
-            return;
-        };
-        let edit = self.edit.borrow().clone();
-        super::export::export_photos(&state, vec![(photo, edit)]);
-    }
-
-    // --- widget stashing (fill Controls once) ---
-
-    fn stash_flip(self: &Rc<Self>, flip_h: CheckButton, flip_v: CheckButton) {
-        self.with_controls(|c| {
-            c.flip_h = flip_h;
-            c.flip_v = flip_v;
-        });
-    }
-    fn stash_scales(self: &Rc<Self>, straighten: Scale, brightness: Scale, contrast: Scale) {
-        self.with_controls(|c| {
-            c.straighten = straighten;
-            c.brightness = brightness;
-            c.contrast = contrast;
-        });
-    }
-    fn stash_crop(self: &Rc<Self>, x: SpinButton, y: SpinButton, w: SpinButton, h: SpinButton) {
-        self.with_controls(|c| {
-            c.crop_x = x;
-            c.crop_y = y;
-            c.crop_w = w;
-            c.crop_h = h;
-        });
-    }
-    fn stash_view_original(self: &Rc<Self>, v: CheckButton) {
-        self.with_controls(|c| c.view_original = v);
-    }
-
-    /// Ensure a `Controls` exists, then mutate it. Placeholder widgets fill any
-    /// not-yet-stashed fields; every field is stashed during `build_body`.
-    fn with_controls(self: &Rc<Self>, f: impl FnOnce(&mut Controls)) {
-        let mut slot = self.controls.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(Controls {
-                flip_h: CheckButton::new(),
-                flip_v: CheckButton::new(),
-                straighten: Scale::with_range(Orientation::Horizontal, -15.0, 15.0, 0.1),
-                brightness: Scale::with_range(Orientation::Horizontal, -100.0, 100.0, 1.0),
-                contrast: Scale::with_range(Orientation::Horizontal, -100.0, 100.0, 1.0),
-                crop_x: SpinButton::with_range(0.0, 1000.0, 10.0),
-                crop_y: SpinButton::with_range(0.0, 1000.0, 10.0),
-                crop_w: SpinButton::with_range(0.0, 1000.0, 10.0),
-                crop_h: SpinButton::with_range(0.0, 1000.0, 10.0),
-                view_original: CheckButton::new(),
-            });
-        }
-        f(slot.as_mut().unwrap());
-    }
+enum Source {
+    Local(String),
+    Immich(String, String, String),
 }
 
-/// A titled horizontal slider appended to `parent`; returns it for wiring.
-fn labeled_scale(parent: &GtkBox, title: &str, min: f64, max: f64, step: f64) -> Scale {
-    let row = GtkBox::new(Orientation::Vertical, 2);
-    let label = Label::new(Some(title));
-    label.set_xalign(0.0);
-    let scale = Scale::with_range(Orientation::Horizontal, min, max, step);
-    scale.set_hexpand(true);
-    scale.set_draw_value(true);
-    row.append(&label);
-    row.append(&scale);
-    parent.append(&row);
-    scale
+fn parse_immich(path: &str) -> Option<(i64, String)> {
+    let rest = path.strip_prefix("immich://")?;
+    let (sid, asset) = rest.split_once('/')?;
+    let sid: i64 = sid.parse().ok()?;
+    if asset.is_empty() {
+        return None;
+    }
+    Some((sid, asset.to_string()))
 }
 
-fn draw_triangle(cr: &gtk4::cairo::Context, x: f64, y0: f64, h: f64) {
-    let half = h * 0.5;
-    cr.move_to(x, y0);
-    cr.line_to(x - half, y0 + h);
-    cr.line_to(x + half, y0 + h);
-    cr.close_path();
-    let _ = cr.fill();
+/// Load the full image and shrink it to at most 1024 px.
+fn load_small(source: &Source) -> Option<image::RgbaImage> {
+    let img = match source {
+        Source::Local(path) => image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?
+            .to_rgba8(),
+        Source::Immich(base, key, asset) => {
+            let client = pichouse::immich::Client::new(base, key);
+            let bytes = client.asset_original(asset).ok()?;
+            image::load_from_memory(&bytes).ok()?.to_rgba8()
+        }
+    };
+    Some(if img.width().max(img.height()) > 1024 {
+        image::imageops::thumbnail(&img, 1024, 1024)
+    } else {
+        img
+    })
 }
 
-fn draw_triangle_outline(cr: &gtk4::cairo::Context, x: f64, y0: f64, h: f64) {
-    let half = h * 0.5;
-    cr.move_to(x, y0);
-    cr.line_to(x - half, y0 + h);
-    cr.line_to(x + half, y0 + h);
-    cr.close_path();
-    let _ = cr.stroke();
+fn histogram(img: &image::RgbaImage) -> Hist {
+    let mut h = [vec![0u32; 256], vec![0u32; 256], vec![0u32; 256]];
+    for px in img.pixels() {
+        h[0][px.0[0] as usize] += 1;
+        h[1][px.0[1] as usize] += 1;
+        h[2][px.0[2] as usize] += 1;
+    }
+    h
 }
 
 fn channel_vals(l: &Levels, ch: usize) -> (i32, i32, i32) {
@@ -942,7 +128,7 @@ fn channel_vals(l: &Levels, ch: usize) -> (i32, i32, i32) {
     }
 }
 
-fn set_channel_val(l: &mut Levels, ch: usize, kind: i32, v: i32) {
+fn set_channel_val(l: &mut Levels, ch: usize, kind: usize, v: i32) {
     match (ch, kind) {
         (0, 0) => l.r_black = v,
         (0, 1) => l.r_white = v,
@@ -957,71 +143,667 @@ fn set_channel_val(l: &mut Levels, ch: usize, kind: i32, v: i32) {
     }
 }
 
-/// A histogram image source, resolved on the main thread so the worker thread
-/// needs no access to the non-`Send` `AppState`.
-enum HistSource {
-    /// A local file at this path.
-    Local(String),
-    /// An Immich asset: server base URL, API key, asset id.
-    Immich(String, String, String),
+/// The 0..255 position of the gamma marker.
+fn gamma_pos(black: i32, white: i32, gamma_m: i32) -> f32 {
+    let gamma = gamma_m.max(1) as f32 / 1000.0;
+    black as f32 + (white - black) as f32 * 0.5f32.powf(gamma)
 }
 
-/// Compute a per-channel 256-bin histogram at a working resolution from a
-/// resolved source. Runs on a background thread.
-fn histogram_from_source(source: &HistSource) -> Option<[Vec<u32>; 3]> {
-    let img = match source {
-        HistSource::Local(path) => image::ImageReader::open(path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .decode()
-            .ok()?
-            .to_rgba8(),
-        HistSource::Immich(base_url, api_key, asset_id) => {
-            let client = crate::immich::Client::new(base_url, api_key);
-            let bytes = client.asset_original(asset_id).ok()?;
-            image::load_from_memory(&bytes).ok()?.to_rgba8()
+impl EditPanel {
+    pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subs = Vec::new();
+        let ranges = [(-15.0, 15.0, 0.1), (-100.0, 100.0, 1.0), (-100.0, 100.0, 1.0)];
+        let mut sliders = Vec::new();
+        for (kind, (lo, hi, step)) in ranges.into_iter().enumerate() {
+            let st = cx.new(|_| SliderState::new().min(lo).max(hi).step(step).default_value(0.0));
+            subs.push(cx.subscribe_in(&st, window, move |this, _, e: &SliderEvent, _w, cx| match e {
+                SliderEvent::Change(v) => this.slider_changed(kind, v.start(), false, cx),
+                SliderEvent::Release(v) => this.slider_changed(kind, v.start(), true, cx),
+            }));
+            sliders.push(st);
         }
-    };
-    let mut hist = [vec![0u32; 256], vec![0u32; 256], vec![0u32; 256]];
-    let small = if img.width().max(img.height()) > 1024 {
-        image::imageops::thumbnail(&img, 1024, 1024)
-    } else {
-        img
-    };
-    for px in small.pixels() {
-        hist[0][px.0[0] as usize] += 1;
-        hist[1][px.0[1] as usize] += 1;
-        hist[2][px.0[2] as usize] += 1;
+        let mut crop_in = Vec::new();
+        let mut lv_in = Vec::new();
+        for i in 0..13usize {
+            let inp = cx.new(|cx| InputState::new(window, cx).default_value("0"));
+            subs.push(cx.subscribe_in(&inp, window, move |this, _, e: &InputEvent, _w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.input_changed(i, cx);
+                }
+            }));
+            if i < 4 {
+                crop_in.push(inp);
+            } else {
+                lv_in.push(inp);
+            }
+        }
+        EditPanel {
+            shared,
+            photo: None,
+            edit: PhotoEdit::default(),
+            presets: Vec::new(),
+            selected_preset: None,
+            hist: None,
+            small: None,
+            hist_gen: 0,
+            debounce: 0,
+            committing: false,
+            dirty: false,
+            resync: false,
+            crop_on: false,
+            show_orig: false,
+            drag: None,
+            sliders,
+            crop_in,
+            lv_in,
+            _subs: subs,
+        }
     }
-    Some(hist)
+
+    /// Bind the panel to a photo. The same photo again does nothing.
+    pub fn set_photo(&mut self, photo: Option<Photo>, _window: &mut Window, cx: &mut Context<Self>) {
+        match (&self.photo, &photo) {
+            (Some(a), Some(b)) if a.id == b.id && a.path == b.path => return,
+            (None, None) => return,
+            _ => {}
+        }
+        if self.crop_on {
+            self.crop_on = false;
+            cx.emit(EditEvent::CropMode(false, (0, 0, 0, 0)));
+        }
+        if self.show_orig {
+            self.show_orig = false;
+            cx.emit(EditEvent::ShowOriginal(false));
+        }
+        self.debounce += 1;
+        self.hist = None;
+        self.small = None;
+        self.drag = None;
+        self.selected_preset = None;
+        self.hist_gen += 1;
+        if let Some(p) = &photo {
+            self.edit = self.shared.lib.photo_edit(p.id).unwrap_or(PhotoEdit {
+                photo_id: p.id,
+                ..Default::default()
+            });
+            self.presets = self.shared.lib.level_presets().unwrap_or_default();
+        }
+        self.photo = photo;
+        self.resync = true;
+        self.start_load(cx);
+        cx.notify();
+    }
+
+    /// The viewer overlay calls this after a crop drag.
+    pub fn set_crop(&mut self, crop: CropPermille, cx: &mut Context<Self>) {
+        self.edit.crop_x = crop.0;
+        self.edit.crop_y = crop.1;
+        self.edit.crop_w = crop.2;
+        self.edit.crop_h = crop.3;
+        self.resync = true;
+        self.commit(cx);
+        cx.notify();
+    }
+
+    fn source(&self) -> Option<Source> {
+        let photo = self.photo.as_ref()?;
+        if let Some((sid, asset)) = parse_immich(&photo.path) {
+            let srv = self.shared.lib.immich_server(sid).ok()??;
+            Some(Source::Immich(srv.base_url, srv.api_key, asset))
+        } else {
+            Some(Source::Local(photo.path.clone()))
+        }
+    }
+
+    fn start_load(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.source() else { return };
+        let generation = self.hist_gen;
+        let work = cx.background_executor().spawn(async move {
+            let small = load_small(&source)?;
+            let h = histogram(&small);
+            Some((Arc::new(small), Arc::new(h)))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = work.await;
+            let _ = this.update(cx, |t, cx| {
+                if t.hist_gen != generation {
+                    return;
+                }
+                if let Some((small, h)) = res {
+                    t.small = Some(small);
+                    t.hist = Some(h);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Write the edit in the background, then tell the lead.
+    fn commit(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.photo.clone() else { return };
+        if photo.id == 0 {
+            return;
+        }
+        if self.committing {
+            self.dirty = true;
+            return;
+        }
+        self.committing = true;
+        let edit = self.edit.clone();
+        let shared = self.shared.clone();
+        let work = cx.background_executor().spawn(async move {
+            let rev = shared.lib.set_photo_edit(&edit);
+            if rev.is_ok() {
+                let _ = shared.gen.invalidate(&photo.hash);
+            }
+            (photo.id, rev)
+        });
+        cx.spawn(async move |this, cx| {
+            let (id, rev) = work.await;
+            let _ = this.update(cx, |t, cx| {
+                t.committing = false;
+                match rev {
+                    Ok(rev) => {
+                        if t.photo.as_ref().map(|p| p.id) == Some(id) {
+                            t.edit.edit_rev = rev;
+                        }
+                        cx.emit(EditEvent::Changed(id));
+                    }
+                    Err(e) => log::warn!("edit: save failed: {e}"),
+                }
+                if std::mem::take(&mut t.dirty) {
+                    t.commit(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn commit_soon(&mut self, cx: &mut Context<Self>) {
+        self.debounce += 1;
+        let g = self.debounce;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let _ = this.update(cx, |t, cx| {
+                if t.debounce == g {
+                    t.commit(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn slider_changed(&mut self, kind: usize, v: f32, release: bool, cx: &mut Context<Self>) {
+        if self.photo.is_none() {
+            return;
+        }
+        match kind {
+            0 => self.edit.straighten_mdeg = (v * 1000.0).round() as i32,
+            1 => self.edit.brightness = v.round() as i32,
+            _ => self.edit.contrast = v.round() as i32,
+        }
+        if release {
+            self.debounce += 1;
+            self.commit(cx);
+        } else {
+            self.commit_soon(cx);
+        }
+        cx.notify();
+    }
+
+    fn input_changed(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.photo.is_none() {
+            return;
+        }
+        let text = if i < 4 {
+            self.crop_in[i].read(cx).value().to_string()
+        } else {
+            self.lv_in[i - 4].read(cx).value().to_string()
+        };
+        let before = self.edit.clone();
+        if let Ok(v) = text.trim().parse::<i32>() {
+            if i < 4 {
+                let v = v.clamp(0, 1000);
+                match i {
+                    0 => self.edit.crop_x = v,
+                    1 => self.edit.crop_y = v,
+                    2 => self.edit.crop_w = v,
+                    _ => self.edit.crop_h = v,
+                }
+            } else {
+                let (ch, kind) = ((i - 4) / 3, (i - 4) % 3);
+                let v = match kind {
+                    0 => v.clamp(0, 254),
+                    1 => v.clamp(1, 255),
+                    _ => v.clamp(10, 5000),
+                };
+                set_channel_val(&mut self.edit.levels, ch, kind, v);
+            }
+        }
+        self.resync = true;
+        if self.edit != before {
+            self.commit(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_marker(&mut self, ch: usize, marker: u8, val: f32, cx: &mut Context<Self>) {
+        let lv = &mut self.edit.levels;
+        let (black, white, _) = channel_vals(lv, ch);
+        match marker {
+            0 => set_channel_val(lv, ch, 0, (val.round() as i32).clamp(0, white - 1)),
+            1 => set_channel_val(lv, ch, 1, (val.round() as i32).clamp(black + 1, 255)),
+            _ => {
+                let span = (white - black).max(1) as f32;
+                let t = ((val - black as f32) / span).clamp(0.01, 0.99);
+                let gamma = (0.5f32.ln() / t.ln()).clamp(0.01, 5.0);
+                set_channel_val(lv, ch, 2, (gamma * 1000.0).round() as i32);
+            }
+        }
+        self.resync = true;
+        self.commit_soon(cx);
+        cx.notify();
+    }
+
+    fn auto_levels(&mut self, cx: &mut Context<Self>) {
+        let cached = self.small.clone();
+        let source = self.source();
+        let generation = self.hist_gen;
+        let work = cx.background_executor().spawn(async move {
+            let img = match cached {
+                Some(i) => i,
+                None => Arc::new(load_small(&source?)?),
+            };
+            Some(pichouse::edit::auto_levels(&img, 0.005))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = work.await;
+            let _ = this.update(cx, |t, cx| {
+                if t.hist_gen != generation {
+                    return;
+                }
+                match res {
+                    Some(levels) => {
+                        t.edit.levels = levels;
+                        t.resync = true;
+                        t.commit(cx);
+                        cx.notify();
+                    }
+                    None => log::warn!("edit: could not read the image for auto levels"),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn revert(&mut self, cx: &mut Context<Self>) {
+        let id = self.photo.as_ref().map(|p| p.id).unwrap_or(0);
+        self.edit = PhotoEdit { photo_id: id, ..Default::default() };
+        self.selected_preset = None;
+        self.resync = true;
+        self.commit(cx);
+        cx.notify();
+    }
+
+    fn select_preset(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(p) = self.presets.iter().find(|p| p.id == id) else { return };
+        self.edit.levels = p.levels;
+        self.selected_preset = Some(id);
+        self.resync = true;
+        self.commit(cx);
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_preset.take() else { return };
+        if let Err(e) = self.shared.lib.delete_level_preset(id) {
+            log::warn!("edit: delete preset failed: {e}");
+        }
+        self.presets = self.shared.lib.level_presets().unwrap_or_default();
+        cx.notify();
+    }
+
+    fn apply_to_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.photo.clone() else { return };
+        let levels = self.edit.levels;
+        let shared = self.shared.clone();
+        let work = cx.background_executor().spawn(async move {
+            let touched = shared
+                .lib
+                .apply_levels_to_folder(photo.folder_id, &levels)
+                .map_err(|e| e.to_string())?;
+            for (_, hash) in &touched {
+                let _ = shared.gen.invalidate(hash);
+            }
+            Ok::<i64, String>(photo.id)
+        });
+        cx.spawn(async move |this, cx| {
+            match work.await {
+                Ok(id) => {
+                    let _ = this.update(cx, |_, cx| cx.emit(EditEvent::Changed(id)));
+                }
+                Err(e) => log::warn!("edit: apply to folder failed: {e}"),
+            }
+        })
+        .detach();
+    }
+
+    fn save_preset_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+        let handle = window.window_handle();
+        {
+            let weak = weak.clone();
+            let app: &mut App = &mut *cx;
+            app.subscribe(&input, move |input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let name = input.read(cx).value().trim().to_string();
+                    if save_preset(&weak, &name, cx) {
+                        let _ = handle.update(cx, |_, window, cx| window.close_dialog(cx));
+                    }
+                }
+            })
+            .detach();
+        }
+        let first = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            let ok = {
+                let input = input.clone();
+                let weak = weak.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let name = input.read(cx).value().trim().to_string();
+                    if save_preset(&weak, &name, cx) {
+                        window.close_dialog(cx);
+                    }
+                }
+            };
+            dialog
+                .title("Save levels preset")
+                .w(px(380.0))
+                .child(div().py_2().child(Input::new(&input)))
+                .footer(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("save").primary().label("Save").on_click(ok)),
+                )
+        });
+    }
+
+    /// Push the edit values into the sliders and inputs.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let e = self.edit.clone();
+        let vals = [e.straighten_mdeg as f32 / 1000.0, e.brightness as f32, e.contrast as f32];
+        for (st, v) in self.sliders.iter().zip(vals) {
+            st.update(cx, |st, cx| st.set_value(v, window, cx));
+        }
+        let crop = [e.crop_x, e.crop_y, e.crop_w, e.crop_h];
+        for (inp, v) in self.crop_in.iter().zip(crop) {
+            inp.update(cx, |st, cx| st.set_value(v.to_string(), window, cx));
+        }
+        for ch in 0..3 {
+            let (b, w, g) = channel_vals(&e.levels, ch);
+            for (kind, v) in [b, w, g].into_iter().enumerate() {
+                self.lv_in[ch * 3 + kind].update(cx, |st, cx| st.set_value(v.to_string(), window, cx));
+            }
+        }
+    }
+
+    fn histogram_view(&self, ch: usize, cx: &mut Context<Self>) -> Div {
+        let (black, white, gamma_m) = channel_vals(&self.edit.levels, ch);
+        let mut bars = div().flex().flex_row().items_end().w(px(HIST_W)).h(px(HIST_H)).bg(rgb(0x1e1e1e));
+        if let Some(h) = &self.hist {
+            let bins = &h[ch];
+            let max = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
+            let max_log = (1.0 + max).ln();
+            let per = 256 / BARS;
+            for b in 0..BARS {
+                let c = bins[b * per..(b + 1) * per].iter().copied().max().unwrap_or(0) as f32;
+                let hh = (1.0 + c).ln() / max_log * HIST_H;
+                bars = bars.child(div().w(px(HIST_W / BARS as f32)).h(px(hh)).bg(rgb(CH_COLORS[ch])));
+            }
+        }
+        let gx = gamma_pos(black, white, gamma_m);
+        let mut strip = div()
+            .relative()
+            .w(px(HIST_W))
+            .h(px(14.0))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.drag = None;
+                    return;
+                }
+                if let Some(d) = this.drag {
+                    let x = f32::from(ev.position.x);
+                    let val = (d.start_val + (x - d.start_x) / HIST_W * 255.0).clamp(0.0, 255.0);
+                    this.apply_marker(d.ch, d.marker, val, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _w, _cx| this.drag = None))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _w, _cx| this.drag = None));
+        for (marker, pos, color) in [(0u8, black as f32, 0x000000), (1, white as f32, 0xffffff), (2, gx, 0x999999)] {
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("lv-{ch}-{marker}")))
+                    .absolute()
+                    .top(px(1.0))
+                    .left(px(pos / 255.0 * HIST_W - 5.0))
+                    .w(px(10.0))
+                    .h(px(12.0))
+                    .rounded_sm()
+                    .bg(rgb(color))
+                    .border_1()
+                    .border_color(rgb(0xcccccc))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, _cx| {
+                            this.drag = Some(Drag {
+                                ch,
+                                marker,
+                                start_x: f32::from(ev.position.x),
+                                start_val: pos,
+                            });
+                        }),
+                    ),
+            );
+        }
+        let inputs = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .child("blk")
+            .child(s::field(&self.lv_in[ch * 3], 56.0))
+            .child("wht")
+            .child(s::field(&self.lv_in[ch * 3 + 1], 56.0))
+            .child("γ‰")
+            .child(s::field(&self.lv_in[ch * 3 + 2], 64.0));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_sm().child(CH_NAMES[ch]))
+            .child(bars)
+            .child(strip)
+            .child(inputs)
+    }
+
+    fn slider_row(&self, label: &str, value: String, idx: usize) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_sm()
+                    .child(label.to_string())
+                    .child(div().text_color(rgb(0x888888)).child(value)),
+            )
+            .child(Slider::new(&self.sliders[idx]).horizontal())
+    }
 }
 
-/// Load the full image for editing: a local file, or the Immich original.
-pub fn load_image_for_edit(state: &Rc<AppState>, photo: &Photo) -> Option<image::RgbaImage> {
-    if let Some((server_id, asset_id)) = parse_immich(&photo.path) {
-        let server = state.lib.immich_server(server_id).ok()??;
-        let client = crate::immich::Client::new(&server.base_url, &server.api_key);
-        let bytes = client.asset_original(&asset_id).ok()?;
-        let img = image::load_from_memory(&bytes).ok()?;
-        return Some(img.to_rgba8());
+fn save_preset(weak: &WeakEntity<EditPanel>, name: &str, cx: &mut App) -> bool {
+    if name.is_empty() {
+        return false;
     }
-    let img = image::ImageReader::open(&photo.path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?;
-    Some(img.to_rgba8())
+    let _ = weak.update(cx, |t, cx| {
+        match t.shared.lib.save_level_preset(name, &t.edit.levels) {
+            Ok(id) => {
+                t.presets = t.shared.lib.level_presets().unwrap_or_default();
+                t.selected_preset = Some(id);
+            }
+            Err(e) => log::warn!("edit: save preset failed: {e}"),
+        }
+        cx.notify();
+    });
+    true
 }
 
-/// Parse an `immich://<server_id>/<asset_id>` path.
-fn parse_immich(path: &str) -> Option<(i64, String)> {
-    let rest = path.strip_prefix("immich://")?;
-    let (sid, asset) = rest.split_once('/')?;
-    let sid: i64 = sid.parse().ok()?;
-    if asset.is_empty() {
-        return None;
+impl Render for EditPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.resync {
+            self.resync = false;
+            self.sync(window, cx);
+        }
+        let root = div()
+            .id("edit-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_2()
+            .text_color(rgb(0xdddddd));
+        let Some(photo) = self.photo.clone() else {
+            return root.child(s::hint("Open a photo to edit it."));
+        };
+        let e = self.edit.clone();
+
+        let flips = div()
+            .flex()
+            .flex_row()
+            .gap_4()
+            .child(s::checkbox("flip-h", "Flip H", e.flip_h, cx.listener(|this, v: &bool, _w, cx| {
+                this.edit.flip_h = *v;
+                this.commit(cx);
+                cx.notify();
+            })))
+            .child(s::checkbox("flip-v", "Flip V", e.flip_v, cx.listener(|this, v: &bool, _w, cx| {
+                this.edit.flip_v = *v;
+                this.commit(cx);
+                cx.notify();
+            })));
+
+        let crop_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .child("x")
+            .child(s::field(&self.crop_in[0], 52.0))
+            .child("y")
+            .child(s::field(&self.crop_in[1], 52.0))
+            .child("w")
+            .child(s::field(&self.crop_in[2], 52.0))
+            .child("h")
+            .child(s::field(&self.crop_in[3], 52.0));
+        let crop_toggle = s::checkbox(
+            "crop-drag",
+            "Crop by dragging on the image",
+            self.crop_on,
+            cx.listener(|this, v: &bool, _w, cx| {
+                this.crop_on = *v;
+                let e = &this.edit;
+                cx.emit(EditEvent::CropMode(*v, (e.crop_x, e.crop_y, e.crop_w, e.crop_h)));
+                cx.notify();
+            }),
+        );
+
+        let mut presets = div().flex().flex_col().max_h(px(120.0)).overflow_hidden();
+        for p in &self.presets {
+            let id = p.id;
+            let sel = self.selected_preset == Some(id);
+            presets = presets.child(
+                div()
+                    .id(SharedString::from(format!("preset-{id}")))
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .cursor_pointer()
+                    .bg(if sel { rgb(0x2f4f7f) } else { rgb(0x202024) })
+                    .hover(|d| d.bg(rgb(0x2c2c33)))
+                    .on_click(cx.listener(move |this, _, _w, cx| this.select_preset(id, cx)))
+                    .child(p.name.clone()),
+            );
+        }
+        if self.presets.is_empty() {
+            presets = presets.child(s::hint("No presets saved."));
+        }
+
+        let export_photo = photo.clone();
+        root.child(
+            s::pane()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Edit"))
+                .child(flips)
+                .child(self.slider_row("Straighten (°)", format!("{:.1}", e.straighten_mdeg as f32 / 1000.0), 0))
+                .child(self.slider_row("Brightness", e.brightness.to_string(), 1))
+                .child(self.slider_row("Contrast", e.contrast.to_string(), 2))
+                .child(s::section("Crop (per-mille, 0 = no crop)"))
+                .child(crop_row)
+                .child(crop_toggle)
+                .child(s::section("Color levels"))
+                .child(s::hint("Drag the markers under each histogram."))
+                .child(self.histogram_view(0, cx))
+                .child(self.histogram_view(1, cx))
+                .child(self.histogram_view(2, cx))
+                .child(s::button("auto-levels", "Auto levels (from histogram)", cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.auto_levels(cx);
+                })))
+                .child(s::section("Levels presets"))
+                .child(presets)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(s::button("preset-save", "Save…", cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.save_preset_dialog(window, cx);
+                        })))
+                        .child(s::button("preset-del", "Delete", cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.delete_preset(cx);
+                        })))
+                        .child(s::button("preset-folder", "Apply to folder", cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.apply_to_folder(cx);
+                        }))),
+                )
+                .child(s::section(""))
+                .child(s::checkbox("view-orig", "View original", self.show_orig, cx.listener(|this, v: &bool, _w, cx| {
+                    this.show_orig = *v;
+                    cx.emit(EditEvent::ShowOriginal(*v));
+                    cx.notify();
+                })))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(s::button("revert", "Revert all", cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.revert(cx);
+                        })))
+                        .child(s::button("export", "Export copy…", cx.listener(move |_this, _: &ClickEvent, _w, cx| {
+                            cx.emit(EditEvent::Export(export_photo.clone()));
+                        }))),
+                ),
+        )
     }
-    Some((sid, asset.to_string()))
 }

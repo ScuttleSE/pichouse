@@ -3,7 +3,14 @@
 
 use std::collections::HashMap;
 
-use crate::model::UnnamedGroupInfo;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::Sizable;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::db::Library;
+use pichouse::model::UnnamedGroupInfo;
+use pichouse::prefs;
 
 /// One sort order for the unnamed groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,180 +135,130 @@ pub fn order_by_similarity(centroids: &[Vec<f32>]) -> Vec<usize> {
     out
 }
 
-/// A collapsible section header: a horizontal line, an arrow button, a title
-/// with a count, and an optional trailing widget. The header shows or hides
-/// its `content` FlowBox. `on_toggle` runs with the new collapsed state when
-/// the user clicks the arrow or the title.
-pub struct SectionHeader {
-    pub root: gtk4::Box,
-    pub title: gtk4::Label,
-    arrow: gtk4::Button,
-    name: String,
-    content: gtk4::FlowBox,
-    collapsed: std::rc::Rc<std::cell::Cell<bool>>,
-    /// The item count from the last `apply`.
-    count: std::rc::Rc<std::cell::Cell<usize>>,
+/// The sort setting key of the Faces view.
+pub const FACES_SORT_KEY: &str = prefs::KEY_FACES_UNNAMED_SORT;
+/// The sort setting key of the Characters view.
+pub const CHARS_SORT_KEY: &str = prefs::KEY_CHARS_UNNAMED_SORT;
+
+/// Read a saved sort. A missing or unknown value gives `MostImages`.
+pub fn load_sort(lib: &Library, key: &str) -> GroupSort {
+    GroupSort::from_key(&lib.get_setting(key, "most").unwrap_or_default())
 }
 
-fn arrow_icon(collapsed: bool) -> &'static str {
-    if collapsed {
-        "pan-end-symbolic"
-    } else {
-        "pan-down-symbolic"
-    }
+pub fn save_sort(lib: &Library, key: &str, sort: GroupSort) {
+    let _ = lib.set_setting(key, sort.key());
 }
 
-impl SectionHeader {
-    pub fn new(
-        name: &str,
-        content: &gtk4::FlowBox,
-        trailing: Option<&gtk4::Widget>,
-        on_toggle: impl Fn(bool) + 'static,
-    ) -> SectionHeader {
-        use gtk4::prelude::*;
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        root.set_margin_top(8);
-        root.set_margin_start(8);
-        root.set_margin_end(8);
-        root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let arrow = gtk4::Button::from_icon_name(arrow_icon(false));
-        arrow.add_css_class("flat");
-        arrow.set_tooltip_text(Some("Collapse or expand this section"));
-        row.append(&arrow);
-        let title = gtk4::Label::new(Some(name));
-        title.set_xalign(0.0);
-        title.set_hexpand(true);
-        title.add_css_class("heading");
-        row.append(&title);
-        if let Some(w) = trailing {
-            row.append(w);
-        }
-        root.append(&row);
-        let collapsed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let count = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let on_toggle = std::rc::Rc::new(on_toggle);
-        let toggle = {
-            let collapsed = collapsed.clone();
-            let count = count.clone();
-            let arrow = arrow.clone();
-            let content = content.clone();
-            let on_toggle = on_toggle.clone();
-            std::rc::Rc::new(move || {
-                let c = !collapsed.get();
-                collapsed.set(c);
-                arrow.set_icon_name(arrow_icon(c));
-                content.set_visible(count.get() > 0 && !c);
-                on_toggle(c);
-            })
-        };
-        {
-            let t = toggle.clone();
-            arrow.connect_clicked(move |_| t());
-        }
-        let click = gtk4::GestureClick::new();
-        click.connect_released(move |_, _, _, _| toggle());
-        title.add_controller(click);
-        SectionHeader {
-            root,
-            title,
-            arrow,
-            name: name.to_string(),
-            content: content.clone(),
-            collapsed,
-            count,
-        }
-    }
-
-    /// Set the collapsed state. This does not run `on_toggle`.
-    pub fn set_collapsed(&self, c: bool) {
-        use gtk4::prelude::*;
-        self.collapsed.set(c);
-        self.arrow.set_icon_name(arrow_icon(c));
-        self.content.set_visible(self.count.get() > 0 && !c);
-    }
-
-    /// Set the item count. Show the header only when `show_header` is true
-    /// and `n` is over 0. Without a header, the content is never collapsed.
-    pub fn apply(&self, n: usize, show_header: bool) {
-        use gtk4::prelude::*;
-        self.count.set(n);
-        self.title.set_text(&format!("{} ({n})", self.name));
-        self.root.set_visible(show_header && n > 0);
-        self.content
-            .set_visible(n > 0 && (!show_header || !self.collapsed.get()));
-    }
+/// Read a collapsed flag. The default is expanded.
+pub fn load_collapsed(lib: &Library, key: &str) -> bool {
+    lib.get_setting(key, "0").map(|v| v == "1").unwrap_or(false)
 }
 
-/// The "Unidentified" section header: a collapsible `SectionHeader` with a
-/// sort menu. `on_change` runs when the user picks a new sort. The caller
-/// saves the sort and reloads the view.
-pub struct UnnamedHeader {
-    pub header: SectionHeader,
-    dd: gtk4::DropDown,
-    /// True while `set_sort` changes the menu. Then `on_change` does not run.
-    quiet: std::rc::Rc<std::cell::Cell<bool>>,
+pub fn save_collapsed(lib: &Library, key: &str, collapsed: bool) {
+    let _ = lib.set_setting(key, if collapsed { "1" } else { "0" });
 }
 
-impl UnnamedHeader {
-    pub fn new(
-        content: &gtk4::FlowBox,
-        initial: GroupSort,
-        on_change: impl Fn(GroupSort) + 'static,
-        on_toggle: impl Fn(bool) + 'static,
-    ) -> UnnamedHeader {
-        use gtk4::prelude::*;
-        let trailing = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        trailing.append(&gtk4::Label::new(Some("Sort:")));
-        let labels: Vec<&str> = GroupSort::ALL.iter().map(|s| s.label()).collect();
-        let dd = gtk4::DropDown::from_strings(&labels);
-        dd.set_tooltip_text(Some("Sort the unidentified groups"));
-        let idx = GroupSort::ALL.iter().position(|s| *s == initial).unwrap_or(0);
-        dd.set_selected(idx as u32);
-        let quiet = std::rc::Rc::new(std::cell::Cell::new(false));
-        let q = quiet.clone();
-        dd.connect_selected_notify(move |d| {
-            if q.get() {
-                return;
-            }
-            if let Some(s) = GroupSort::ALL.get(d.selected() as usize) {
-                on_change(*s);
-            }
-        });
-        trailing.append(&dd);
-        let header = SectionHeader::new("Unidentified", content, Some(trailing.upcast_ref()), on_toggle);
-        UnnamedHeader { header, dd, quiet }
+/// Render a collapsible section header: a line, an arrow, a title with a
+/// count, and an optional trailing element. Return `None` when the header
+/// must hide (`n` is 0 or `show_header` is false). `on_toggle` gets the new
+/// collapsed state. The caller shows the content only when
+/// `section_visible` is true.
+pub fn section_header(
+    id: impl Into<ElementId>,
+    name: &str,
+    n: usize,
+    show_header: bool,
+    collapsed: bool,
+    trailing: Option<AnyElement>,
+    on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> Option<Div> {
+    if !show_header || n == 0 {
+        return None;
     }
-
-    /// Show `sort` in the menu. This does not run `on_change`.
-    pub fn set_sort(&self, sort: GroupSort) {
-        let idx = GroupSort::ALL.iter().position(|s| *s == sort).unwrap_or(0);
-        self.quiet.set(true);
-        self.dd.set_selected(idx as u32);
-        self.quiet.set(false);
-    }
-
-    /// Set the group count in the title. Hide the header when `n` is 0.
-    pub fn set_count(&self, n: usize) {
-        self.header.apply(n, true);
-    }
+    let row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .id("section-toggle")
+                .flex()
+                .flex_row()
+                .flex_1()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_toggle(!collapsed, window, cx))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .text_color(rgb(0x888888))
+                        .child(if collapsed { "▸" } else { "▾" }),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0xdddddd))
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("{name} ({n})")),
+                ),
+        )
+        .children(trailing);
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .mt_2()
+            .mx_2()
+            .child(div().h(px(1.0)).w_full().bg(rgb(0x303036)))
+            .child(row),
+    )
 }
 
-/// Build a tile FlowBox with the settings that both face views use.
-pub fn tile_flow() -> gtk4::FlowBox {
-    use gtk4::prelude::*;
-    let flow = gtk4::FlowBox::new();
-    flow.set_selection_mode(gtk4::SelectionMode::None);
-    flow.set_max_children_per_line(8);
-    flow.set_min_children_per_line(2);
-    flow.set_row_spacing(8);
-    flow.set_column_spacing(8);
-    flow.set_margin_top(8);
-    flow.set_margin_bottom(8);
-    flow.set_margin_start(8);
-    flow.set_margin_end(8);
-    flow.set_valign(gtk4::Align::Start);
-    flow
+/// True when the section content must show. Without a header the content
+/// never collapses.
+pub fn section_visible(n: usize, show_header: bool, collapsed: bool) -> bool {
+    n > 0 && (!show_header || !collapsed)
+}
+
+/// The "Sort:" label and a drop-down button with the five sort orders.
+/// Use it as the `trailing` element of the "Unidentified" header.
+pub fn sort_menu(
+    current: GroupSort,
+    on_select: impl Fn(GroupSort, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_select = std::rc::Rc::new(on_select);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(div().text_color(rgb(0x888888)).child("Sort:"))
+        .child(
+            Button::new("unnamed-sort")
+                .small()
+                .outline()
+                .label(format!("{} ▾", current.label()))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for s in GroupSort::ALL {
+                        let cb = on_select.clone();
+                        let mark = if s == current { "✓ " } else { "    " };
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{mark}{}", s.label()))
+                                .on_click(move |_, window, cx| cb(s, window, cx)),
+                        );
+                    }
+                    menu
+                }),
+        )
+        .into_any_element()
+}
+
+/// A wrapping tile container. Tiles keep an 8 px gap.
+pub fn tile_flow() -> Div {
+    div().flex().flex_row().flex_wrap().gap_2().p_2().items_start()
 }
 
 #[cfg(test)]
@@ -312,20 +269,20 @@ mod tests {
         UnnamedGroupInfo { cluster_id: id, newest, centroid: c }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn similar_groups_sit_together() {
         // A and C are similar. B is different.
         let c = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.9, 0.1]];
         assert_eq!(order_by_similarity(&c), vec![0, 2, 1]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn empty_centroid_goes_last() {
         let c = vec![vec![], vec![1.0, 0.0], vec![0.0, 1.0]];
         assert_eq!(order_by_similarity(&c), vec![1, 2, 0]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn sorts_and_keeps_noise_last() {
         let groups = vec![(-1, 9), (1, 2), (2, 5), (3, 3)];
         let inf = vec![
@@ -346,7 +303,7 @@ mod tests {
         assert_eq!(ids(GroupSort::Similar), vec![2, 3, 1, -1]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn key_round_trip() {
         for s in GroupSort::ALL {
             assert_eq!(GroupSort::from_key(s.key()), s);

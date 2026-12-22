@@ -1,4 +1,4 @@
-//! pichouse GPUI front end (work in progress on the `gpui` branch).
+//! pichouse — a Picasa-like photo library GUI application for Linux (GPUI).
 
 mod people;
 mod aitag;
@@ -148,7 +148,7 @@ fn parse_args() -> Result<LevelFilter, i32> {
         }
         match arg.as_str() {
             "-h" | "--help" => {
-                eprintln!("Usage: pichouse-gpui [-v|-vv|-vvv|-q] [--profile NAME]");
+                eprintln!("Usage: pichouse [-v|-vv|-vvv|-q] [--profile NAME]");
                 return Err(0);
             }
             "-q" | "--quiet" => level = LevelFilter::Error,

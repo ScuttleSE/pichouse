@@ -1,200 +1,266 @@
-//! AI tagging: background worker pool and single-photo tagging.
+//! AI tagging jobs: a folder, the whole library, or one photo. Worker threads
+//! send `Msg` values through a channel. A task on the GPUI main thread reads
+//! the channel and emits `AiTagEvent` values.
 
-use std::rc::Rc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gtk4::glib;
+use gpui_kit::*;
+use pichouse::ai::{self, Client, GenOptions};
+use pichouse::db::Library;
+use pichouse::model::{AiStatus, Photo, TagSource};
+use pichouse::{prefs, thumb};
 
-use crate::ai::{self, Client, GenOptions};
-use crate::db::Library;
-use crate::model::AiStatus;
-use crate::thumb;
+use crate::Shared;
 
-use super::state::{show_error, show_message, AppState};
+/// Send a refresh event after this many photos.
+const REFRESH_EVERY: usize = 10;
 
-/// A status update posted from a worker to the UI thread.
-enum Msg {
-    Message(String),
-    Progress(f64),
-    Scanning(bool),
-    Error(String),
+pub enum AiTagEvent {
+    /// Text for the main status bar.
+    Status(String),
+    /// Tags changed. Reload the grid tag state and the properties.
+    Refresh,
+    /// The job finished (also on error or cancel).
     Done,
 }
 
-/// Tag the whole library.
-pub fn ai_tag_library(state: &Rc<AppState>) {
-    start_ai_tagging(state, 0);
+enum Msg {
+    Event(AiTagEvent),
+    Finished,
 }
 
-/// Tag the folder currently shown in the grid.
-pub fn ai_tag_folder(state: &Rc<AppState>) {
-    let folder = *state.current_folder.borrow();
-    if folder == 0 {
-        show_message(
-            state,
-            "AI Tagging",
-            "Open a library folder first, or use \"Tag Library\".",
-        );
-        return;
-    }
-    start_ai_tagging(state, folder);
+pub struct AiTagger {
+    shared: Arc<Shared>,
+    tx: async_channel::Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+    running: bool,
+    manager: Arc<Mutex<ai::Manager>>,
+    _reader: Task<()>,
 }
 
-/// Start a background AI tagging session over the photos needing tags.
-fn start_ai_tagging(state: &Rc<AppState>, folder_id: i64) {
-    if !state.ai_config.borrow().enabled {
-        show_message(
-            state,
-            "AI Tagging",
-            "AI tagging is disabled. Enable it in Settings → AI Tagging.",
-        );
-        return;
-    }
-    if state.ai_job.running() {
-        show_message(state, "AI Tagging", "AI tagging is already running.");
-        return;
-    }
-    let ids = match state.lib.photos_needing_tags(folder_id, false) {
-        Ok(v) => v,
-        Err(e) => {
-            show_error(state, &e.to_string());
-            return;
-        }
-    };
-    if ids.is_empty() {
-        show_message(state, "AI Tagging", "No untagged photos found.");
-        return;
-    }
+impl EventEmitter<AiTagEvent> for AiTagger {}
 
-    let cfg = state.ai_config.borrow().clone();
-    let cancel = state.ai_job.begin();
-
-    let status = state.status();
-    status.set_scanning(true);
-    status.set_message("Contacting AI server…");
-    status.set_progress(0.0);
-
-    let (tx, rx) = glib::MainContext::channel::<Msg>(glib::Priority::DEFAULT);
-
-    // Attach the receiver to update the UI.
-    {
-        let state = state.clone();
-        rx.attach(None, move |msg| {
-            let status = state.status();
-            match msg {
-                Msg::Message(m) => status.set_message(&m),
-                Msg::Progress(p) => status.set_progress(p),
-                Msg::Scanning(s) => status.set_scanning(s),
-                Msg::Error(e) => show_error(&state, &e),
-                Msg::Done => {
-                    // The coordinator finished (completed or cancelled). Clear
-                    // the controller so a new session can start, and refresh the
-                    // visible tags.
-                    state.ai_job.finish();
-                    state.properties().reload_tags();
+impl AiTagger {
+    pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = async_channel::unbounded::<Msg>();
+        let reader = cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                if this.update(cx, |this, cx| this.handle(msg, cx)).is_err() {
+                    break;
                 }
             }
-            glib::ControlFlow::Continue
+        });
+        AiTagger {
+            shared,
+            tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            running: false,
+            manager: Arc::new(Mutex::new(ai::Manager::default())),
+            _reader: reader,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn handle(&mut self, msg: Msg, cx: &mut Context<Self>) {
+        match msg {
+            Msg::Event(ev) => cx.emit(ev),
+            Msg::Finished => {
+                self.running = false;
+                cx.emit(AiTagEvent::Refresh);
+                cx.emit(AiTagEvent::Done);
+            }
+        }
+    }
+
+    fn say(cx: &mut Context<Self>, m: &str) {
+        cx.emit(AiTagEvent::Status(m.to_string()));
+    }
+
+    /// Load the config. Returns None and tells the user when AI is off.
+    fn config(&self, cx: &mut Context<Self>) -> Option<ai::Config> {
+        let cfg = prefs::load_ai_config(&self.shared.lib);
+        if !cfg.enabled {
+            Self::say(cx, "AI tagging is disabled. Enable it in Settings → AI Tagging.");
+            return None;
+        }
+        Some(cfg)
+    }
+
+    /// Tag the untagged photos of one folder.
+    pub fn tag_folder(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        if folder_id == 0 {
+            Self::say(cx, "Open a library folder first, or use \"Tag Library\".");
+            return;
+        }
+        self.start(folder_id, cx);
+    }
+
+    /// Tag all untagged photos in the library.
+    pub fn tag_library(&mut self, cx: &mut Context<Self>) {
+        self.start(0, cx);
+    }
+
+    fn start(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        let Some(cfg) = self.config(cx) else { return };
+        if self.running {
+            Self::say(cx, "AI tagging is already running.");
+            return;
+        }
+        // Claim the job now, so a second call cannot start while the query runs.
+        self.running = true;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        Self::say(cx, "Contacting AI server…");
+        let lib = self.shared.lib.clone();
+        let query_lib = lib.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { query_lib.photos_needing_tags(folder_id, false) })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(ids) if ids.is_empty() => {
+                    this.running = false;
+                    Self::say(cx, "No untagged photos found.");
+                    cx.emit(AiTagEvent::Done);
+                }
+                Ok(ids) => this.run(ids, cfg, lib, cancel, cx),
+                Err(e) => {
+                    this.running = false;
+                    Self::say(cx, &format!("AI tagging failed: {e}"));
+                    cx.emit(AiTagEvent::Done);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run(
+        &mut self,
+        ids: Vec<i64>,
+        cfg: ai::Config,
+        lib: Arc<Library>,
+        cancel: Arc<AtomicBool>,
+        _cx: &mut Context<Self>,
+    ) {
+        let tx = self.tx.clone();
+        let manager = self.manager.clone();
+        std::thread::spawn(move || {
+            let client = Client::new(&cfg.host, cfg.port);
+            if let Err(e) = manager.lock().unwrap().ensure_running(&cfg, &client) {
+                send(&tx, AiTagEvent::Status(format!("AI tagging unavailable: {e}")));
+                let _ = tx.send_blocking(Msg::Finished);
+                return;
+            }
+
+            let total = ids.len();
+            send(
+                &tx,
+                AiTagEvent::Status(format!("Loading model \"{}\"… (0/{total})", cfg.model)),
+            );
+
+            let client = Arc::new(client);
+            let cfg = Arc::new(cfg);
+            let done = Arc::new(Mutex::new((0usize, 0usize))); // (done, errors)
+            let started = Arc::new(Mutex::new(0usize));
+            let jobs: Arc<Mutex<VecDeque<i64>>> = Arc::new(Mutex::new(ids.into_iter().collect()));
+
+            let workers = cfg.concurrency.max(1) as usize;
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let jobs = jobs.clone();
+                let client = client.clone();
+                let cfg = cfg.clone();
+                let lib = lib.clone();
+                let cancel = cancel.clone();
+                let done = done.clone();
+                let started = started.clone();
+                let tx = tx.clone();
+                handles.push(std::thread::spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let id = jobs.lock().unwrap().pop_front();
+                    let Some(id) = id else { return };
+
+                    {
+                        let mut s = started.lock().unwrap();
+                        *s += 1;
+                        send(&tx, AiTagEvent::Status(format!("AI tagging {}/{total}…", *s)));
+                    }
+
+                    let ok = tag_one_photo(&lib, &client, &cfg, &cancel, id);
+
+                    let (d, e) = {
+                        let mut g = done.lock().unwrap();
+                        g.0 += 1;
+                        if !ok {
+                            g.1 += 1;
+                        }
+                        (g.0, g.1)
+                    };
+                    if e > 0 {
+                        send(
+                            &tx,
+                            AiTagEvent::Status(format!("AI tagging {d}/{total} ({e} failed)")),
+                        );
+                    } else {
+                        send(&tx, AiTagEvent::Status(format!("AI tagging {d}/{total}")));
+                    }
+                    if d % REFRESH_EVERY == 0 {
+                        send(&tx, AiTagEvent::Refresh);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+
+            let (d, e) = *done.lock().unwrap();
+            let final_msg = if cancel.load(Ordering::Relaxed) {
+                format!("AI tagging stopped ({d}/{total} done)")
+            } else if e > 0 {
+                format!("AI tagging complete: {} tagged, {} failed", d - e, e)
+            } else {
+                format!("AI tagging complete: {d} tagged")
+            };
+            send(&tx, AiTagEvent::Status(final_msg));
+            let _ = tx.send_blocking(Msg::Finished);
         });
     }
 
-    // Spawn a coordinator thread that ensures the server, then fans out workers.
-    let lib = state.lib.clone();
-    // The AI manager may need to launch a subprocess; do it under its lock.
-    let manager = state.ai_manager_arc();
-    std::thread::spawn(move || {
-        let client = Client::new(&cfg.host, cfg.port);
-
-        // Ensure the server is running.
-        {
-            let mut mgr = manager.lock().unwrap();
-            if let Err(e) = mgr.ensure_running(&cfg, &client) {
-                let _ = tx.send(Msg::Scanning(false));
-                let _ = tx.send(Msg::Progress(-1.0));
-                let _ = tx.send(Msg::Message("AI tagging unavailable".into()));
-                let _ = tx.send(Msg::Error(e));
-                let _ = tx.send(Msg::Done);
+    /// Tag one photo in the background (the per-photo "Tag now").
+    pub fn tag_photo(&mut self, photo: Photo, cx: &mut Context<Self>) {
+        let Some(cfg) = self.config(cx) else { return };
+        Self::say(cx, &format!("Tagging {}…", photo.filename));
+        let lib = self.shared.lib.clone();
+        let manager = self.manager.clone();
+        let tx = self.tx.clone();
+        let never_cancel = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let client = Client::new(&cfg.host, cfg.port);
+            if let Err(e) = manager.lock().unwrap().ensure_running(&cfg, &client) {
+                send(&tx, AiTagEvent::Status(format!("AI tagging unavailable: {e}")));
                 return;
             }
-        }
+            tag_one_photo(&lib, &client, &cfg, &never_cancel, photo.id);
+            send(&tx, AiTagEvent::Status(format!("Tagged {}", photo.filename)));
+            send(&tx, AiTagEvent::Refresh);
+        });
+    }
+}
 
-        let total = ids.len();
-        let _ = tx.send(Msg::Message(format!(
-            "Loading model \"{}\"… (0/{})",
-            cfg.model, total
-        )));
-
-        let client = Arc::new(client);
-        let cfg = Arc::new(cfg);
-        let done = Arc::new(Mutex::new((0usize, 0usize))); // (done, errors)
-        let started = Arc::new(Mutex::new(0usize));
-        let jobs: Arc<Mutex<std::collections::VecDeque<i64>>> =
-            Arc::new(Mutex::new(ids.into_iter().collect()));
-
-        let workers = cfg.concurrency.max(1) as usize;
-        let mut handles = Vec::new();
-        for _ in 0..workers {
-            let jobs = jobs.clone();
-            let client = client.clone();
-            let cfg = cfg.clone();
-            let lib = lib.clone();
-            let cancel = cancel.clone();
-            let done = done.clone();
-            let started = started.clone();
-            let tx = tx.clone();
-            handles.push(std::thread::spawn(move || loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let id = {
-                    let mut q = jobs.lock().unwrap();
-                    q.pop_front()
-                };
-                let Some(id) = id else { return };
-
-                {
-                    let mut s = started.lock().unwrap();
-                    *s += 1;
-                    let _ = tx.send(Msg::Message(format!("AI tagging {}/{}…", *s, total)));
-                }
-
-                let ok = tag_one_photo(&lib, &client, &cfg, &cancel, id);
-
-                let (d, e) = {
-                    let mut g = done.lock().unwrap();
-                    g.0 += 1;
-                    if !ok {
-                        g.1 += 1;
-                    }
-                    (g.0, g.1)
-                };
-                let frac = d as f64 / total as f64;
-                let _ = tx.send(Msg::Progress(frac));
-                if e > 0 {
-                    let _ = tx.send(Msg::Message(format!("AI tagging {}/{} ({} failed)", d, total, e)));
-                } else {
-                    let _ = tx.send(Msg::Message(format!("AI tagging {}/{}", d, total)));
-                }
-            }));
-        }
-        for h in handles {
-            let _ = h.join();
-        }
-
-        let (d, e) = *done.lock().unwrap();
-        let _ = tx.send(Msg::Scanning(false));
-        let _ = tx.send(Msg::Progress(-1.0));
-        let final_msg = if cancel.load(Ordering::Relaxed) {
-            format!("AI tagging stopped ({}/{} done)", d, total)
-        } else if e > 0 {
-            format!("AI tagging complete: {} tagged, {} failed", d - e, e)
-        } else {
-            format!("AI tagging complete: {} tagged", d)
-        };
-        let _ = tx.send(Msg::Message(final_msg));
-        let _ = tx.send(Msg::Done);
-    });
+fn send(tx: &async_channel::Sender<Msg>, ev: AiTagEvent) {
+    let _ = tx.send_blocking(Msg::Event(ev));
 }
 
 /// Tag a single photo. Returns whether it succeeded.
@@ -238,59 +304,10 @@ fn tag_one_photo(
         let _ = lib.set_ai_status(id, AiStatus::Done);
         return true;
     }
-    if lib
-        .add_photo_tags(id, &tags, crate::model::TagSource::Ai)
-        .is_err()
-    {
+    if lib.add_photo_tags(id, &tags, TagSource::Ai).is_err() {
         let _ = lib.set_ai_status(id, AiStatus::Error);
         return false;
     }
     let _ = lib.set_ai_status(id, AiStatus::Done);
     true
-}
-
-/// Tag a single photo synchronously in the background (the per-photo "Tag now").
-pub fn tag_one_photo_now(state: &Rc<AppState>, p: crate::model::Photo) {
-    if !state.ai_config.borrow().enabled {
-        show_message(
-            state,
-            "AI Tagging",
-            "AI tagging is disabled. Enable it in Settings → AI Tagging.",
-        );
-        return;
-    }
-    let cfg = state.ai_config.borrow().clone();
-    state.status().set_message(&format!("Tagging {}…", p.filename));
-
-    let (tx, rx) = glib::MainContext::channel::<Msg>(glib::Priority::DEFAULT);
-    {
-        let state = state.clone();
-        rx.attach(None, move |msg| {
-            match msg {
-                Msg::Message(m) => state.status().set_message(&m),
-                Msg::Error(e) => show_error(&state, &e),
-                Msg::Done => state.properties().reload_tags(),
-                _ => {}
-            }
-            glib::ControlFlow::Continue
-        });
-    }
-
-    let lib = state.lib.clone();
-    let manager = state.ai_manager_arc();
-    let never_cancel = Arc::new(AtomicBool::new(false));
-    std::thread::spawn(move || {
-        let client = Client::new(&cfg.host, cfg.port);
-        {
-            let mut mgr = manager.lock().unwrap();
-            if let Err(e) = mgr.ensure_running(&cfg, &client) {
-                let _ = tx.send(Msg::Message("AI tagging unavailable".into()));
-                let _ = tx.send(Msg::Error(e));
-                return;
-            }
-        }
-        tag_one_photo(&lib, &client, &cfg, &never_cancel, p.id);
-        let _ = tx.send(Msg::Message(format!("Tagged {}", p.filename)));
-        let _ = tx.send(Msg::Done);
-    });
 }

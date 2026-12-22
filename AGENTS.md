@@ -153,19 +153,17 @@ The debug build cache fills the disk fast on this machine.
 ## Tech stack
 
 - **Language:** Rust (2021 edition, binary crate `pichouse`)
-- **GUI:** GTK4 via [gtk4-rs](https://gtk-rs.org/) (`gtk4` crate). Native desktop.
-  **Pinned to gtk4-rs 0.7.x with the `v4_10` feature**, which targets GLib 2.84
-  (Debian 13). Newer gtk4-rs needs a newer GLib than Debian 13 ships — do not
-  upgrade this dependency without also upgrading GLib.
+- **GUI:** GPUI 0.3 and gpui-component through the `gpui-kit` crate. The UI
+  is in `src/ui/`. Read `GPUI_PORT.md` for the conventions and the pitfalls.
+  The build needs Rust 1.100 or later. The GTK UI is removed.
 - **DB:** `rusqlite` with the `bundled` feature (bundled SQLite includes FTS5).
   Two files: `library.db` (metadata) and per-size `thumbs-<N>.db` (thumbnail
   blobs), stored in `~/.local/share/pichouse/`.
-- **Profiles:** `--profile NAME` (parsed in `src/main.rs`) calls
+- **Profiles:** `--profile NAME` (parsed in `src/ui/main.rs`) calls
   `db::set_profile`. `db::data_dir` gives the profile folder
   (`<shared>/profiles/NAME`). `db::shared_dir` gives the base folder. Use
   `shared_dir` for downloads that all profiles share (runtime, models,
-  `ptr.db`). Use `data_dir` for all other data. The GTK application id gets a
-  per-profile suffix.
+  `ptr.db`). Use `data_dir` for all other data.
 - **Images:** `image` (decode/encode) + `fast_image_resize` (Catmull-Rom resize).
 - **EXIF:** `kamadak-exif`
 - **AI tagging:** `reqwest` (blocking, rustls-tls) + `serde` (Ollama HTTP client).
@@ -173,9 +171,10 @@ The debug build cache fills the disk fast on this machine.
 
 ## System prerequisites (Debian 13; also required on the Gitea runner)
 
-    sudo apt-get update && sudo apt-get install -y gcc pkg-config libgtk-4-dev libgirepository1.0-dev
+    sudo apt-get update && sudo apt-get install -y gcc pkg-config libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
 
-GTK4 (>= 4.10) must be present at runtime; Debian 13 ships GTK 4.18.
+The build needs Rust 1.100 or later. At run time, the binary needs a Vulkan
+driver and a Wayland or X11 session.
 
 ### ONNX Runtime (facial recognition)
 
@@ -248,20 +247,17 @@ virtual albums when these tables are empty.
                          (filesystem checks, move of ptr.db). See PTR_PLAN.md.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
     src/immich/          Immich server integration (blocking HTTP client)
-    src/ui/              GTK4 UI (app, state, grid, sidebar, viewer, editor,
-                         export, properties, toolbar, status, settings,
-                         settings_ai, settings_immich, settings_faces,
-                         settings_characters, settings_tagging, aitag, tagentry, tagpopover, facescan, stylefacescan,
-                         albumscan, people, characters, facesview,
-                         charactersview, immich,
-                         tagmanager, shortcuts, dialogs, actions, controller,
-                         groupsort,
-                         prefs, photo_object, util, enrich, freshness, watcher,
-                         newfiles, vrules, vmenu, dedup_scan, pathtip, altpreview,
-                         ptrui)
+    src/ui/              GPUI UI. main.rs is the entry point. root.rs owns the
+                         layout. See GPUI_PORT.md for the file list.
     .gitea/workflows/    CI (build/test/release on push to main)
 
 ## Architecture patterns
+
+Note: parts of this section came from the GTK UI. The GPUI files in
+`src/ui/` keep the same names (`grid.rs`, `sidebar.rs`, `facesview.rs`, and so
+on). Where a GTK type is named (`AppState`, `GtkBox`, `TreeListModel`,
+`glib` channels), read `GPUI_PORT.md` for the GPUI form. The setting keys are
+in `src/prefs.rs`.
 
 Read this section before you explore the code. It gives the reusable patterns
 and the file and name anchors. It does not give line numbers. Line numbers
@@ -272,7 +268,7 @@ change. Names do not. Use grep to find a name.
 The application has no config file. Settings are key/value rows in the
 `settings` table in `library.db`. Read a setting with `Library::get_setting`.
 Write a setting with `Library::set_setting`. The setting key names are string
-constants in `src/ui/prefs.rs`.
+constants in `src/prefs.rs`.
 
 The application loads the AI config once at startup in `prefs::load_ai_config`.
 `AppState` holds the config in a `RefCell`.
@@ -581,22 +577,18 @@ The AI backend is the template for background HTTP work. `src/ai/client.rs`
 wraps a blocking `reqwest` client with a `base_url`. It sends requests and
 deserializes JSON responses into `serde` structs.
 
-`src/ui/aitag.rs` shows how to run the work off the GTK main thread:
-1. Define a `Msg` enum for progress and results.
-2. Create a channel with `glib::MainContext::channel`.
-3. Attach the receiver with `rx.attach`. The receiver runs on the GTK main
-   thread. It updates the UI.
-4. Spawn a coordinator thread. The coordinator owns a `Client`. It starts a
-   worker pool. Each worker does blocking HTTP and sends `Msg` values through a
-   cloned sender.
-5. Cancel the work with a `Controller`. A `Controller` holds an
-   `Arc<AtomicBool>`. `AppState` holds the `Controller`.
-
-Reuse this pattern for the Immich client.
+`src/ui/facescan.rs` shows how to run the work off the UI thread:
+1. Define a `Msg` enum for progress and results, and an event enum.
+2. Create an `async_channel`. A `cx.spawn` task reads it on the UI thread
+   and emits the events.
+3. Spawn a `std::thread` worker. It does the blocking work and sends `Msg`
+   values through a cloned sender.
+4. Cancel the work with an `Arc<AtomicBool>`. Run one job at a time.
+5. `src/ui/root.rs` subscribes to the events.
 
 ## PTR tag database
 
-The PTR work is on `main`. Read `PTR_PLAN.md` for the protocol and the
+Read `PTR_PLAN.md` for the protocol and the
 handoff.
 
 - `ptr-sync` (`src/bin/ptr-sync.rs`) does the first sync. CI ships it as

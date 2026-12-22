@@ -342,8 +342,8 @@ can see where time is spent.
 ## Tech stack
 
 - **Language:** Rust (2021 edition, binary crate `pichouse`)
-- **GUI:** GTK4 via [gtk4-rs](https://gtk-rs.org/) 0.7.x with the `v4_10`
-  feature (native desktop; targets the system GLib 2.84 on Debian 13)
+- **GUI:** [GPUI](https://www.gpui.rs/) through `gpui-kit` (GPUI 0.3 and
+  gpui-component). Native desktop, GPU rendered.
 - **Database:** `rusqlite` with the bundled SQLite (includes FTS5)
 - **Images:** `image` + `fast_image_resize` (Catmull-Rom resize)
 - **EXIF:** `kamadak-exif`
@@ -379,9 +379,10 @@ by default and the app runs normally without Ollama present.
 
 ## System prerequisites (Debian 13)
 
-    sudo apt-get update && sudo apt-get install -y gcc pkg-config libgtk-4-dev libgirepository1.0-dev
+    sudo apt-get update && sudo apt-get install -y gcc pkg-config libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
 
-GTK4 (>= 4.10) must be present at runtime; Debian 13 ships GTK 4.18.
+The build needs Rust 1.100 or later. At run time, the binary needs a Vulkan
+driver and a Wayland or X11 session.
 
 ## Build and run
 

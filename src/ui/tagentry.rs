@@ -1,252 +1,148 @@
-//! A tag entry with autocomplete.
-//!
-//! The widget is an `Entry` and a suggestion popover. The popover shows the
-//! existing tags that start with the typed text (then tags that contain it),
-//! the most-used tags first. Up and Down move in the list. Tab or Enter
-//! accepts a suggestion. Esc closes the list. Enter with no open list sends
-//! the text to the `on_submit` callback.
+//! A tag input with autocomplete. The suggestion list sits under the input.
+//! It shows the tags that start with the typed text, then the tags that
+//! contain it. The most-used tags come first. A click on a suggestion adds
+//! that tag. Enter adds the typed text. A comma splits the text into tags.
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use gtk4::prelude::*;
-use gtk4::{Entry, Label, ListBox, Popover, PositionType};
-
-use crate::db::Library;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::db::Library;
 
 const MAX_SUGGESTIONS: usize = 10;
 
-pub struct TagEntry {
-    pub entry: Entry,
-    popover: Popover,
-    list: ListBox,
-    lib: Arc<Library>,
-    /// The tag vocabulary (name, count), loaded on focus.
-    vocab: RefCell<Vec<(String, i64)>>,
-    on_submit: RefCell<Option<Box<dyn Fn(String)>>>,
-    /// Set while the code changes the text, so `changed` does not reopen the
-    /// list.
-    muted: std::cell::Cell<bool>,
+pub enum TagEntryEvent {
+    Submit(Vec<String>),
 }
 
+pub struct TagEntry {
+    lib: Arc<Library>,
+    pub input: Entity<InputState>,
+    vocab: Arc<Vec<(String, i64)>>,
+    hits: Vec<(String, i64)>,
+    _sub: Subscription,
+}
+
+impl EventEmitter<TagEntryEvent> for TagEntry {}
+
 impl TagEntry {
-    pub fn new(lib: Arc<Library>, placeholder: &str) -> Rc<Self> {
-        let entry = Entry::new();
-        entry.set_placeholder_text(Some(placeholder));
-        entry.set_hexpand(true);
-        let list = ListBox::new();
-        list.set_selection_mode(gtk4::SelectionMode::Browse);
-        let popover = Popover::new();
-        popover.set_child(Some(&list));
-        popover.set_autohide(false);
-        popover.set_has_arrow(false);
-        popover.set_position(PositionType::Bottom);
-        popover.set_can_focus(false);
-        popover.set_parent(&entry);
-        let this = Rc::new(Self {
-            entry,
-            popover,
-            list,
-            lib,
-            vocab: RefCell::new(Vec::new()),
-            on_submit: RefCell::new(None),
-            muted: std::cell::Cell::new(false),
+    pub fn new(lib: Arc<Library>, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            InputEvent::Change => this.update_hits(cx),
+            _ => {}
         });
-
-        // Remove the popover with the entry, to avoid a GTK warning.
-        {
-            let pop = this.popover.clone();
-            this.entry.connect_destroy(move |_| pop.unparent());
-        }
-
-        // Load the vocabulary when the entry gets the focus.
-        {
-            let w = Rc::downgrade(&this);
-            let focus = gtk4::EventControllerFocus::new();
-            focus.connect_enter(move |_| {
-                if let Some(t) = w.upgrade() {
-                    t.reload_vocab();
-                }
-            });
-            let w = Rc::downgrade(&this);
-            focus.connect_leave(move |c| {
-                // Wait a little, so a click on a suggestion still works.
-                let w = w.clone();
-                let c = c.clone();
-                gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
-                    if let Some(t) = w.upgrade() {
-                        if !c.contains_focus() && t.popover.is_visible() {
-                            t.popover.popdown();
-                        }
-                    }
-                });
-            });
-            this.entry.add_controller(focus);
-        }
-
-        {
-            let w = Rc::downgrade(&this);
-            this.entry.connect_changed(move |_| {
-                if let Some(t) = w.upgrade() {
-                    if !t.muted.get() {
-                        t.update_suggestions();
-                    }
-                }
-            });
-        }
-
-        // Keys: Up/Down move, Tab accepts, Esc closes.
-        {
-            let w = Rc::downgrade(&this);
-            let keys = gtk4::EventControllerKey::new();
-            keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            keys.connect_key_pressed(move |_, key, _, _| {
-                let Some(t) = w.upgrade() else {
-                    return gtk4::glib::Propagation::Proceed;
-                };
-                let open = t.popover.is_visible();
-                use gtk4::gdk::Key;
-                match key {
-                    Key::Down if open => t.move_sel(1),
-                    Key::Up if open => t.move_sel(-1),
-                    Key::Tab if open => t.accept_selected(),
-                    Key::Escape if open => t.popover.popdown(),
-                    _ => return gtk4::glib::Propagation::Proceed,
-                }
-                gtk4::glib::Propagation::Stop
-            });
-            this.entry.add_controller(keys);
-        }
-
-        // Enter: accept the selected suggestion, or submit the text.
-        {
-            let w = Rc::downgrade(&this);
-            this.entry.connect_activate(move |_| {
-                let Some(t) = w.upgrade() else { return };
-                if t.popover.is_visible() && t.list.selected_row().is_some() {
-                    t.accept_selected();
-                }
-                t.submit();
-            });
-        }
-
-        // A click on a suggestion accepts it and submits it.
-        {
-            let w = Rc::downgrade(&this);
-            this.list.connect_row_activated(move |_, row| {
-                let Some(t) = w.upgrade() else { return };
-                t.list.select_row(Some(row));
-                t.accept_selected();
-                t.submit();
-            });
-        }
-        this
+        let mut me = TagEntry { lib, input, vocab: Arc::new(Vec::new()), hits: Vec::new(), _sub: sub };
+        me.reload_vocab(cx);
+        me
     }
 
-    /// Set the callback for Enter. The entry clears after the call.
-    /// Set the text without opening the suggestion list.
-    pub fn set_text(&self, text: &str) {
-        self.muted.set(true);
-        self.entry.set_text(text);
-        self.muted.set(false);
+    /// Read the tag vocabulary again, in the background.
+    pub fn reload_vocab(&mut self, cx: &mut Context<Self>) {
+        let lib = self.lib.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut v: Vec<(String, i64)> = lib
+                .all_tags()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| (t.name, t.count))
+                .collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            v
+        });
+        cx.spawn(async move |this, cx| {
+            let v = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.vocab = Arc::new(v);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    pub fn set_on_submit<F: Fn(String) + 'static>(&self, f: F) {
-        *self.on_submit.borrow_mut() = Some(Box::new(f));
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.input.focus_handle(cx).focus(window, cx);
     }
 
-    /// Send the text to `on_submit` and clear the entry.
-    pub fn submit(&self) {
-        let text = self.entry.text().trim().to_string();
-        self.popover.popdown();
-        if text.is_empty() {
-            return;
-        }
-        // With no callback, the entry is a plain value field. Keep the text.
-        let Some(cb) = self.on_submit.borrow_mut().take() else { return };
-        cb(text);
-        *self.on_submit.borrow_mut() = Some(cb);
-        self.muted.set(true);
-        self.entry.set_text("");
-        self.muted.set(false);
-        // A new tag can exist now.
-        self.reload_vocab();
+    /// The text after the last comma, trimmed and in lower case.
+    fn query(&self, cx: &App) -> String {
+        let text = self.input.read(cx).value().to_string();
+        text.rsplit(',').next().unwrap_or("").trim().to_lowercase()
     }
 
-    pub fn reload_vocab(&self) {
-        let mut v: Vec<(String, i64)> = self
-            .lib
-            .all_tags()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| (t.name, t.count))
-            .collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        *self.vocab.borrow_mut() = v;
-    }
-
-    fn update_suggestions(&self) {
-        while let Some(c) = self.list.first_child() {
-            self.list.remove(&c);
-        }
-        let q = self.entry.text().trim().to_lowercase();
-        // Open the list only while the user types in the entry.
-        let typing = self.entry.root().and_then(|r| r.focus()).map(|f| f.is_ancestor(&self.entry)).unwrap_or(false);
-        if q.is_empty() || !typing {
-            self.popover.popdown();
-            return;
-        }
-        let vocab = self.vocab.borrow();
-        let mut hits: Vec<&(String, i64)> =
-            vocab.iter().filter(|(n, _)| n.to_lowercase().starts_with(&q)).collect();
-        if hits.len() < MAX_SUGGESTIONS {
-            hits.extend(vocab.iter().filter(|(n, _)| {
-                let l = n.to_lowercase();
-                !l.starts_with(&q) && l.contains(&q)
-            }));
-        }
-        // Do not suggest the exact text alone.
-        hits.retain(|(n, _)| n.to_lowercase() != q);
-        hits.truncate(MAX_SUGGESTIONS);
-        if hits.is_empty() {
-            self.popover.popdown();
-            return;
-        }
-        for (name, count) in hits {
-            let l = Label::new(Some(&format!("{name}  ({count})")));
-            l.set_xalign(0.0);
-            unsafe {
-                l.set_data("tag-name", name.clone());
+    fn update_hits(&mut self, cx: &mut Context<Self>) {
+        let q = self.query(cx);
+        self.hits.clear();
+        if !q.is_empty() {
+            let mut hits: Vec<&(String, i64)> =
+                self.vocab.iter().filter(|(n, _)| n.to_lowercase().starts_with(&q)).collect();
+            if hits.len() < MAX_SUGGESTIONS {
+                hits.extend(self.vocab.iter().filter(|(n, _)| {
+                    let l = n.to_lowercase();
+                    !l.starts_with(&q) && l.contains(&q)
+                }));
             }
-            self.list.append(&l);
+            hits.retain(|(n, _)| n.to_lowercase() != q);
+            hits.truncate(MAX_SUGGESTIONS);
+            self.hits = hits.into_iter().cloned().collect();
         }
-        self.list.select_row(self.list.row_at_index(0).as_ref());
-        self.popover.set_width_request(self.entry.width().max(160));
-        self.popover.popup();
-        // The popover must not take the focus from the entry.
-        self.entry.grab_focus_without_selecting();
-        self.entry.set_position(-1);
+        cx.notify();
     }
 
-    fn move_sel(&self, d: i32) {
-        let cur = self.list.selected_row().map(|r| r.index()).unwrap_or(-1);
-        if let Some(r) = self.list.row_at_index((cur + d).max(0)) {
-            self.list.select_row(Some(&r));
+    fn emit_names(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<String> =
+            text.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        self.hits.clear();
+        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        if !names.is_empty() {
+            cx.emit(TagEntryEvent::Submit(names));
+            self.reload_vocab(cx);
         }
+        cx.notify();
     }
 
-    /// Put the selected suggestion into the entry.
-    fn accept_selected(&self) {
-        let Some(row) = self.list.selected_row() else { return };
-        let Some(label) = row.child() else { return };
-        let name: Option<String> = unsafe { label.data::<String>("tag-name").map(|p| p.as_ref().clone()) };
-        if let Some(name) = name {
-            self.muted.set(true);
-            self.entry.set_text(&name);
-            self.entry.set_position(-1);
-            self.muted.set(false);
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        self.emit_names(&text, window, cx);
+    }
+
+    /// Replace the last comma segment with the suggestion and add all tags.
+    fn accept(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let head = match text.rfind(',') {
+            Some(i) => &text[..=i],
+            None => "",
+        };
+        let full = format!("{head}{name}");
+        self.emit_names(&full, window, cx);
+    }
+}
+
+impl Render for TagEntry {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().flex().flex_col().rounded_md().bg(rgb(0x26262b)).border_1().border_color(rgb(0x303036));
+        let show = !self.hits.is_empty();
+        for (i, (name, count)) in self.hits.iter().enumerate() {
+            let nm = name.clone();
+            list = list.child(
+                div()
+                    .id(("sugg", i))
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(0x2c2c33)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.accept(&nm, window, cx)))
+                    .child(format!("{name}  ({count})")),
+            );
         }
-        self.popover.popdown();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Input::new(&self.input))
+            .when(show, |d| d.child(list))
     }
 }

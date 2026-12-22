@@ -1,828 +1,807 @@
-//! Character dialogs: name a stylised face cluster or merge it into an existing
-//! character. The Characters view (`charactersview.rs`) drives these.
+//! Character dialogs: name a stylised face cluster or merge it into an
+//! existing character. The Characters view drives these. Every dialog loads
+//! its data and writes the DB off the UI thread. The callers must reload the
+//! sidebar in their callbacks, because the GTK `sidebar.reload_deferred` call
+//! is not part of these dialogs.
 
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, DropDown, Frame, Image, Label, Orientation, PolicyType,
-    ScrolledWindow, Separator, StringList, Window,
-};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::db::{Library, RECENT_CHARACTERS_KEY};
+use pichouse::model::Character;
 
-use super::dialogs::prompt_text;
-use super::state::{show_error, queue_crop_job, AppState, CropJob};
-use super::util::texture_from_bytes;
+use crate::thumbs::to_render_image;
+use crate::Shared;
 
-/// Create a character and assign every face in every given cluster to it.
-fn name_style_clusters(
-    state: &Rc<AppState>,
-    cluster_ids: &[i64],
-    name: &str,
-) -> Result<(), String> {
-    let character_id = state
-        .lib
-        .create_character(name)
-        .map_err(|e| e.to_string())?;
-    for &cid in cluster_ids {
-        assign_style_cluster_to_character(state, cid, character_id)?;
-    }
-    Ok(())
+type Job = Box<dyn FnOnce(&Library) -> Result<(), String> + Send>;
+type Done = Rc<dyn Fn(&mut Window, &mut App)>;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
 }
 
-/// Assign every face in every given cluster to an existing character.
-fn assign_style_clusters_to_character(
-    state: &Rc<AppState>,
-    cluster_ids: &[i64],
-    character_id: i64,
-) -> Result<(), String> {
-    for &cid in cluster_ids {
-        assign_style_cluster_to_character(state, cid, character_id)?;
-    }
-    Ok(())
+fn name_style_faces_job(face_ids: Vec<i64>, name: String) -> Job {
+    Box::new(move |lib| {
+        let cid = lib.create_character(&name).map_err(err)?;
+        assign_style_faces(lib, &face_ids, cid)
+    })
 }
 
-/// Assign every unassigned face in a style cluster to a character.
-fn assign_style_cluster_to_character(
-    state: &Rc<AppState>,
-    cluster_id: i64,
-    character_id: i64,
-) -> Result<(), String> {
-    let faces = state
-        .lib
-        .unassigned_style_faces_in_cluster(cluster_id)
-        .map_err(|e| e.to_string())?;
-    let face_ids: Vec<i64> = faces.iter().map(|f| f.id).collect();
-    assign_style_faces_to_character(state, &face_ids, character_id)
-}
-
-/// Assign the given stylised faces to a character, then give the character a
-/// default cover from the first face (callers pass faces already ordered
-/// best-first) — but only if they don't already have one, so assigning more
-/// faces to an existing character never clobbers a cover the user chose.
-fn assign_style_faces_to_character(
-    state: &Rc<AppState>,
-    face_ids: &[i64],
-    character_id: i64,
-) -> Result<(), String> {
+/// Assign the faces, then set a cover from the first face when the character
+/// has none. The caller passes the faces best first.
+fn assign_style_faces(lib: &Library, face_ids: &[i64], cid: i64) -> Result<(), String> {
     for &fid in face_ids {
-        state
-            .lib
-            .set_style_face_character(fid, character_id)
-            .map_err(|e| e.to_string())?;
+        lib.set_style_face_character(fid, cid).map_err(err)?;
     }
     if let Some(&first) = face_ids.first() {
-        let _ = state.lib.set_character_cover_if_unset(character_id, first);
+        let _ = lib.set_character_cover_if_unset(cid, first);
     }
     Ok(())
 }
 
-/// Create a character and assign the given stylised faces to it.
-fn name_style_faces(state: &Rc<AppState>, face_ids: &[i64], name: &str) -> Result<(), String> {
-    let character_id = state
-        .lib
-        .create_character(name)
-        .map_err(|e| e.to_string())?;
-    assign_style_faces_to_character(state, face_ids, character_id)
+fn assign_cluster(lib: &Library, cluster_id: i64, cid: i64) -> Result<(), String> {
+    let faces = lib.unassigned_style_faces_in_cluster(cluster_id).map_err(err)?;
+    let ids: Vec<i64> = faces.iter().map(|f| f.id).collect();
+    assign_style_faces(lib, &ids, cid)
+}
+
+/// Run a DB job on the background thread. `then` runs on success.
+fn run_job(
+    lib: Arc<Library>,
+    job: Job,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    let bg = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |acx| {
+            let r = bg.spawn(async move { job(&lib) }).await;
+            let _ = acx.update(|window, cx| match r {
+                Ok(()) => then(window, cx),
+                Err(e) => window.push_notification(Notification::error(e), cx),
+            });
+        })
+        .detach();
+}
+
+/// The characters, and the id of the most recent one.
+fn load_characters(lib: &Library) -> (Vec<Character>, Option<i64>) {
+    let chars: Vec<Character> = lib
+        .characters()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    (chars, lib.recent_ids(RECENT_CHARACTERS_KEY).first().copied())
+}
+
+/// A scrollable single-choice list. It replaces the GTK drop-down.
+struct Chooser {
+    uid: i64,
+    chars: Vec<Character>,
+    sel: usize,
+    max_h: f32,
+}
+
+impl Chooser {
+    fn new(uid: i64, chars: Vec<Character>, preselect: Option<i64>, max_h: f32) -> Self {
+        let sel = preselect
+            .and_then(|id| chars.iter().position(|c| c.id == id))
+            .unwrap_or(0);
+        Self { uid, chars, sel, max_h }
+    }
+
+    fn selected(&self) -> Option<&Character> {
+        self.chars.get(self.sel)
+    }
+}
+
+impl Render for Chooser {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.chars.iter().enumerate().map(|(i, c)| {
+            div()
+                .id(("char-row", self.uid as usize * 4096 + i))
+                .px_2()
+                .py_1()
+                .text_sm()
+                .text_color(rgb(0xdddddd))
+                .cursor_pointer()
+                .bg(if i == self.sel { rgb(0x2f4f7f) } else { rgb(0x202024) })
+                .hover(|s| s.bg(rgb(0x2c2c33)))
+                .child(c.name.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sel = i;
+                    cx.notify();
+                }))
+        });
+        div()
+            .id(("char-list", self.uid as usize))
+            .max_h(px(self.max_h))
+            .overflow_y_scroll()
+            .border_1()
+            .border_color(rgb(0x303036))
+            .rounded_md()
+            .children(rows)
+    }
+}
+
+fn label(text: impl Into<SharedString>) -> Div {
+    div().text_sm().text_color(rgb(0xdddddd)).child(text.into())
+}
+
+fn cancel_footer() -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+}
+
+/// Make a name input. Enter runs `create`.
+fn name_input(window: &mut Window, cx: &mut App, create: Done) -> Entity<InputState> {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("Character name"));
+    let handle = window.window_handle();
+    cx.subscribe(&input, move |_, ev: &InputEvent, cx| {
+        if matches!(ev, InputEvent::PressEnter { .. }) {
+            let create = create.clone();
+            let _ = handle.update(cx, move |_, window, cx| create(window, cx));
+        }
+    })
+    .detach();
+    input
+}
+
+/// The description of a dialog with a "new character" part and a
+/// "pick existing" part.
+struct Spec {
+    title: &'static str,
+    new_text: String,
+    pick_text: &'static str,
+    pick_btn: &'static str,
+    remove: Option<(String, Rc<dyn Fn() -> Job>)>,
+    new_job: Rc<dyn Fn(String) -> Job>,
+    pick_job: Rc<dyn Fn(i64) -> Job>,
+    on_done: Done,
+}
+
+fn open_pick(
+    shared: Arc<Shared>,
+    spec: Spec,
+    chars: Vec<Character>,
+    pre: Option<i64>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let has_chars = !chars.is_empty();
+    let chooser = cx.new(|_| Chooser::new(0, chars, pre, 200.0));
+    let spec = Rc::new(spec);
+    let input_cell: Rc<std::cell::RefCell<Option<Entity<InputState>>>> = Default::default();
+    let create: Done = {
+        let shared = shared.clone();
+        let spec = spec.clone();
+        let input_cell = input_cell.clone();
+        Rc::new(move |window, cx| {
+            let Some(input) = input_cell.borrow().clone() else { return };
+            let name = input.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let on_done = spec.on_done.clone();
+            run_job(shared.lib.clone(), (spec.new_job)(name), window, cx, move |window, cx| {
+                on_done(window, cx);
+                window.close_dialog(cx);
+            });
+        })
+    };
+    let input = name_input(window, cx, create.clone());
+    *input_cell.borrow_mut() = Some(input.clone());
+    let first = std::cell::Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        let mut body = div().flex().flex_col().gap_2().py_2();
+        if let Some((text, job)) = spec.remove.clone() {
+            let shared = shared.clone();
+            let on_done = spec.on_done.clone();
+            body = body.child(
+                Button::new("remove").danger().label(text).on_click(move |_, window, cx| {
+                    let on_done = on_done.clone();
+                    run_job(shared.lib.clone(), job(), window, cx, move |window, cx| {
+                        on_done(window, cx);
+                        window.close_dialog(cx);
+                    });
+                }),
+            );
+        }
+        if has_chars && spec.remove.is_some() {
+            body = body.child(div().h(px(1.0)).bg(rgb(0x303036)));
+        }
+        if has_chars && spec.pick_text.starts_with("Assign to an") {
+            body = body.child(pick_part(&shared, &spec, &chooser));
+            body = body.child(div().h(px(1.0)).bg(rgb(0x303036)));
+        }
+        body = body.child(label(spec.new_text.clone())).child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(div().flex_1().child(Input::new(&input)))
+                .child({
+                    let create = create.clone();
+                    Button::new("new").primary().label("New character").on_click(move |_, window, cx| {
+                        create(window, cx)
+                    })
+                }),
+        );
+        if has_chars && !spec.pick_text.starts_with("Assign to an") {
+            body = body.child(div().h(px(1.0)).bg(rgb(0x303036)));
+            body = body.child(pick_part(&shared, &spec, &chooser));
+        }
+        dialog.title(spec.title).w(px(380.0)).child(body).footer(cancel_footer())
+    });
+}
+
+fn pick_part(shared: &Arc<Shared>, spec: &Rc<Spec>, chooser: &Entity<Chooser>) -> Div {
+    let shared = shared.clone();
+    let spec = spec.clone();
+    let chooser2 = chooser.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(label(spec.pick_text))
+        .child(chooser.clone())
+        .child(Button::new("pick").primary().label(spec.pick_btn).on_click(move |_, window, cx| {
+            let Some(id) = chooser2.read(cx).selected().map(|c| c.id) else { return };
+            let on_done = spec.on_done.clone();
+            run_job(shared.lib.clone(), (spec.pick_job)(id), window, cx, move |window, cx| {
+                on_done(window, cx);
+                window.close_dialog(cx);
+            });
+        }))
 }
 
 /// A dialog to assign one stylised face to a character, or to remove it from
 /// its current character. Removing records a rejection so a re-scan never
 /// re-attaches it there. Runs `on_done` on success.
-pub fn assign_style_face_dialog<F: Fn() + 'static>(
-    state: &Rc<AppState>,
+pub fn assign_style_face_dialog(
+    shared: Arc<Shared>,
     face_id: i64,
-    on_done: F,
+    on_done: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) {
-    let win = Window::builder()
-        .title("Assign Character")
-        .modal(true)
-        .default_width(320)
-        .build();
-    if let Some(w) = state.window() {
-        win.set_transient_for(Some(&w));
-    }
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-
-    let characters: Vec<crate::model::Character> = state
-        .lib
-        .characters()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
-
-    let on_done = Rc::new(on_done);
-
-    // If this face is currently assigned, offer to remove it from that
-    // character. Removing records a rejection so a re-scan never re-attaches it.
-    let current = state.lib.style_face_by_id(face_id).ok().flatten();
-    if let Some(face) = &current {
-        if face.character_id != 0 {
-            let cname = characters
-                .iter()
-                .find(|c| c.id == face.character_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            let remove =
-                Button::with_label(&format!("Not {cname} — remove from this character"));
-            remove.add_css_class("destructive-action");
-            root.append(&remove);
-            root.append(&Separator::new(Orientation::Horizontal));
-            let state2 = state.clone();
-            let win2 = win.clone();
-            let on_done2 = on_done.clone();
-            let character_id = face.character_id;
-            remove.connect_clicked(move |_| {
-                if let Err(e) = state2
-                    .lib
-                    .reject_style_face_from_character(face_id, character_id)
-                {
-                    show_error(&state2, &e.to_string());
-                    return;
-                }
-                if let Some(sb) = state2.sidebar.borrow().as_ref() {
-                    sb.reload_deferred();
-                }
-                on_done2();
-                win2.close();
+    let on_done: Done = Rc::new(on_done);
+    let lib = shared.lib.clone();
+    let bg = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |acx| {
+            let (chars, _pre, current) = bg
+                .spawn(async move {
+                    let (c, p) = load_characters(&lib);
+                    let cur = lib.style_face_by_id(face_id).ok().flatten().map(|f| f.character_id);
+                    (c, p, cur)
+                })
+                .await;
+            let _ = acx.update(|window, cx| {
+                let remove = match current {
+                    Some(cid) if cid != 0 => {
+                        let name = chars.iter().find(|c| c.id == cid).map(|c| c.name.clone()).unwrap_or_default();
+                        let job: Rc<dyn Fn() -> Job> = Rc::new(move || {
+                            Box::new(move |lib: &Library| {
+                                lib.reject_style_face_from_character(face_id, cid).map_err(err)
+                            })
+                        });
+                        Some((format!("Not {name} — remove from this character"), job))
+                    }
+                    _ => None,
+                };
+                let spec = Spec {
+                    title: "Assign Character",
+                    new_text: "New character:".into(),
+                    pick_text: "Assign to an existing character:",
+                    pick_btn: "Assign",
+                    remove,
+                    new_job: Rc::new(move |name| {
+                        Box::new(move |lib: &Library| {
+                            let cid = lib.create_character(&name).map_err(err)?;
+                            let _ = lib.set_style_face_character(face_id, cid);
+                            let _ = lib.set_character_cover(cid, face_id);
+                            Ok(())
+                        })
+                    }),
+                    pick_job: Rc::new(move |cid| {
+                        Box::new(move |lib: &Library| lib.set_style_face_character(face_id, cid).map_err(err))
+                    }),
+                    on_done,
+                };
+                // This dialog has no recent pre-select in the GTK source.
+                open_pick(shared, spec, chars, None, window, cx);
             });
-        }
-    }
-
-    if !characters.is_empty() {
-        root.append(&Label::new(Some("Assign to an existing character:")));
-        let labels: Vec<String> = characters.iter().map(|c| c.name.clone()).collect();
-        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let sl = StringList::new(&label_refs);
-        let drop = DropDown::new(Some(sl), gtk4::Expression::NONE);
-        root.append(&drop);
-        let assign = Button::with_label("Assign");
-        assign.add_css_class("suggested-action");
-        root.append(&assign);
-        let state2 = state.clone();
-        let chars2 = characters.clone();
-        let win2 = win.clone();
-        let on_done2 = on_done.clone();
-        assign.connect_clicked(move |_| {
-            let idx = drop.selected() as usize;
-            if let Some(c) = chars2.get(idx) {
-                if let Err(e) = state2.lib.set_style_face_character(face_id, c.id) {
-                    show_error(&state2, &e.to_string());
-                    return;
-                }
-                if let Some(sb) = state2.sidebar.borrow().as_ref() {
-                    sb.reload_deferred();
-                }
-                on_done2();
-            }
-            win2.close();
-        });
-        root.append(&Separator::new(Orientation::Horizontal));
-    }
-
-    let new_btn = Button::with_label("New character…");
-    root.append(&new_btn);
-    {
-        let state = state.clone();
-        let win = win.clone();
-        let on_done = on_done.clone();
-        new_btn.connect_clicked(move |_| {
-            let state2 = state.clone();
-            let win2 = win.clone();
-            let on_done2 = on_done.clone();
-            prompt_text(
-                &state,
-                Some(&win),
-                "New Character",
-                "Character name:",
-                "",
-                move |name| {
-                    if name.trim().is_empty() {
-                        return;
-                    }
-                    match state2.lib.create_character(&name) {
-                        Ok(cid) => {
-                            let _ = state2.lib.set_style_face_character(face_id, cid);
-                            let _ = state2.lib.set_character_cover(cid, face_id);
-                            if let Some(sb) = state2.sidebar.borrow().as_ref() {
-                                sb.reload_deferred();
-                            }
-                            on_done2();
-                        }
-                        Err(e) => show_error(&state2, &e.to_string()),
-                    }
-                    win2.close();
-                },
-            );
-        });
-    }
-
-    let cancel = Button::with_label("Cancel");
-    {
-        let win = win.clone();
-        cancel.connect_clicked(move |_| win.close());
-    }
-    root.append(&cancel);
-
-    win.set_child(Some(&root));
-    win.present();
+        })
+        .detach();
 }
 
-/// A dialog to name a set of individually-selected stylised faces (e.g. from
-/// photos picked out of a mixed "Unnamed character" group, or misplaced
-/// photos picked out of a named character's own group) as one new character,
-/// or assign them to an existing character. Runs `on_done` on success.
-/// `photo_count` is the number of distinct photos the faces came from, used
-/// only for the label text — a photo can contribute more than one face (e.g.
-/// two instances of the same character in one image). `exclude_character_id`
-/// hides one character from the "existing character" list — the character
-/// the faces are currently assigned to, when reassigning away from it.
-pub fn assign_photos_to_character_dialog<F: Fn() + 'static>(
-    state: &Rc<AppState>,
+/// A dialog to name a set of individually selected stylised faces as one new
+/// character, or assign them to an existing character. `photo_count` only
+/// sets the label text. `exclude_character_id` hides one character from the
+/// list. Runs `on_done` on success.
+pub fn assign_photos_to_character_dialog(
+    shared: Arc<Shared>,
     face_ids: Vec<i64>,
     photo_count: usize,
     exclude_character_id: Option<i64>,
-    on_done: F,
+    on_done: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) {
     if face_ids.is_empty() {
         return;
     }
-    let win = Window::builder()
-        .title("Assign to Character")
-        .modal(true)
-        .default_width(340)
-        .build();
-    if let Some(w) = state.window() {
-        win.set_transient_for(Some(&w));
-    }
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-
-    let characters: Vec<crate::model::Character> = state
-        .lib
-        .characters()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(c, _)| c)
-        .filter(|c| Some(c.id) != exclude_character_id)
-        .collect();
-
-    let on_done = Rc::new(on_done);
-    let face_ids = Rc::new(face_ids);
-
-    let new_label = if photo_count > 1 {
-        format!("Name these {photo_count} pictures as a new character:")
-    } else {
-        "Name this picture as a new character:".to_string()
-    };
-    root.append(&Label::new(Some(&new_label)));
-    let name_btn = Button::with_label("New character…");
-    name_btn.add_css_class("suggested-action");
-    root.append(&name_btn);
-    {
-        let state = state.clone();
-        let win = win.clone();
-        let on_done = on_done.clone();
-        let face_ids = face_ids.clone();
-        name_btn.connect_clicked(move |_| {
-            let state2 = state.clone();
-            let win2 = win.clone();
-            let on_done2 = on_done.clone();
-            let face_ids2 = face_ids.clone();
-            prompt_text(
-                &state,
-                Some(&win),
-                "New Character",
-                "Character name:",
-                "",
-                move |name| {
-                    if name.trim().is_empty() {
-                        return;
-                    }
-                    if let Err(e) = name_style_faces(&state2, &face_ids2, &name) {
-                        show_error(&state2, &e);
-                        return;
-                    }
-                    on_done2();
-                    win2.close();
-                },
-            );
-        });
-    }
-
-    if !characters.is_empty() {
-        root.append(&Separator::new(Orientation::Horizontal));
-        root.append(&Label::new(Some("Or assign to an existing character:")));
-        let labels: Vec<String> = characters.iter().map(|c| c.name.clone()).collect();
-        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let sl = StringList::new(&label_refs);
-        let drop = DropDown::new(Some(sl), gtk4::Expression::NONE);
-        // Pre-select the character from the last assignment, if it still exists.
-        if let Some(&last) = state
-            .lib
-            .recent_ids(crate::db::RECENT_CHARACTERS_KEY)
-            .first()
-        {
-            if let Some(pos) = characters.iter().position(|c| c.id == last) {
-                drop.set_selected(pos as u32);
-            }
-        }
-        let assign = Button::with_label("Assign");
-        assign.add_css_class("suggested-action");
-        root.append(&drop);
-        root.append(&assign);
-        let state = state.clone();
-        let chars2 = characters.clone();
-        let win2 = win.clone();
-        let on_done2 = on_done.clone();
-        let face_ids = face_ids.clone();
-        assign.connect_clicked(move |_| {
-            let idx = drop.selected() as usize;
-            if let Some(c) = chars2.get(idx) {
-                if let Err(e) = assign_style_faces_to_character(&state, &face_ids, c.id) {
-                    show_error(&state, &e);
-                    return;
-                }
-                on_done2();
-            }
-            win2.close();
-        });
-    }
-
-    let cancel = Button::with_label("Cancel");
-    {
-        let win = win.clone();
-        cancel.connect_clicked(move |_| win.close());
-    }
-    root.append(&cancel);
-
-    win.set_child(Some(&root));
-    win.present();
-}
-
-/// A dialog to resolve every unidentified stylised face in one photo at once:
-/// one card per face (its crop as the title image, its own
-/// assign-to-existing/new-character controls below), laid out side by side.
-/// Each card resolves independently — assigning one face does not close the
-/// dialog or affect the others, so a photo with several different unnamed
-/// faces can be fully resolved in one sitting. `on_assigned` runs after each
-/// successful per-face assignment (not once for the whole dialog), so the
-/// caller's view/sidebar stays live as faces are resolved one at a time.
-/// `on_closed` runs exactly once, when the dialog window closes (via "Done"
-/// or the window's own close control) regardless of how many faces were
-/// actually resolved, so a caller showing one of these per photo can chain to
-/// the next photo's dialog. It receives the character each face ended up
-/// assigned to (`None` for a face left unresolved), in the same order as
-/// `face_ids`, so the caller can carry it forward as the next call's
-/// `preselect`.
-///
-/// `preselect` pre-selects each face's existing-character dropdown, by
-/// position (same order as `face_ids`) — typically the characters the
-/// previous photo in a batch was resolved to, so assigning the same people
-/// across a run of photos needs no re-picking each time. A position past the
-/// end of `face_ids`, or naming a character no longer in the list, is
-/// ignored. Pass an empty `Vec` for none.
-pub fn assign_style_faces_per_face_dialog<F: Fn() + 'static, G: Fn(Vec<Option<i64>>) + 'static>(
-    state: &Rc<AppState>,
-    face_ids: Vec<i64>,
-    preselect: Vec<Option<i64>>,
-    on_assigned: F,
-    on_closed: G,
-) {
-    if face_ids.is_empty() {
-        return;
-    }
-    let win = Window::builder()
-        .title("Assign to Character")
-        .modal(true)
-        .default_width(420)
-        .build();
-    if let Some(w) = state.window() {
-        win.set_transient_for(Some(&w));
-    }
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-
-    let n = face_ids.len();
-    let label_text = if n > 1 {
-        format!("{n} unidentified faces in this photo — assign each:")
-    } else {
-        "1 unidentified face in this photo:".to_string()
-    };
-    root.append(&Label::new(Some(&label_text)));
-
-    let characters: Rc<Vec<crate::model::Character>> = Rc::new(
-        state
-            .lib
-            .characters()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect(),
-    );
-
-    let on_assigned = Rc::new(on_assigned);
-
-    let cards = GtkBox::new(Orientation::Horizontal, 10);
-    let scroller = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Automatic)
-        .vscrollbar_policy(PolicyType::Never)
-        .child(&cards)
-        .build();
-    root.append(&scroller);
-
-    // Per-card state the "Done" and "Swap" buttons need after the loop: each
-    // face's dropdown (`None` when there are no characters to pick from) and
-    // its resolved character, so both can drive an assignment the same way
-    // the per-card "Assign" button does.
-    let mut drops: Vec<Option<DropDown>> = Vec::with_capacity(n);
-    let mut resolved: Vec<Rc<RefCell<Option<i64>>>> = Vec::with_capacity(n);
-    let mut ignored: Vec<Rc<std::cell::Cell<bool>>> = Vec::with_capacity(n);
-
-    for (i, &face_id) in face_ids.iter().enumerate() {
-        let frame = Frame::new(None);
-        frame.add_css_class("dup-group-frame");
-        let card = GtkBox::new(Orientation::Vertical, 6);
-        card.set_margin_top(8);
-        card.set_margin_bottom(8);
-        card.set_margin_start(8);
-        card.set_margin_end(8);
-        card.set_width_request(150);
-        frame.set_child(Some(&card));
-        cards.append(&frame);
-
-        // The face crop, rendered the same way as a Characters-view tile.
-        let image = Image::new();
-        image.set_pixel_size(110);
-        image.set_size_request(110, 110);
-        image.set_icon_name(Some("avatar-default-symbolic"));
-        card.append(&image);
-        if let Some(jpeg) = state.style_face_crop_cached(face_id) {
-            if let Some(tex) = texture_from_bytes(&jpeg) {
-                image.set_paintable(Some(&tex));
-            }
-        } else if let Some((path, orientation, bbox)) = state.style_face_crop_inputs(face_id) {
-            let thumbs = state.style_face_thumbs();
-            let (tx, rx) =
-                gtk4::glib::MainContext::channel::<Option<Vec<u8>>>(gtk4::glib::Priority::DEFAULT);
-            queue_crop_job(CropJob {
-                face_id,
-                path,
-                orientation,
-                bbox,
-                thumbs,
-                reply: tx,
-            });
-            let image_weak = image.downgrade();
-            rx.attach(None, move |jpeg| {
-                if let (Some(image), Some(jpeg)) = (image_weak.upgrade(), jpeg) {
-                    if let Some(tex) = texture_from_bytes(&jpeg) {
-                        image.set_paintable(Some(&tex));
-                    }
-                }
-                gtk4::glib::ControlFlow::Break
-            });
-        }
-
-        // The controls: existing-character picker + "New character…". Both
-        // are replaced by the confirmation label below once this face is
-        // resolved.
-        let controls = GtkBox::new(Orientation::Vertical, 6);
-        card.append(&controls);
-        let confirm = Label::new(None);
-        confirm.set_wrap(true);
-        confirm.set_visible(false);
-        card.append(&confirm);
-
-        let card_resolved: Rc<RefCell<Option<i64>>> = Rc::new(RefCell::new(None));
-        let card_ignored: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
-
-        if !characters.is_empty() {
-            let labels: Vec<String> = characters.iter().map(|c| c.name.clone()).collect();
-            let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-            let sl = StringList::new(&label_refs);
-            let drop = DropDown::new(Some(sl), gtk4::Expression::NONE);
-            if let Some(Some(cid)) = preselect.get(i) {
-                if let Some(pos) = characters.iter().position(|c| c.id == *cid) {
-                    drop.set_selected(pos as u32);
-                }
-            }
-            controls.append(&drop);
-            let assign = Button::with_label("Assign");
-            assign.add_css_class("suggested-action");
-            controls.append(&assign);
-
-            let state2 = state.clone();
-            let characters2 = characters.clone();
-            let controls2 = controls.clone();
-            let confirm2 = confirm.clone();
-            let on_assigned2 = on_assigned.clone();
-            let drop2 = drop.clone();
-            let resolved2 = card_resolved.clone();
-            assign.connect_clicked(move |_| {
-                let idx = drop2.selected() as usize;
-                let Some(c) = characters2.get(idx) else {
-                    return;
+    let on_done: Done = Rc::new(on_done);
+    let lib = shared.lib.clone();
+    let bg = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |acx| {
+            let (mut chars, pre) = bg.spawn(async move { load_characters(&lib) }).await;
+            chars.retain(|c| Some(c.id) != exclude_character_id);
+            let _ = acx.update(|window, cx| {
+                let new_text = if photo_count > 1 {
+                    format!("Name these {photo_count} pictures as a new character:")
+                } else {
+                    "Name this picture as a new character:".to_string()
                 };
-                if let Err(e) = state2.lib.set_style_face_character(face_id, c.id) {
-                    show_error(&state2, &e.to_string());
-                    return;
-                }
-                if let Some(sb) = state2.sidebar.borrow().as_ref() {
-                    sb.reload_deferred();
-                }
-                controls2.set_visible(false);
-                confirm2.set_text(&format!("Assigned to {}", c.name));
-                confirm2.set_visible(true);
-                *resolved2.borrow_mut() = Some(c.id);
-                on_assigned2();
+                let ids = face_ids.clone();
+                let ids2 = face_ids;
+                let spec = Spec {
+                    title: "Assign to Character",
+                    new_text,
+                    pick_text: "Or assign to an existing character:",
+                    pick_btn: "Assign",
+                    remove: None,
+                    new_job: Rc::new(move |name| name_style_faces_job(ids.clone(), name)),
+                    pick_job: Rc::new(move |cid| {
+                        let ids = ids2.clone();
+                        Box::new(move |lib: &Library| assign_style_faces(lib, &ids, cid))
+                    }),
+                    on_done,
+                };
+                open_pick(shared, spec, chars, pre, window, cx);
             });
-
-            drops.push(Some(drop));
-        } else {
-            drops.push(None);
-        }
-
-        let new_btn = Button::with_label("New character…");
-        controls.append(&new_btn);
-        let state2 = state.clone();
-        let win2 = win.clone();
-        let controls2 = controls.clone();
-        let confirm2 = confirm.clone();
-        let on_assigned2 = on_assigned.clone();
-        let resolved2 = card_resolved.clone();
-        new_btn.connect_clicked(move |_| {
-            let state3 = state2.clone();
-            let controls3 = controls2.clone();
-            let confirm3 = confirm2.clone();
-            let on_assigned3 = on_assigned2.clone();
-            let resolved3 = resolved2.clone();
-            prompt_text(
-                &state2,
-                Some(&win2),
-                "New Character",
-                "Character name:",
-                "",
-                move |name| {
-                    if name.trim().is_empty() {
-                        return;
-                    }
-                    let cid = match state3.lib.create_character(&name) {
-                        Ok(cid) => cid,
-                        Err(e) => {
-                            show_error(&state3, &e.to_string());
-                            return;
-                        }
-                    };
-                    if let Err(e) = state3.lib.set_style_face_character(face_id, cid) {
-                        show_error(&state3, &e.to_string());
-                        return;
-                    }
-                    let _ = state3.lib.set_character_cover(cid, face_id);
-                    if let Some(sb) = state3.sidebar.borrow().as_ref() {
-                        sb.reload_deferred();
-                    }
-                    controls3.set_visible(false);
-                    confirm3.set_text(&format!("Assigned to {name}"));
-                    confirm3.set_visible(true);
-                    *resolved3.borrow_mut() = Some(cid);
-                    on_assigned3();
-                },
-            );
-        });
-
-        // "Ignore" marks the face as ignored. The face then has no owner and
-        // no group, and "Done" does not assign it.
-        let ignore_btn = Button::with_label("Ignore");
-        controls.append(&ignore_btn);
-        {
-            let state2 = state.clone();
-            let controls2 = controls.clone();
-            let confirm2 = confirm.clone();
-            let on_assigned2 = on_assigned.clone();
-            let ignored2 = card_ignored.clone();
-            ignore_btn.connect_clicked(move |_| {
-                if let Err(e) = state2.lib.set_style_face_ignored(face_id) {
-                    show_error(&state2, &e.to_string());
-                    return;
-                }
-                if let Some(sb) = state2.sidebar.borrow().as_ref() {
-                    sb.reload_deferred();
-                }
-                controls2.set_visible(false);
-                confirm2.set_text("Ignored");
-                confirm2.set_visible(true);
-                ignored2.set(true);
-                on_assigned2();
-            });
-        }
-
-        resolved.push(card_resolved);
-        ignored.push(card_ignored);
-    }
-
-    // "Swap" trades the two faces' currently-selected characters — handy for
-    // a batch of photos with the same two people, sometimes on the left and
-    // sometimes on the right, so a mis-ordered preselect can be fixed in one
-    // click instead of re-picking both dropdowns.
-    if n == 2 {
-        if let (Some(d0), Some(d1)) = (drops[0].clone(), drops[1].clone()) {
-            let swap = Button::with_label("Swap");
-            root.append(&swap);
-            swap.connect_clicked(move |_| {
-                let a = d0.selected();
-                let b = d1.selected();
-                d0.set_selected(b);
-                d1.set_selected(a);
-            });
-        }
-    }
-
-    let done = Button::with_label("Done");
-    root.append(&Separator::new(Orientation::Horizontal));
-    root.append(&done);
-    {
-        let win = win.clone();
-        let state = state.clone();
-        let characters = characters.clone();
-        let on_assigned = on_assigned.clone();
-        let face_ids = face_ids.clone();
-        let drops = drops.clone();
-        let resolved = resolved.clone();
-        done.connect_clicked(move |_| {
-            // Clicking "Done" with a character still selected in a card's
-            // dropdown assigns it first, so the user doesn't have to click
-            // "Assign" then "Done" for every face.
-            for i in 0..face_ids.len() {
-                if resolved[i].borrow().is_some() || ignored[i].get() {
-                    continue;
-                }
-                let Some(drop) = &drops[i] else { continue };
-                let idx = drop.selected() as usize;
-                let Some(c) = characters.get(idx) else { continue };
-                let face_id = face_ids[i];
-                if let Err(e) = state.lib.set_style_face_character(face_id, c.id) {
-                    show_error(&state, &e.to_string());
-                    continue;
-                }
-                if let Some(sb) = state.sidebar.borrow().as_ref() {
-                    sb.reload_deferred();
-                }
-                *resolved[i].borrow_mut() = Some(c.id);
-                on_assigned();
-            }
-            win.close();
-        });
-    }
-
-    // Fires exactly once, however the window closes (the "Done" button just
-    // calls `win.close()` above, which triggers this on its own), so a caller
-    // driving one of these dialogs per photo can chain to the next, carrying
-    // forward the character each face ended up assigned to.
-    win.connect_close_request(move |_| {
-        let final_selection: Vec<Option<i64>> = resolved.iter().map(|r| *r.borrow()).collect();
-        on_closed(final_selection);
-        gtk4::glib::Propagation::Proceed
-    });
-
-    win.set_child(Some(&root));
-    win.present();
+        })
+        .detach();
 }
 
-/// A dialog to name one or more unnamed style clusters as one new character, or
-/// to merge them all into an existing character. Runs `on_done` on success.
-pub fn name_style_clusters_dialog<F: Fn() + 'static>(
-    state: &Rc<AppState>,
+/// A dialog to name one or more unnamed style clusters as one new character,
+/// or to merge them all into an existing character. Runs `on_done` on success.
+pub fn name_style_clusters_dialog(
+    shared: Arc<Shared>,
     cluster_ids: Vec<i64>,
-    on_done: F,
+    on_done: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) {
     if cluster_ids.is_empty() {
         return;
     }
-    let multi = cluster_ids.len() > 1;
-    let win = Window::builder()
-        .title("Name Character")
-        .modal(true)
-        .default_width(340)
-        .build();
-    if let Some(w) = state.window() {
-        win.set_transient_for(Some(&w));
-    }
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
+    let on_done: Done = Rc::new(on_done);
+    let lib = shared.lib.clone();
+    let bg = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |acx| {
+            let (chars, pre) = bg.spawn(async move { load_characters(&lib) }).await;
+            let _ = acx.update(|window, cx| {
+                let new_text = if cluster_ids.len() > 1 {
+                    format!("Name these {} groups as one new character:", cluster_ids.len())
+                } else {
+                    "Name this group as a new character:".to_string()
+                };
+                let ids = cluster_ids.clone();
+                let ids2 = cluster_ids;
+                let spec = Spec {
+                    title: "Name Character",
+                    new_text,
+                    pick_text: "Or merge into an existing character:",
+                    pick_btn: "Merge",
+                    remove: None,
+                    new_job: Rc::new(move |name| {
+                        let ids = ids.clone();
+                        Box::new(move |lib: &Library| {
+                            let cid = lib.create_character(&name).map_err(err)?;
+                            for &c in &ids {
+                                assign_cluster(lib, c, cid)?;
+                            }
+                            Ok(())
+                        })
+                    }),
+                    pick_job: Rc::new(move |cid| {
+                        let ids = ids2.clone();
+                        Box::new(move |lib: &Library| {
+                            for &c in &ids {
+                                assign_cluster(lib, c, cid)?;
+                            }
+                            Ok(())
+                        })
+                    }),
+                    on_done,
+                };
+                open_pick(shared, spec, chars, pre, window, cx);
+            });
+        })
+        .detach();
+}
 
-    let characters: Vec<crate::model::Character> = state
-        .lib
-        .characters()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
+enum Status {
+    Pending,
+    Assigned(i64, String),
+    Ignored,
+}
 
-    let on_done = Rc::new(on_done);
-    let cluster_ids = Rc::new(cluster_ids);
+enum Action {
+    Existing(i64, String),
+    New(String),
+    Ignore,
+}
 
-    // New character.
-    let new_label = if multi {
-        format!("Name these {} groups as one new character:", cluster_ids.len())
-    } else {
-        "Name this group as a new character:".to_string()
+/// One face card of the per-face dialog.
+struct Card {
+    shared: Arc<Shared>,
+    face_id: i64,
+    status: Status,
+    image: Option<Arc<RenderImage>>,
+    chooser: Option<Entity<Chooser>>,
+    input: Entity<InputState>,
+    on_assigned: Done,
+}
+
+/// The cached crop of a stylised face, or a fresh render that is cached.
+fn load_crop(lib: &Library, face_id: i64) -> Option<Arc<RenderImage>> {
+    let ft = pichouse::db::open_style_face_thumbs().ok();
+    let cached = ft.as_ref().and_then(|ft| ft.get(face_id).ok().flatten());
+    let jpeg = match cached {
+        Some(j) => j,
+        None => {
+            let face = lib.style_face_by_id(face_id).ok().flatten()?;
+            let photo = lib.photo_by_id(face.photo_id).ok().flatten()?;
+            let j = pichouse::thumb::render_face_crop(
+                std::path::Path::new(&photo.path),
+                photo.orientation,
+                (face.bbox_x, face.bbox_y, face.bbox_w, face.bbox_h),
+                320,
+            )
+            .ok()?;
+            if let Some(ft) = &ft {
+                let _ = ft.put(face_id, &j);
+            }
+            j
+        }
     };
-    root.append(&Label::new(Some(&new_label)));
-    let name_btn = Button::with_label("New character…");
-    name_btn.add_css_class("suggested-action");
-    root.append(&name_btn);
-    {
-        let state = state.clone();
-        let win = win.clone();
-        let on_done = on_done.clone();
-        let cluster_ids = cluster_ids.clone();
-        name_btn.connect_clicked(move |_| {
-            let state2 = state.clone();
-            let win2 = win.clone();
-            let on_done2 = on_done.clone();
-            let cluster_ids2 = cluster_ids.clone();
-            prompt_text(
-                &state,
-                Some(&win),
-                "New Character",
-                "Character name:",
-                "",
-                move |name| {
-                    if name.trim().is_empty() {
-                        return;
-                    }
-                    if let Err(e) = name_style_clusters(&state2, &cluster_ids2, &name) {
-                        show_error(&state2, &e);
-                        return;
-                    }
-                    on_done2();
-                    win2.close();
-                },
-            );
+    let rgba = image::load_from_memory(&jpeg).ok()?.into_rgba8();
+    Some(to_render_image(rgba))
+}
+
+impl Card {
+    fn start(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let lib = self.shared.lib.clone();
+        let face = self.face_id;
+        let task = cx.background_executor().spawn(async move {
+            match action {
+                Action::Existing(cid, name) => lib
+                    .set_style_face_character(face, cid)
+                    .map(|_| (Some(cid), name))
+                    .map_err(err),
+                Action::New(name) => (|| {
+                    let cid = lib.create_character(&name).map_err(err)?;
+                    lib.set_style_face_character(face, cid).map_err(err)?;
+                    let _ = lib.set_character_cover(cid, face);
+                    Ok((Some(cid), name))
+                })(),
+                Action::Ignore => lib
+                    .set_style_face_ignored(face)
+                    .map(|_| (None, String::new()))
+                    .map_err(err),
+            }
         });
+        cx.spawn_in(window, async move |this, cx| {
+            let r: Result<(Option<i64>, String), String> = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match r {
+                Ok((cid, name)) => {
+                    this.status = match cid {
+                        Some(cid) => Status::Assigned(cid, name),
+                        None => Status::Ignored,
+                    };
+                    cx.notify();
+                    let f = this.on_assigned.clone();
+                    f(window, cx);
+                }
+                Err(e) => window.push_notification(Notification::error(e), cx),
+            });
+        })
+        .detach();
     }
 
-    // Merge into an existing character.
-    if !characters.is_empty() {
-        root.append(&Separator::new(Orientation::Horizontal));
-        root.append(&Label::new(Some("Or merge into an existing character:")));
-        let labels: Vec<String> = characters.iter().map(|c| c.name.clone()).collect();
-        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let sl = StringList::new(&label_refs);
-        let drop = DropDown::new(Some(sl), gtk4::Expression::NONE);
-        // Pre-select the character from the last merge, if it still exists.
-        if let Some(&last) = state
-            .lib
-            .recent_ids(crate::db::RECENT_CHARACTERS_KEY)
-            .first()
-        {
-            if let Some(pos) = characters.iter().position(|c| c.id == last) {
-                drop.set_selected(pos as u32);
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.input.read(cx).value().trim().to_string();
+        if !name.is_empty() {
+            self.start(Action::New(name), window, cx);
+        }
+    }
+}
+
+impl Render for Card {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pic = match &self.image {
+            Some(img_data) => img(img_data.clone())
+                .size(px(110.0))
+                .aspect_ratio(1.0)
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div().size(px(110.0)).bg(rgb(0x2c2c33)).into_any_element(),
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .w(px(170.0))
+            .border_1()
+            .border_color(rgb(0x303036))
+            .rounded_md()
+            .child(pic);
+        match &self.status {
+            Status::Assigned(_, name) => {
+                card = card.child(label(format!("Assigned to {name}")));
+            }
+            Status::Ignored => card = card.child(label("Ignored")),
+            Status::Pending => {
+                let fid = self.face_id as usize;
+                let mut controls = div().flex().flex_col().gap_2().w_full();
+                if let Some(ch) = self.chooser.clone() {
+                    controls = controls.child(ch.clone()).child(
+                        Button::new(("assign", fid)).primary().label("Assign").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let Some(c) = ch.read(cx).selected().cloned() else { return };
+                                this.start(Action::Existing(c.id, c.name), window, cx);
+                            },
+                        )),
+                    );
+                }
+                controls = controls
+                    .child(Input::new(&self.input))
+                    .child(Button::new(("new", fid)).label("New character").on_click(cx.listener(
+                        |this, _, window, cx| this.create(window, cx),
+                    )))
+                    .child(Button::new(("ignore", fid)).label("Ignore").on_click(cx.listener(
+                        |this, _, window, cx| this.start(Action::Ignore, window, cx),
+                    )));
+                card = card.child(controls);
             }
         }
-        let merge = Button::with_label("Merge");
-        root.append(&drop);
-        root.append(&merge);
-        let state = state.clone();
-        let chars2 = characters.clone();
-        let win2 = win.clone();
-        let on_done2 = on_done.clone();
-        let cluster_ids = cluster_ids.clone();
-        merge.connect_clicked(move |_| {
-            let idx = drop.selected() as usize;
-            if let Some(c) = chars2.get(idx) {
-                if let Err(e) = assign_style_clusters_to_character(&state, &cluster_ids, c.id) {
-                    show_error(&state, &e);
-                    return;
-                }
-                on_done2();
-            }
-            win2.close();
+        card
+    }
+}
+
+/// A dialog to resolve every unidentified stylised face in one photo: one
+/// card per face. Each card resolves on its own. `on_assigned` runs after each
+/// successful per-face assignment. `on_closed` runs once, when the user
+/// presses "Done", with the character each face ended up in (`None` for an
+/// unresolved face), in the order of `face_ids`. `preselect` pre-selects the
+/// character of each card by position. A press of "Done" first assigns the
+/// selected character of every unresolved card.
+///
+/// The dialog closes only with the "Done" button. Escape and a click outside
+/// do not close it, so `on_closed` always runs.
+pub fn assign_style_faces_per_face_dialog(
+    shared: Arc<Shared>,
+    face_ids: Vec<i64>,
+    preselect: Vec<Option<i64>>,
+    on_assigned: impl Fn(&mut Window, &mut App) + 'static,
+    on_closed: impl Fn(Vec<Option<i64>>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if face_ids.is_empty() {
+        return;
+    }
+    let on_assigned: Done = Rc::new(on_assigned);
+    let on_closed: Rc<dyn Fn(Vec<Option<i64>>, &mut Window, &mut App)> = Rc::new(on_closed);
+    let lib = shared.lib.clone();
+    let bg = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |acx| {
+            let (chars, _) = bg.spawn(async move { load_characters(&lib) }).await;
+            let _ = acx.update(|window, cx| {
+                open_per_face(shared, face_ids, preselect, chars, on_assigned, on_closed, window, cx);
+            });
+        })
+        .detach();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_per_face(
+    shared: Arc<Shared>,
+    face_ids: Vec<i64>,
+    preselect: Vec<Option<i64>>,
+    chars: Vec<Character>,
+    on_assigned: Done,
+    on_closed: Rc<dyn Fn(Vec<Option<i64>>, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let n = face_ids.len();
+    let mut cards: Vec<Entity<Card>> = Vec::with_capacity(n);
+    for (i, &face_id) in face_ids.iter().enumerate() {
+        let chooser = (!chars.is_empty()).then(|| {
+            let pre = preselect.get(i).copied().flatten();
+            let chars = chars.clone();
+            cx.new(|_| Chooser::new(face_id, chars, pre, 130.0))
         });
+        let card_cell: Rc<std::cell::RefCell<Option<Entity<Card>>>> = Default::default();
+        let create: Done = {
+            let card_cell = card_cell.clone();
+            Rc::new(move |window, cx| {
+                if let Some(card) = card_cell.borrow().clone() {
+                    card.update(cx, |c, cx| c.create(window, cx));
+                }
+            })
+        };
+        let input = name_input(window, cx, create);
+        let card = cx.new(|cx| {
+            let lib = shared.lib.clone();
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let img_data = bg.spawn(async move { load_crop(&lib, face_id) }).await;
+                let _ = this.update(cx, |this: &mut Card, cx| {
+                    this.image = img_data;
+                    cx.notify();
+                });
+            })
+            .detach();
+            Card {
+                shared: shared.clone(),
+                face_id,
+                status: Status::Pending,
+                image: None,
+                chooser,
+                input,
+                on_assigned: on_assigned.clone(),
+            }
+        });
+        *card_cell.borrow_mut() = Some(card.clone());
+        cards.push(card);
     }
 
-    let cancel = Button::with_label("Cancel");
-    {
-        let win = win.clone();
-        cancel.connect_clicked(move |_| win.close());
-    }
-    root.append(&cancel);
+    let text = if n > 1 {
+        format!("{n} unidentified faces in this photo — assign each:")
+    } else {
+        "1 unidentified face in this photo:".to_string()
+    };
+    let cards = Rc::new(cards);
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let mut body = div().flex().flex_col().gap_2().py_2().child(label(text.clone())).child(
+            div()
+                .id("per-face-cards")
+                .flex()
+                .flex_row()
+                .gap_3()
+                .overflow_x_scroll()
+                .children(cards.iter().cloned()),
+        );
+        if n == 2 {
+            let c0 = cards[0].read(cx).chooser.clone();
+            let c1 = cards[1].read(cx).chooser.clone();
+            if let (Some(c0), Some(c1)) = (c0, c1) {
+                body = body.child(div().flex().flex_row().child(
+                    Button::new("swap").label("Swap").on_click(move |_, _, cx| {
+                        let a = c0.read(cx).sel;
+                        let b = c1.read(cx).sel;
+                        c0.update(cx, |c, cx| {
+                            c.sel = b;
+                            cx.notify();
+                        });
+                        c1.update(cx, |c, cx| {
+                            c.sel = a;
+                            cx.notify();
+                        });
+                    }),
+                ));
+            }
+        }
+        let done = {
+            let cards = cards.clone();
+            let shared = shared.clone();
+            let on_assigned = on_assigned.clone();
+            let on_closed = on_closed.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                finish(&shared, &cards, &on_assigned, &on_closed, window, cx)
+            }
+        };
+        dialog
+            .title("Assign to Character")
+            .w(px(540.0))
+            .close_button(false)
+            .overlay_closable(false)
+            .keyboard(false)
+            .child(body)
+            .footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .child(Button::new("done").primary().label("Done").on_click(done)),
+            )
+    });
+}
 
-    win.set_child(Some(&root));
-    win.present();
+/// Assign the selected character of each unresolved card, then close.
+fn finish(
+    shared: &Arc<Shared>,
+    cards: &Rc<Vec<Entity<Card>>>,
+    on_assigned: &Done,
+    on_closed: &Rc<dyn Fn(Vec<Option<i64>>, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut todo: Vec<(usize, i64, i64)> = Vec::new();
+    for (i, card) in cards.iter().enumerate() {
+        let c = card.read(cx);
+        if !matches!(c.status, Status::Pending) {
+            continue;
+        }
+        if let Some(sel) = c.chooser.as_ref().and_then(|ch| ch.read(cx).selected().cloned()) {
+            todo.push((i, c.face_id, sel.id));
+        }
+    }
+    let lib = shared.lib.clone();
+    let bg = cx.background_executor().clone();
+    let cards = cards.clone();
+    let on_assigned = on_assigned.clone();
+    let on_closed = on_closed.clone();
+    window
+        .spawn(cx, async move |acx| {
+            let results = bg
+                .spawn(async move {
+                    todo.into_iter()
+                        .map(|(i, face, cid)| (i, cid, lib.set_style_face_character(face, cid).map_err(err)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = acx.update(|window, cx| {
+                for (i, cid, r) in results {
+                    match r {
+                        Ok(()) => {
+                            cards[i].update(cx, |c, _| c.status = Status::Assigned(cid, String::new()));
+                            on_assigned(window, cx);
+                        }
+                        Err(e) => window.push_notification(Notification::error(e), cx),
+                    }
+                }
+                let resolved: Vec<Option<i64>> = cards
+                    .iter()
+                    .map(|c| match c.read(cx).status {
+                        Status::Assigned(cid, _) => Some(cid),
+                        _ => None,
+                    })
+                    .collect();
+                for card in cards.iter() {
+                    if let Some(image) = card.update(cx, |c, _| c.image.take()) {
+                        cx.drop_image(image, Some(window));
+                    }
+                }
+                window.close_dialog(cx);
+                on_closed(resolved, window, cx);
+            });
+        })
+        .detach();
 }

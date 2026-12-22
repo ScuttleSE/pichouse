@@ -1,12 +1,12 @@
 # GPUI port
 
-This file guides the port of the GTK4 UI (`src/ui/`) to GPUI
-(`src/bin/pichouse-gpui/`). The work happens on the `gpui` branch. `main`
-does not change until the merge.
+The GPUI UI is in `src/ui/`. The port from GTK4 is complete and merged to
+`main`. The GTK UI is removed. This file keeps the conventions, the pitfalls,
+and the list of open items.
 
 ## Build and test
 
-- Build: `cargo build --release --bin pichouse-gpui`.
+- Build: `cargo build --release`. The binary is `target/release/pichouse`.
 - The GPUI build needs Rust 1.100 or later and `libxkbcommon-x11-dev`.
 - No display is available on the build machine. The user runs the binary on
   a different machine and reports the results.
@@ -103,8 +103,7 @@ Phase 1 open items:
 - [ ] Tag entry: keyboard navigation in the suggestion list.
 - [ ] Sidebar: multi-select, folder drop on a virtual album, unfile by a drop
       on the New folders header.
-- [ ] `sidebar_nftree.rs` includes `src/ui/nftree.rs` by path. Move that file
-      when GTK goes away.
+- [x] `nftree.rs` moved into `src/ui/`.
 
 Phase 2: settings dialog and all panes.
 - [x] Settings window (`settings.rs`), toolbar button, Ctrl+,
@@ -147,4 +146,4 @@ Phase 5 (all written, untested):
       Remove Empty Albums
 - [ ] Not ported: progress bars (status text only), autoupload of files
       that the watcher finds, AI tag button in the properties panel.
-Phase 6: remove GTK and prepare CI for the merge.
+Phase 6: [x] GTK removed, binary renamed to `pichouse`, merged to `main`.

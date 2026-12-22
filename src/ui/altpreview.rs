@@ -1,180 +1,172 @@
-//! Alt-hover preview for the Faces and Characters tiles.
+//! Alt-hover preview for the People and Characters tiles.
 //!
-//! When the pointer is on a tile and the user holds Alt, the tile image shows a
-//! random full photo thumbnail from the group. A new photo shows every second.
-//! When the user releases Alt or the pointer leaves the tile, the face crop
-//! comes back.
+//! While the pointer is on a tile and the user holds Alt, the tile shows a
+//! random full photo thumbnail from the group. A new photo shows every
+//! second. When the user releases Alt or the pointer leaves the tile, the
+//! face crop comes back.
 
-use crate::model::Photo;
-use crate::thumb::Generator;
-use gtk4::gdk;
-use gtk4::glib;
-use gtk4::prelude::*;
-use gtk4::Image;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::*;
+use pichouse::model::Photo;
+
+use crate::grid::Source;
+use crate::Shared;
+
 /// The poll interval of the Alt state while the pointer is on a tile.
-const POLL_MS: u64 = 100;
+const POLL: Duration = Duration::from_millis(100);
 /// The interval between two random photos.
 const STEP: Duration = Duration::from_secs(1);
 
-struct TileState {
-    photos: RefCell<Option<Vec<Photo>>>,
-    saved: RefCell<Option<gdk::Paintable>>,
-    saved_icon: RefCell<Option<glib::GString>>,
-    active: Cell<bool>,
-    last: Cell<Option<Instant>>,
-    timer: RefCell<Option<glib::SourceId>>,
-    /// Bumped on each new request, so a late result does not show.
-    gen: Cell<u64>,
-    rng: Cell<u64>,
+#[derive(Default)]
+pub struct AltPreview {
+    /// The tile under the pointer, as the grid source of its photos.
+    hovered: Option<Source>,
+    /// Bumped on each hover change. An old poll task stops.
+    gen: u64,
+    photos: Option<Arc<Vec<Photo>>>,
+    loading: bool,
+    image: Option<Arc<RenderImage>>,
+    last: Option<Instant>,
+    rng: u64,
 }
 
-fn alt_held(w: &impl IsA<gtk4::Widget>) -> bool {
-    w.display()
-        .default_seat()
-        .and_then(|s| s.keyboard())
-        .map(|k| k.modifier_state().contains(gdk::ModifierType::ALT_MASK))
-        .unwrap_or(false)
+/// A view that shows Alt previews on its tiles.
+pub trait HasAlt: Sized + 'static {
+    fn alt(&mut self) -> &mut AltPreview;
+    fn alt_shared(&self) -> Arc<Shared>;
 }
 
-fn next_rand(st: &TileState) -> u64 {
-    let mut x = st.rng.get();
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    st.rng.set(x);
-    x
-}
+impl AltPreview {
+    /// The preview image of a tile, when the tile shows one now.
+    pub fn image_for(&self, src: &Source) -> Option<Arc<RenderImage>> {
+        (self.hovered.as_ref() == Some(src)).then(|| self.image.clone()).flatten()
+    }
 
-fn restore(image: &Image, st: &TileState) {
-    st.active.set(false);
-    st.last.set(None);
-    st.gen.set(st.gen.get().wrapping_add(1));
-    if let Some(p) = st.saved.borrow_mut().take() {
-        image.set_paintable(Some(&p));
-    } else if let Some(icon) = st.saved_icon.borrow_mut().take() {
-        image.set_icon_name(Some(&icon));
+    fn next_rand(&mut self) -> u64 {
+        if self.rng == 0 {
+            self.rng = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+                | 1;
+        }
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
     }
 }
 
-fn show_random(image: &Image, st: &Rc<TileState>, gen: &Arc<Generator>) {
-    let pick = {
-        let photos = st.photos.borrow();
-        let Some(list) = photos.as_ref() else { return };
-        let live: Vec<&Photo> = list.iter().filter(|p| !p.missing).collect();
-        if live.is_empty() {
-            return;
+/// The pointer entered (`on`) or left a tile.
+pub fn hover<V: HasAlt>(v: &mut V, src: Source, on: bool, window: &mut Window, cx: &mut Context<V>) {
+    let st = v.alt();
+    if !on && st.hovered.as_ref() != Some(&src) {
+        return;
+    }
+    st.gen += 1;
+    st.photos = None;
+    st.loading = false;
+    st.last = None;
+    if let Some(img) = st.image.take() {
+        cx.drop_image(img, Some(window));
+    }
+    st.hovered = on.then_some(src);
+    cx.notify();
+    if !on {
+        return;
+    }
+    let gen = st.gen;
+    cx.spawn_in(window, async move |this, cx| loop {
+        cx.background_executor().timer(POLL).await;
+        let ok = this.update_in(cx, |v, window, cx| {
+            if v.alt().gen != gen {
+                return false;
+            }
+            tick(v, window.modifiers().alt, window, cx);
+            true
+        });
+        if !matches!(ok, Ok(true)) {
+            break;
         }
-        live[(next_rand(st) % live.len() as u64) as usize].clone()
+    })
+    .detach();
+}
+
+fn tick<V: HasAlt>(v: &mut V, alt: bool, window: &mut Window, cx: &mut Context<V>) {
+    let shared = v.alt_shared();
+    let st = v.alt();
+    if !alt {
+        st.last = None;
+        if let Some(img) = st.image.take() {
+            cx.drop_image(img, Some(window));
+            cx.notify();
+        }
+        return;
+    }
+    let Some(src) = st.hovered.clone() else { return };
+    let gen = st.gen;
+    let Some(photos) = st.photos.clone() else {
+        if !st.loading {
+            st.loading = true;
+            let lib = shared.lib.clone();
+            let work = cx.background_executor().spawn(async move { load_photos(&lib, &src) });
+            cx.spawn(async move |this, cx| {
+                let list = work.await;
+                let _ = this.update(cx, |v, _| {
+                    let st = v.alt();
+                    if st.gen == gen {
+                        st.photos = Some(Arc::new(list));
+                    }
+                });
+            })
+            .detach();
+        }
+        return;
     };
-    let token = st.gen.get().wrapping_add(1);
-    st.gen.set(token);
-    let gen = gen.clone();
-    let image = image.downgrade();
-    let st = st.clone();
-    glib::MainContext::default().spawn_local(async move {
-        let bytes = gtk4::gio::spawn_blocking(move || {
-            gen.get(&pick.hash, std::path::Path::new(&pick.path), pick.orientation)
-                .ok()
-        })
-        .await
-        .ok()
-        .flatten();
-        if st.gen.get() != token || !st.active.get() {
-            return;
-        }
-        let (Some(image), Some(bytes)) = (image.upgrade(), bytes) else { return };
-        if let Some(tex) = super::util::texture_from_bytes(&bytes) {
-            image.set_paintable(Some(&tex));
-        }
+    if st.last.is_some_and(|t| t.elapsed() < STEP) {
+        return;
+    }
+    let live: Vec<&Photo> = photos.iter().filter(|p| !p.missing).collect();
+    if live.is_empty() {
+        return;
+    }
+    let pick = live[(st.next_rand() % live.len() as u64) as usize].clone();
+    st.last = Some(Instant::now());
+    let thumbs = shared.gen.clone();
+    let work = cx.background_executor().spawn(async move {
+        let bytes = thumbs.get(&pick.hash, std::path::Path::new(&pick.path), pick.orientation).ok()?;
+        let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        Some(crate::thumbs::to_render_image(rgba))
     });
+    cx.spawn_in(window, async move |this, cx| {
+        let Some(img) = work.await else { return };
+        let _ = this.update_in(cx, |v, window, cx| {
+            let st = v.alt();
+            if st.gen != gen || !window.modifiers().alt {
+                cx.drop_image(img, Some(window));
+                return;
+            }
+            if let Some(old) = st.image.replace(img) {
+                cx.drop_image(old, Some(window));
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
-/// Wire the Alt preview on one tile. `hover` is the widget that tracks the
-/// pointer. `image` is the tile image. `load` returns the group photos. The
-/// code calls `load` one time, the first time the user holds Alt.
-pub fn attach(
-    hover: &impl IsA<gtk4::Widget>,
-    image: &Image,
-    gen: Arc<Generator>,
-    load: impl Fn() -> Vec<Photo> + 'static,
-) {
-    let seed = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
-        ^ (image.as_ptr() as u64))
-        | 1;
-    let st = Rc::new(TileState {
-        photos: RefCell::new(None),
-        saved: RefCell::new(None),
-        saved_icon: RefCell::new(None),
-        active: Cell::new(false),
-        last: Cell::new(None),
-        timer: RefCell::new(None),
-        gen: Cell::new(0),
-        rng: Cell::new(seed),
-    });
-    let load = Rc::new(load);
-
-    let motion = gtk4::EventControllerMotion::new();
-    {
-        let st = st.clone();
-        let image = image.downgrade();
-        motion.connect_enter(move |ctrl, _, _| {
-            if let Some(id) = st.timer.borrow_mut().take() {
-                id.remove();
-            }
-            let widget = ctrl.widget();
-            let st2 = st.clone();
-            let image = image.clone();
-            let gen = gen.clone();
-            let load = load.clone();
-            let tick = move || {
-                let Some(image) = image.upgrade() else {
-                    st2.timer.borrow_mut().take();
-                    return glib::ControlFlow::Break;
-                };
-                if alt_held(&widget) {
-                    if !st2.active.get() {
-                        st2.active.set(true);
-                        *st2.saved.borrow_mut() = image.paintable();
-                        *st2.saved_icon.borrow_mut() = image.icon_name();
-                        if st2.photos.borrow().is_none() {
-                            *st2.photos.borrow_mut() = Some(load());
-                        }
-                    }
-                    let due = st2.last.get().map(|t| t.elapsed() >= STEP).unwrap_or(true);
-                    if due {
-                        st2.last.set(Some(Instant::now()));
-                        show_random(&image, &st2, &gen);
-                    }
-                } else if st2.active.get() {
-                    restore(&image, &st2);
-                }
-                glib::ControlFlow::Continue
-            };
-            let id = glib::timeout_add_local(Duration::from_millis(POLL_MS), tick);
-            *st.timer.borrow_mut() = Some(id);
-        });
+/// The photos of a tile. The queries match the grid sources.
+fn load_photos(lib: &pichouse::db::Library, src: &Source) -> Vec<Photo> {
+    match src {
+        Source::Person(id) => lib.photos_of_person(*id),
+        Source::Cluster(id) => lib.photos_in_cluster(*id),
+        Source::Character(id) => lib.photos_of_character(*id),
+        Source::StyleCluster(id) => lib.photos_in_style_cluster(*id),
+        _ => Ok(Vec::new()),
     }
-    {
-        let st = st.clone();
-        let image = image.downgrade();
-        motion.connect_leave(move |_| {
-            if let Some(id) = st.timer.borrow_mut().take() {
-                id.remove();
-            }
-            if st.active.get() {
-                if let Some(image) = image.upgrade() {
-                    restore(&image, &st);
-                }
-            }
-        });
-    }
-    hover.add_controller(motion);
+    .unwrap_or_default()
 }

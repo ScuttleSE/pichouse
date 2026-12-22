@@ -1,404 +1,320 @@
-//! Stylised face (character) settings pane.
-//!
-//! Each control writes the in-memory config and the db setting on change. The
-//! pane downloads the models and starts a scan. The feature is off by default.
+//! Settings pane: Characters (stylised face detection and grouping).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
-use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, CheckButton, DropDown, Label, Orientation, Scale, Separator, SpinButton,
-    StringList,
+use gpui_kit::component::input::InputState;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::prefs;
+use pichouse::styleface::cluster::{
+    DEFAULT_EPSILON, DEFAULT_MAX_DIST, DEFAULT_MIN_CLUSTER_SIZE, DEFAULT_MIN_SAMPLES,
 };
+use pichouse::styleface::models::{self, ModelEntry, ModelKind};
 
-use crate::styleface::models;
+use crate::settings::{self as s, SettingsEvent};
+use crate::Shared;
 
-use super::prefs;
-use super::state::AppState;
-
-/// Build the Characters settings pane.
-pub fn characters_pane(state: &Rc<AppState>) -> GtkBox {
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-
-    let intro = Label::new(Some(
-        "Detect stylised faces in anime, cartoon, and furry art, and group them \
-         by character. All processing stays on your machine. The models download \
-         on first use (about 100 MB).",
-    ));
-    intro.set_xalign(0.0);
-    intro.set_wrap(true);
-    root.append(&intro);
-
-    let cfg = state.style_face_config.borrow().clone();
-
-    let enabled = CheckButton::with_label("Enable stylised face detection");
-    enabled.set_active(cfg.enabled);
-    {
-        let state = state.clone();
-        enabled.connect_toggled(move |b| {
-            state.style_face_config.borrow_mut().enabled = b.is_active();
-            let _ = state.lib.set_setting(
-                prefs::KEY_STYLEFACE_ENABLED,
-                prefs::bool_to_str(b.is_active()),
-            );
-        });
-    }
-    root.append(&enabled);
-
-    let autoscan = CheckButton::with_label("Scan new photos automatically");
-    autoscan.set_active(cfg.autoscan);
-    {
-        let state = state.clone();
-        autoscan.connect_toggled(move |b| {
-            state.style_face_config.borrow_mut().autoscan = b.is_active();
-            let _ = state.lib.set_setting(
-                prefs::KEY_STYLEFACE_AUTOSCAN,
-                prefs::bool_to_str(b.is_active()),
-            );
-        });
-    }
-    root.append(&autoscan);
-
-    root.append(&Separator::new(Orientation::Horizontal));
-
-    let cat = models::catalog();
-
-    // Detector dropdown.
-    let det_entries: Vec<_> = cat
-        .iter()
-        .filter(|e| e.kind == models::ModelKind::Detector)
-        .cloned()
-        .collect();
-    let det_labels: Vec<&str> = det_entries.iter().map(|e| e.label).collect();
-    let det_list = StringList::new(&det_labels);
-    let det_drop = DropDown::new(Some(det_list), gtk4::Expression::NONE);
-    let cur_det = state
-        .lib
-        .get_setting(prefs::KEY_STYLEFACE_DETECTOR_ID, models::DEFAULT_DETECTOR_ID)
-        .unwrap_or_else(|_| models::DEFAULT_DETECTOR_ID.to_string());
-    if let Some(pos) = det_entries.iter().position(|e| e.id == cur_det) {
-        det_drop.set_selected(pos as u32);
-    }
-    let det_row = GtkBox::new(Orientation::Horizontal, 6);
-    det_row.append(&Label::new(Some("Detector model")));
-    det_row.append(&det_drop);
-    root.append(&det_row);
-
-    // Embedder dropdown.
-    let embed_entries: Vec<_> = cat
-        .iter()
-        .filter(|e| e.kind == models::ModelKind::Embedding)
-        .cloned()
-        .collect();
-    let embed_labels: Vec<&str> = embed_entries.iter().map(|e| e.label).collect();
-    let embed_list = StringList::new(&embed_labels);
-    let embed_drop = DropDown::new(Some(embed_list), gtk4::Expression::NONE);
-    let cur_embed = state
-        .lib
-        .get_setting(
-            prefs::KEY_STYLEFACE_EMBEDDING_ID,
-            models::DEFAULT_EMBEDDING_ID,
-        )
-        .unwrap_or_else(|_| models::DEFAULT_EMBEDDING_ID.to_string());
-    if let Some(pos) = embed_entries.iter().position(|e| e.id == cur_embed) {
-        embed_drop.set_selected(pos as u32);
-    }
-    let embed_row = GtkBox::new(Orientation::Horizontal, 6);
-    embed_row.append(&Label::new(Some("Embedding model")));
-    embed_row.append(&embed_drop);
-    root.append(&embed_row);
-
-    let warn = Label::new(Some(
-        "Changing a model needs a full re-scan so all faces use the new model.",
-    ));
-    warn.set_xalign(0.0);
-    warn.set_wrap(true);
-    warn.add_css_class("dim-label");
-    root.append(&warn);
-
-    let btn_row = GtkBox::new(Orientation::Horizontal, 6);
-    let download = Button::with_label("Download models");
-    let scan = Button::with_label("Scan for stylised faces now");
-    btn_row.append(&download);
-    btn_row.append(&scan);
-    root.append(&btn_row);
-
-    root.append(&Separator::new(Orientation::Horizontal));
-    root.append(&grouping_section(state));
-    root.append(&super::settings_faces::show_ignored_check(state));
-
-    let hint = Label::new(Some(
-        "Manage and name characters in the Characters section of the Library \
-         sidebar.",
-    ));
-    hint.set_xalign(0.0);
-    hint.set_wrap(true);
-    hint.add_css_class("dim-label");
-    root.append(&hint);
-
-    {
-        let state = state.clone();
-        let det_entries = det_entries.clone();
-        let embed_entries = embed_entries.clone();
-        let det_drop2 = det_drop.clone();
-        let embed_drop2 = embed_drop.clone();
-        download.connect_clicked(move |_| {
-            let di = det_drop2.selected() as usize;
-            let ei = embed_drop2.selected() as usize;
-            let (Some(det), Some(embed)) = (det_entries.get(di), embed_entries.get(ei)) else {
-                return;
-            };
-            super::stylefacescan::download_models(
-                &state,
-                det.id.to_string(),
-                embed.id.to_string(),
-            );
-        });
-    }
-
-    {
-        let state = state.clone();
-        scan.connect_clicked(move |_| {
-            super::stylefacescan::scan_style_faces(&state);
-        });
-    }
-
-    root.append(&Separator::new(Orientation::Horizontal));
-
-    let reset = Button::with_label("Delete all stylised face data");
-    reset.add_css_class("destructive-action");
-    reset.set_halign(gtk4::Align::Start);
-    {
-        let state = state.clone();
-        reset.connect_clicked(move |_| {
-            let state2 = state.clone();
-            super::dialogs::confirm(
-                &state,
-                None,
-                "Delete all stylised face data",
-                "Delete every detected stylised face, character, and grouping? \
-                 Photos on disk are not affected. This cannot be undone.",
-                move || {
-                    delete_all(&state2);
-                },
-            );
-        });
-    }
-    root.append(&reset);
-
-    root
+pub struct CharactersPane {
+    shared: Arc<Shared>,
+    enabled: bool,
+    autoscan: bool,
+    show_ignored: bool,
+    detectors: Vec<ModelEntry>,
+    embedders: Vec<ModelEntry>,
+    detector_id: String,
+    embedding_id: String,
+    max_dist: Entity<InputState>,
+    epsilon: Entity<InputState>,
+    min_samples: Entity<InputState>,
+    min_size: Entity<InputState>,
+    confirm_delete: bool,
+    confirm_full: bool,
+    _subs: Vec<Subscription>,
 }
 
-/// Build the Grouping section: the match strictness slider, the epsilon
-/// slider, the minimum samples spin button, and the "Regroup now" button.
-fn grouping_section(state: &Rc<AppState>) -> GtkBox {
-    let bx = GtkBox::new(Orientation::Vertical, 4);
-    let title = Label::new(None);
-    title.set_markup("<b>Grouping</b>");
-    title.set_xalign(0.0);
-    bx.append(&title);
+impl EventEmitter<SettingsEvent> for CharactersPane {}
 
-    let cfg = state.style_face_config.borrow().clone();
+/// A `check` for `bound_input`: a decimal number in `lo..=hi`, with 2 digits.
+fn float_range(lo: f32, hi: f32) -> impl Fn(&str) -> Option<String> {
+    move |t| t.trim().parse::<f32>().ok().map(|v| format!("{:.2}", v.clamp(lo, hi)))
+}
 
-    let strict = slider(
-        &bx,
-        "Match strictness",
-        "The largest distance from a face to its group centre. Lower values \
-         make more, smaller groups and more unclear faces. Higher values make \
-         larger groups that can mix characters. Default: 0.15.",
-        0.05,
-        0.30,
-        0.01,
-        cfg.cluster_max_dist as f64,
-    );
-    {
-        let state = state.clone();
-        strict.connect_value_changed(move |s| {
-            let v = s.value() as f32;
-            state.style_face_config.borrow_mut().cluster_max_dist = v;
-            let _ = state
-                .lib
-                .set_setting(prefs::KEY_STYLEFACE_CLUSTER_MAX_DIST, &format!("{v:.2}"));
-        });
+impl CharactersPane {
+    pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let catalog = models::catalog();
+        let detectors: Vec<ModelEntry> =
+            catalog.iter().filter(|e| e.kind == ModelKind::Detector).cloned().collect();
+        let embedders: Vec<ModelEntry> =
+            catalog.iter().filter(|e| e.kind == ModelKind::Embedding).cloned().collect();
+        let mut subs = Vec::new();
+        let (max_dist, a) = s::bound_input(
+            &shared,
+            prefs::KEY_STYLEFACE_CLUSTER_MAX_DIST,
+            &format!("{DEFAULT_MAX_DIST:.2}"),
+            float_range(0.05, 0.30),
+            None,
+            window,
+            cx,
+        );
+        let (epsilon, b) = s::bound_input(
+            &shared,
+            prefs::KEY_STYLEFACE_CLUSTER_EPSILON,
+            &format!("{DEFAULT_EPSILON:.2}"),
+            float_range(0.0, 0.50),
+            None,
+            window,
+            cx,
+        );
+        let (min_samples, c) = s::bound_input(
+            &shared,
+            prefs::KEY_STYLEFACE_MIN_SAMPLES,
+            &DEFAULT_MIN_SAMPLES.to_string(),
+            s::int_range(1, 10),
+            None,
+            window,
+            cx,
+        );
+        let (min_size, d) = s::bound_input(
+            &shared,
+            prefs::KEY_STYLEFACE_MIN_CLUSTER_SIZE,
+            &DEFAULT_MIN_CLUSTER_SIZE.to_string(),
+            s::int_range(2, 50),
+            None,
+            window,
+            cx,
+        );
+        subs.extend([a, b, c, d]);
+        CharactersPane {
+            enabled: s::get_bool(&shared, prefs::KEY_STYLEFACE_ENABLED, false),
+            autoscan: s::get_bool(&shared, prefs::KEY_STYLEFACE_AUTOSCAN, false),
+            show_ignored: s::get_bool(&shared, prefs::KEY_SIDEBAR_SHOW_IGNORED, false),
+            detector_id: s::get_str(
+                &shared,
+                prefs::KEY_STYLEFACE_DETECTOR_ID,
+                models::DEFAULT_DETECTOR_ID,
+            ),
+            embedding_id: s::get_str(
+                &shared,
+                prefs::KEY_STYLEFACE_EMBEDDING_ID,
+                models::DEFAULT_EMBEDDING_ID,
+            ),
+            detectors,
+            embedders,
+            max_dist,
+            epsilon,
+            min_samples,
+            min_size,
+            confirm_delete: false,
+            confirm_full: false,
+            shared,
+            _subs: subs,
+        }
     }
 
-    let eps = slider(
-        &bx,
-        "Group merging (epsilon)",
-        "Higher values merge near groups into fewer, larger groups. Zero makes \
-         the smallest groups. Default: 0.00.",
-        0.0,
-        0.50,
-        0.01,
-        cfg.cluster_epsilon as f64,
-    );
-    {
-        let state = state.clone();
-        eps.connect_value_changed(move |s| {
-            let v = s.value() as f32;
-            state.style_face_config.borrow_mut().cluster_epsilon = v;
-            let _ = state
-                .lib
-                .set_setting(prefs::KEY_STYLEFACE_CLUSTER_EPSILON, &format!("{v:.2}"));
-        });
-    }
-
-    let row = GtkBox::new(Orientation::Horizontal, 6);
-    let l = Label::new(Some("Minimum samples"));
-    l.set_xalign(0.0);
-    l.set_width_chars(26);
-    row.append(&l);
-    let spin = SpinButton::with_range(1.0, 10.0, 1.0);
-    spin.set_value(cfg.min_samples as f64);
-    row.append(&spin);
-    bx.append(&row);
-    let h = Label::new(Some(
-        "Higher values stop chains of similar faces from linking two \
-         characters into one group. Default: 3.",
-    ));
-    h.set_xalign(0.0);
-    h.set_wrap(true);
-    h.add_css_class("dim-label");
-    bx.append(&h);
-    {
-        let state = state.clone();
-        spin.connect_value_changed(move |s| {
-            let v = s.value_as_int().max(1) as usize;
-            state.style_face_config.borrow_mut().min_samples = v;
-            let _ = state
-                .lib
-                .set_setting(prefs::KEY_STYLEFACE_MIN_SAMPLES, &v.to_string());
-        });
-    }
-
-    let row = GtkBox::new(Orientation::Horizontal, 6);
-    let l = Label::new(Some("Minimum group size"));
-    l.set_xalign(0.0);
-    l.set_width_chars(26);
-    row.append(&l);
-    let size_spin = SpinButton::with_range(2.0, 50.0, 1.0);
-    size_spin.set_value(cfg.min_cluster_size as f64);
-    row.append(&size_spin);
-    bx.append(&row);
-    let h = Label::new(Some(
-        "Higher values make fewer small groups. Faces in a smaller group go \
-         to Unclear. Default: 2.",
-    ));
-    h.set_xalign(0.0);
-    h.set_wrap(true);
-    h.add_css_class("dim-label");
-    bx.append(&h);
-    {
-        let state = state.clone();
-        size_spin.connect_value_changed(move |s| {
-            let v = s.value_as_int().max(2) as usize;
-            state.style_face_config.borrow_mut().min_cluster_size = v;
-            let _ = state
-                .lib
-                .set_setting(prefs::KEY_STYLEFACE_MIN_CLUSTER_SIZE, &v.to_string());
-        });
-    }
-
-    let regroup = Button::with_label("Regroup now");
-    regroup.set_halign(gtk4::Align::Start);
-    regroup.set_tooltip_text(Some(
-        "Put ungrouped faces into the nearest group. Make new groups from \
-         the newest 5,000 noise faces. Existing groups do not change. Takes \
-         seconds.",
-    ));
-    {
-        let state = state.clone();
-        regroup.connect_clicked(move |_| {
-            super::stylefacescan::recluster_now(&state);
-        });
-    }
-    bx.append(&regroup);
-
-    let full = Button::with_label("Full regroup…");
-    full.set_halign(gtk4::Align::Start);
-    full.set_tooltip_text(Some(
-        "Group every unnamed stylised face again with HDBSCAN. Slow on a \
-         large library.",
-    ));
-    {
-        let state = state.clone();
-        full.connect_clicked(move |_| {
-            let st = state.clone();
-            super::dialogs::confirm(
-                &state,
-                None,
-                "Full regroup",
-                "\"Regroup now\" puts ungrouped faces into the nearest existing \
-                 group and makes new groups from the newest 5,000 noise faces. \
-                 Existing groups do not change.\n\n\
-                 \"Full regroup\" groups every unnamed stylised face again with \
-                 HDBSCAN:\n\
-                 • Unnamed groups can split, merge, or get new ids.\n\
-                 • Characters keep their faces.\n\
-                 • On a large library it can take hours. It uses one CPU core.\n\
-                 • You can use the app during the run.\n\
-                 • Cancel discards the result, but the work continues in the \
-                 background until it completes.\n\n\
-                 Start a full regroup?",
-                move || super::stylefacescan::full_regroup(&st),
+    fn model_row(
+        &self,
+        label: &'static str,
+        entries: &[ModelEntry],
+        current: &str,
+        detector: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut buttons = div().flex().flex_row().gap_1();
+        for (i, e) in entries.iter().enumerate() {
+            let id = e.id;
+            let on = id == current;
+            buttons = buttons.child(
+                s::button((if detector { "det" } else { "emb" }, i), e.label, cx.listener(
+                    move |this, _, _, cx| {
+                        if detector {
+                            this.detector_id = id.to_string();
+                            s::set_str(&this.shared, prefs::KEY_STYLEFACE_DETECTOR_ID, id);
+                        } else {
+                            this.embedding_id = id.to_string();
+                            s::set_str(&this.shared, prefs::KEY_STYLEFACE_EMBEDDING_ID, id);
+                        }
+                        cx.notify();
+                    },
+                ))
+                .when(on, |d| d.bg(rgb(0x2f4f7f))),
             );
-        });
+        }
+        s::row(label, buttons)
     }
-    bx.append(&full);
-    bx
 }
 
-/// Add a labelled slider with a help line to `parent`. Returns the slider.
-fn slider(
-    parent: &GtkBox,
-    label: &str,
-    help: &str,
-    min: f64,
-    max: f64,
-    step: f64,
-    value: f64,
-) -> Scale {
-    let row = GtkBox::new(Orientation::Horizontal, 6);
-    let l = Label::new(Some(label));
-    l.set_xalign(0.0);
-    l.set_width_chars(26);
-    row.append(&l);
-    let s = Scale::with_range(Orientation::Horizontal, min, max, step);
-    s.set_digits(2);
-    s.set_draw_value(true);
-    s.set_hexpand(true);
-    s.set_value(value);
-    row.append(&s);
-    parent.append(&row);
-    let h = Label::new(Some(help));
-    h.set_xalign(0.0);
-    h.set_wrap(true);
-    h.add_css_class("dim-label");
-    parent.append(&h);
-    s
-}
-
-/// Clear every stylised face, character, and grouping, plus the crop cache.
-fn delete_all(state: &Rc<AppState>) {
-    if let Err(e) = state.lib.delete_all_style_face_data() {
-        super::state::show_error(state, &e.to_string());
-        return;
+impl Render for CharactersPane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let det = self.model_row(
+            "Detector model",
+            &self.detectors.clone(),
+            &self.detector_id.clone(),
+            true,
+            cx,
+        );
+        let emb = self.model_row(
+            "Embedding model",
+            &self.embedders.clone(),
+            &self.embedding_id.clone(),
+            false,
+            cx,
+        );
+        let status_btn = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            s::button(
+                id,
+                label,
+                cx.listener(move |_, _, _, cx| {
+                    use crate::settings::FaceJob;
+                    let job = match id {
+                        "sf-download" => FaceJob::StyleDownload,
+                        "sf-scan" => FaceJob::StyleScan,
+                        _ => FaceJob::StyleRegroup,
+                    };
+                    cx.emit(SettingsEvent::FaceJob(job))
+                }),
+            )
+        };
+        let delete_label = if self.confirm_delete {
+            "Click again to delete all stylised face data"
+        } else {
+            "Delete all stylised face data"
+        };
+        s::pane()
+            .child(s::hint(
+                "Detect stylised faces in anime, cartoon, and furry art, and group them by \
+                 character. All processing stays on your machine. The models download on \
+                 first use (about 100 MB).",
+            ))
+            .child(s::checkbox(
+                "sf-enabled",
+                "Enable stylised face detection",
+                self.enabled,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.enabled = *v;
+                    s::set_bool(&this.shared, prefs::KEY_STYLEFACE_ENABLED, *v);
+                    cx.notify();
+                }),
+            ))
+            .child(s::checkbox(
+                "sf-autoscan",
+                "Scan new photos automatically",
+                self.autoscan,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.autoscan = *v;
+                    s::set_bool(&this.shared, prefs::KEY_STYLEFACE_AUTOSCAN, *v);
+                    cx.notify();
+                }),
+            ))
+            .child(det)
+            .child(emb)
+            .child(s::hint(
+                "Changing a model needs a full re-scan so all faces use the new model.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(status_btn("sf-download", "Download models", cx))
+                    .child(status_btn("sf-scan", "Scan for stylised faces now", cx)),
+            )
+            .child(s::section("Grouping"))
+            .child(s::row("Match strictness (0.05 to 0.30)", s::field(&self.max_dist, 80.0)))
+            .child(s::hint(
+                "The largest distance from a face to its group centre. Lower values make more, \
+                 smaller groups and more unclear faces. Higher values make larger groups that \
+                 can mix characters. Default: 0.15.",
+            ))
+            .child(s::row("Group merging, epsilon (0 to 0.50)", s::field(&self.epsilon, 80.0)))
+            .child(s::hint(
+                "Higher values merge near groups into fewer, larger groups. Zero makes the \
+                 smallest groups. Default: 0.00.",
+            ))
+            .child(s::row("Minimum samples (1 to 10)", s::field(&self.min_samples, 80.0)))
+            .child(s::hint(
+                "Higher values stop chains of similar faces from linking two characters into \
+                 one group. Default: 3.",
+            ))
+            .child(s::row("Minimum group size (2 to 50)", s::field(&self.min_size, 80.0)))
+            .child(s::hint(
+                "Higher values make fewer small groups. Faces in a smaller group go to \
+                 Unclear. Default: 2.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(status_btn("sf-regroup", "Regroup now", cx))
+                    .child(s::button(
+                        "sf-full",
+                        if self.confirm_full {
+                            "Click again to run a full regroup (can take hours)"
+                        } else {
+                            "Full regroup…"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            if !this.confirm_full {
+                                this.confirm_full = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.confirm_full = false;
+                            cx.notify();
+                            cx.emit(SettingsEvent::FaceJob(crate::settings::FaceJob::StyleFullRegroup))
+                        }),
+                    )),
+            )
+            .child(s::checkbox(
+                "sf-show-ignored",
+                "Show ignored faces in the sidebar",
+                self.show_ignored,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.show_ignored = *v;
+                    s::set_bool(&this.shared, prefs::KEY_SIDEBAR_SHOW_IGNORED, *v);
+                    cx.emit(SettingsEvent::LibraryChanged);
+                    cx.notify();
+                }),
+            ))
+            .child(s::hint(
+                "Manage and name characters in the Characters section of the Library sidebar.",
+            ))
+            .child(s::section("Reset"))
+            .child(
+                s::button(
+                    "sf-delete",
+                    delete_label,
+                    cx.listener(|this, _, _, cx| {
+                        if !this.confirm_delete {
+                            this.confirm_delete = true;
+                            cx.notify();
+                            return;
+                        }
+                        this.confirm_delete = false;
+                        cx.notify();
+                        let lib = this.shared.lib.clone();
+                        let work = cx.background_executor().spawn(async move {
+                            lib.delete_all_style_face_data().map_err(|e| e.to_string())?;
+                            if let Err(e) = pichouse::db::remove_style_face_thumbs_database() {
+                                log::warn!("remove style face thumbs db: {e}");
+                            }
+                            Ok::<(), String>(())
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let msg = match work.await {
+                                Ok(()) => "All stylised face data deleted".to_string(),
+                                Err(e) => format!("Delete stylised face data failed: {e}"),
+                            };
+                            this.update(cx, |_, cx| {
+                                cx.emit(SettingsEvent::LibraryChanged);
+                                cx.emit(SettingsEvent::Status(msg));
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }),
+                )
+                .text_color(rgb(0xe06060)),
+            )
     }
-    *state.style_face_thumbs.borrow_mut() = None;
-    if let Err(e) = crate::db::remove_style_face_thumbs_database() {
-        log::warn!("remove style face thumbs db: {e}");
-    }
-    if let Some(sb) = state.sidebar.borrow().as_ref() {
-        sb.reload_deferred();
-    }
-    state.grid().refresh_face_scanned();
-    super::state::show_message(
-        state,
-        "Stylised face data deleted",
-        "All detected stylised faces, characters, and groupings were removed.",
-    );
 }

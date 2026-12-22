@@ -1,345 +1,306 @@
-//! Right-hand properties panel: a tabbed panel with "Pic Info" and "Tags".
+//! The right-hand properties panel with "Pic Info", "Tags", and "Edit" tabs.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+#![allow(dead_code)]
 
-use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, Label, Notebook, Orientation, ScrolledWindow, Separator,
-};
+use std::sync::Arc;
 
-use crate::model::{Photo, Tag, TagSource};
+use crate::tagentry::{TagEntry, TagEntryEvent};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use pichouse::db::tags::GroupTag;
+use pichouse::model::Photo;
 
-use super::editor::EditPanel;
-use super::state::{show_error, AppState};
-use super::util::{escape_markup, format_unix, human_size};
+use crate::Shared;
 
-/// The right-hand properties panel.
-pub struct Properties {
-    root: Notebook,
-    title: Label,
-    location: Label,
-    size: Label,
-    date: Label,
-    dims: Label,
-
-    tag_list: GtkBox,
-    /// The tag input row. `bind_state` adds the autocomplete entry to it.
-    tag_row: GtkBox,
-    tag_input: RefCell<Option<Rc<super::tagentry::TagEntry>>>,
-    tag_now: Button,
-
-    edit: Rc<EditPanel>,
-
-    current: RefCell<Option<Photo>>,
-    state: RefCell<Option<Rc<AppState>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Info,
+    Tags,
+    Edit,
 }
+
+pub enum PropertiesEvent {
+    TagsChanged,
+}
+
+pub struct Properties {
+    shared: Arc<Shared>,
+    photos: Vec<Photo>,
+    tags: Vec<GroupTag>,
+    tab: Tab,
+    input: Entity<TagEntry>,
+    pub editor: Entity<crate::editor::EditPanel>,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<PropertiesEvent> for Properties {}
 
 impl Properties {
-    /// Build the panel. `bind_state` must be called once before use.
-    pub fn new() -> Rc<Properties> {
-        let title = bold_label("Properties");
-        let location = value_label();
-        let size = value_label();
-        let date = value_label();
-        let dims = value_label();
-
-        let info = GtkBox::new(Orientation::Vertical, 4);
-        info.set_margin_top(8);
-        info.set_margin_bottom(8);
-        info.set_margin_start(8);
-        info.set_margin_end(8);
-        info.append(&title);
-        info.append(&Separator::new(Orientation::Horizontal));
-        info.append(&field("Location", &location));
-        info.append(&field("File Size", &size));
-        info.append(&field("File Date", &date));
-        info.append(&field("Dimensions", &dims));
-
-        let tag_list = GtkBox::new(Orientation::Vertical, 2);
-        let tag_row = GtkBox::new(Orientation::Horizontal, 4);
-        let tag_now = Button::with_label("Tag this photo with AI");
-
-        let notebook = Notebook::new();
-        notebook.set_size_request(260, -1);
-        notebook.append_page(&info, Some(&Label::new(Some("Pic Info"))));
-
-        let edit = EditPanel::new();
-
-        let props = Rc::new(Properties {
-            root: notebook,
-            title,
-            location,
-            size,
-            date,
-            dims,
-            tag_list,
-            tag_row,
-            tag_input: RefCell::new(None),
-            tag_now,
-            edit,
-            current: RefCell::new(None),
-            state: RefCell::new(None),
+    pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let lib = shared.lib.clone();
+        let input = cx.new(|cx| TagEntry::new(lib, "Add a tag…", window, cx));
+        let sub = cx.subscribe(&input, |this, _, ev: &TagEntryEvent, cx| {
+            let TagEntryEvent::Submit(names) = ev;
+            this.add(names, cx);
         });
-
-        let tags_tab = props.build_tags_tab();
-        props
-            .root
-            .append_page(&tags_tab, Some(&Label::new(Some("Tags"))));
-        props
-            .root
-            .append_page(props.edit.widget(), Some(&Label::new(Some("Edit"))));
-
-        props.clear();
-        props
+        let editor = cx.new(|cx| crate::editor::EditPanel::new(shared.clone(), window, cx));
+        Properties {
+            editor,
+            shared,
+            photos: Vec::new(),
+            tags: Vec::new(),
+            tab: Tab::Info,
+            input,
+            _subs: vec![sub],
+        }
     }
 
-    /// Give the panel access to shared state and wire tag actions.
-    pub fn bind_state(self: &Rc<Self>, state: Rc<AppState>) {
-        *self.state.borrow_mut() = Some(state.clone());
-        self.edit.bind_state(state.clone());
-
-        // The tag entry with autocomplete. Enter adds the tag.
-        let input = super::tagentry::TagEntry::new(state.lib.clone(), "Add a tag…");
-        let w = Rc::downgrade(self);
-        input.set_on_submit(move |name| {
-            if let Some(this) = w.upgrade() {
-                this.add_tag(name);
-            }
-        });
-        self.tag_row.prepend(&input.entry);
-        *self.tag_input.borrow_mut() = Some(input);
-        let this = self.clone();
-        self.tag_now.connect_clicked(move |_| {
-            let cur = this.current.borrow().clone();
-            if let (Some(state), Some(p)) = (this.state.borrow().clone(), cur) {
-                super::aitag::tag_one_photo_now(&state, p);
-            }
-        });
-    }
-
-    /// The panel root widget.
-    pub fn widget(&self) -> &Notebook {
-        &self.root
-    }
-
-    /// Show or hide the panel.
-    pub fn set_visible(&self, v: bool) {
-        self.root.set_visible(v);
-    }
-
-    fn build_tags_tab(self: &Rc<Self>) -> GtkBox {
-        let box_ = GtkBox::new(Orientation::Vertical, 6);
-        box_.set_margin_top(8);
-        box_.set_margin_bottom(8);
-        box_.set_margin_start(8);
-        box_.set_margin_end(8);
-
-        let add_row = self.tag_row.clone();
-        let add_btn = Button::from_icon_name("list-add-symbolic");
-        add_btn.set_tooltip_text(Some("Add tag"));
-        let this = self.clone();
-        add_btn.connect_clicked(move |_| {
-            let input = this.tag_input.borrow().clone();
-            if let Some(i) = input {
-                i.submit();
-            }
-        });
-        add_row.append(&add_btn);
-        box_.append(&add_row);
-
-        box_.append(&self.tag_now);
-        box_.append(&Separator::new(Orientation::Horizontal));
-
-        let scroll = ScrolledWindow::new();
-        scroll.set_vexpand(true);
-        scroll.set_child(Some(&self.tag_list));
-        box_.append(&scroll);
-
-        box_
-    }
-
-    /// Reload the tag list and update the grid tag icons.
-    fn tags_changed(self: &Rc<Self>) {
+    pub fn set_photos(&mut self, photos: Vec<Photo>, window: &mut Window, cx: &mut Context<Self>) {
+        let one = (photos.len() == 1 && photos[0].id != 0).then(|| photos[0].clone());
+        self.editor.update(cx, |e, cx| e.set_photo(one, window, cx));
+        self.photos = photos;
         self.reload_tags();
-        if let Some(state) = self.state.borrow().clone() {
-            state.grid().refresh_tag_state();
-        }
+        cx.notify();
     }
 
-    fn add_tag(self: &Rc<Self>, name: String) {
-        let cur = self.current.borrow().clone();
-        let Some(p) = cur else { return };
-        if p.id == 0 {
-            return;
-        }
-        if name.trim().is_empty() {
-            return;
-        }
-        let Some(state) = self.state.borrow().clone() else {
-            return;
-        };
-        if let Err(e) = state.lib.add_tags_to_photos(&[p.id], &[name]) {
-            show_error(&state, &e.to_string());
-            return;
-        }
-        self.tags_changed();
+    fn ids(&self) -> Vec<i64> {
+        self.photos.iter().map(|p| p.id).filter(|id| *id != 0).collect()
     }
 
-    /// Repopulate the tag list for the current photo.
-    pub fn reload_tags(self: &Rc<Self>) {
-        while let Some(child) = self.tag_list.first_child() {
-            self.tag_list.remove(&child);
-        }
-        let cur = self.current.borrow().clone();
-        let Some(p) = cur else { return };
-        if p.id == 0 {
-            return;
-        }
-        let Some(state) = self.state.borrow().clone() else {
-            return;
-        };
-        let tags = match state.lib.photo_tags(p.id) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        if tags.is_empty() {
-            let none = Label::new(Some("No tags yet."));
-            none.set_xalign(0.0);
-            self.tag_list.append(&none);
-            return;
-        }
-        for t in tags {
-            self.tag_list.append(&self.tag_row(&state, p.id, &t));
-        }
-    }
-
-    fn tag_row(self: &Rc<Self>, state: &Rc<AppState>, photo_id: i64, t: &Tag) -> GtkBox {
-        let row = GtkBox::new(Orientation::Horizontal, 4);
-
-        let (marker, tip) = match (t.source, t.confirmed) {
-            (TagSource::User, _) => ("•", "User tag"),
-            (TagSource::Ai, true) => ("✓", "AI tag (confirmed)"),
-            (TagSource::Ai, false) => ("◆", "AI tag"),
-        };
-        let badge = Label::new(Some(marker));
-        badge.set_tooltip_text(Some(tip));
-
-        let name = Label::new(Some(&t.name));
-        name.set_xalign(0.0);
-        name.set_hexpand(true);
-        name.set_wrap(true);
-        if t.source == TagSource::Ai && !t.confirmed {
-            name.add_css_class("tag-ai");
-        }
-
-        row.append(&badge);
-        row.append(&name);
-
-        if t.source == TagSource::Ai && !t.confirmed {
-            let confirm = Button::from_icon_name("object-select-symbolic");
-            confirm.set_tooltip_text(Some("Confirm this AI tag"));
-            confirm.set_has_frame(false);
-            let this = self.clone();
-            let state = state.clone();
-            let tag_name = t.name.clone();
-            confirm.connect_clicked(move |_| {
-                if let Err(e) = state.lib.confirm_photo_tag(photo_id, &tag_name) {
-                    show_error(&state, &e.to_string());
-                    return;
-                }
-                this.tags_changed();
-            });
-            row.append(&confirm);
-        }
-
-        let remove = Button::from_icon_name("edit-delete-symbolic");
-        remove.set_tooltip_text(Some("Remove tag from this photo"));
-        remove.set_has_frame(false);
-        let this = self.clone();
-        let state = state.clone();
-        let tag_name = t.name.clone();
-        remove.connect_clicked(move |_| {
-            if let Err(e) = state.lib.remove_photo_tag(photo_id, &tag_name) {
-                show_error(&state, &e.to_string());
-                return;
-            }
-            this.tags_changed();
-        });
-        row.append(&remove);
-
-        row
-    }
-
-    /// Reset the panel to an empty state.
-    pub fn clear(self: &Rc<Self>) {
-        *self.current.borrow_mut() = None;
-        self.title.set_markup("<b>Properties</b>");
-        self.location.set_text("—");
-        self.size.set_text("—");
-        self.date.set_text("—");
-        self.dims.set_text("—");
-        self.tag_now.set_sensitive(false);
-        self.reload_tags();
-        self.edit.load(None);
-    }
-
-    /// Switch to the Edit tab. Called when the user starts editing a photo.
-    pub fn open_edit_tab(self: &Rc<Self>) {
-        // Edit is the third page (index 2): Pic Info, Tags, Edit.
-        self.root.set_current_page(Some(2));
-    }
-
-    /// Populate the panel from a photo.
-    pub fn show(self: &Rc<Self>, photo: &Photo) {
-        *self.current.borrow_mut() = Some(photo.clone());
-        self.title.set_markup(&format!(
-            "<b>Properties of {}</b>",
-            escape_markup(&photo.filename)
-        ));
-        let dir = std::path::Path::new(&photo.path)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.location.set_text(&dir);
-        self.size.set_text(&human_size(photo.size));
-        let when = if photo.taken_at > 0 {
-            photo.taken_at
+    fn reload_tags(&mut self) {
+        let ids = self.ids();
+        self.tags = if ids.is_empty() {
+            Vec::new()
         } else {
-            photo.mod_time
+            self.shared.lib.tags_for_photos(&ids).unwrap_or_default()
         };
-        self.date.set_text(&format_unix(when));
-        if photo.width > 0 && photo.height > 0 {
-            self.dims
-                .set_text(&format!("{} x {}", photo.width, photo.height));
-        } else {
-            self.dims.set_text("—");
-        }
-        self.tag_now.set_sensitive(photo.id != 0);
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
         self.reload_tags();
-        self.edit.load(Some(photo.clone()));
+        cx.emit(PropertiesEvent::TagsChanged);
+        cx.notify();
+    }
+
+    fn add(&mut self, names: &[String], cx: &mut Context<Self>) {
+        let ids = self.ids();
+        if names.is_empty() || ids.is_empty() {
+            return;
+        }
+        if let Err(e) = self.shared.lib.add_tags_to_photos(&ids, names) {
+            log::warn!("add tags failed: {e}");
+            return;
+        }
+        self.changed(cx);
+    }
+
+    fn remove(&mut self, name: &str, cx: &mut Context<Self>) {
+        let ids = self.ids();
+        if let Err(e) = self.shared.lib.remove_tag_from_photos(&ids, name) {
+            log::warn!("remove tag failed: {e}");
+            return;
+        }
+        self.changed(cx);
+    }
+
+    fn confirm(&mut self, name: &str, cx: &mut Context<Self>) {
+        let ids = self.ids();
+        if let Err(e) = self.shared.lib.confirm_tag_on_photos(&ids, name) {
+            log::warn!("confirm tag failed: {e}");
+            return;
+        }
+        self.changed(cx);
+    }
+
+    fn tab_button(&self, label: &'static str, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.tab == tab;
+        div()
+            .id(label)
+            .flex_1()
+            .py_1()
+            .text_center()
+            .text_sm()
+            .cursor_pointer()
+            .text_color(if active { rgb(0xffffff) } else { rgb(0x888888) })
+            .border_b_2()
+            .border_color(if active { rgb(0x4a7fd0) } else { rgb(0x1c1c1f) })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tab = tab;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn info_view(&self) -> Div {
+        let col = div().flex().flex_col().gap_2().p_2().text_sm();
+        let photos = &self.photos;
+        match photos.len() {
+            0 => col.text_color(rgb(0x888888)).child("No photo selected."),
+            1 => {
+                let p = &photos[0];
+                let dir = std::path::Path::new(&p.path)
+                    .parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let dims = if p.width > 0 && p.height > 0 {
+                    format!("{} x {}", p.width, p.height)
+                } else {
+                    "—".to_string()
+                };
+                col.child(field("File Name", p.filename.clone()))
+                    .child(field("Location", dir))
+                    .child(field("Dimensions", dims))
+                    .child(field("File Size", human_size(p.size)))
+                    .child(field("Date Taken", format_unix(p.taken_at)))
+                    .child(field("File Date", format_unix(p.mod_time)))
+            }
+            n => {
+                let total: i64 = photos.iter().map(|p| p.size).sum();
+                let dates: Vec<i64> = photos
+                    .iter()
+                    .map(|p| if p.taken_at > 0 { p.taken_at } else { p.mod_time })
+                    .filter(|d| *d > 0)
+                    .collect();
+                let range = match (dates.iter().min(), dates.iter().max()) {
+                    (Some(a), Some(b)) => format!("{} to {}", format_unix(*a), format_unix(*b)),
+                    _ => "—".to_string(),
+                };
+                col.child(field("Selection", format!("{n} photos")))
+                    .child(field("Total Size", human_size(total)))
+                    .child(field("Date Range", range))
+            }
+        }
+    }
+
+    fn tags_view(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().gap_1().px_2();
+        let n = self.ids().len();
+        if self.tags.is_empty() {
+            list = list.text_sm().text_color(rgb(0x888888)).child("No tags yet.");
+        }
+        for (i, t) in self.tags.iter().enumerate() {
+            let name = t.name.clone();
+            let label = if n > 1 {
+                format!("{} ({}/{})", t.name, t.count, n)
+            } else {
+                t.name.clone()
+            };
+            let mut row = div().flex().flex_row().items_center().gap_1().text_sm();
+            row = row.child(div().w(px(14.0)).text_color(rgb(0x888888)).child(
+                if t.ai_only { "◆" } else { "•" },
+            ));
+            row = row.child(
+                div()
+                    .flex_1()
+                    .text_color(if t.ai_only { rgb(0x6fa0e8) } else { rgb(0xdddddd) })
+                    .child(label),
+            );
+            if t.ai_only {
+                let nm = name.clone();
+                row = row.child(
+                    div()
+                        .id(("confirm", i))
+                        .px_1()
+                        .cursor_pointer()
+                        .text_color(rgb(0x6fa0e8))
+                        .hover(|d| d.bg(rgb(0x2c2c33)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.confirm(&nm, cx)))
+                        .child("✓"),
+                );
+            }
+            row = row.child(
+                div()
+                    .id(("remove", i))
+                    .px_1()
+                    .cursor_pointer()
+                    .text_color(rgb(0x888888))
+                    .hover(|d| d.bg(rgb(0x2c2c33)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove(&name, cx)))
+                    .child("×"),
+            );
+            list = list.child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .child(self.input.clone())
+            .child(list)
     }
 }
 
-fn bold_label(text: &str) -> Label {
-    let l = Label::new(None);
-    l.set_xalign(0.0);
-    l.set_markup(&format!("<b>{}</b>", escape_markup(text)));
-    l
+impl Render for Properties {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.tab {
+            Tab::Info => self.info_view(),
+            Tab::Tags => self.tags_view(cx),
+            Tab::Edit => div().flex_1().min_h_0().child(self.editor.clone()),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1c1c1f))
+            .text_color(rgb(0xdddddd))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(self.tab_button("Pic Info", Tab::Info, cx))
+                    .child(self.tab_button("Tags", Tab::Tags, cx))
+                    .child(self.tab_button("Edit", Tab::Edit, cx)),
+            )
+            .child(body)
+    }
 }
 
-fn value_label() -> Label {
-    let l = Label::new(None);
-    l.set_xalign(0.0);
-    l.set_wrap(true);
-    l.set_selectable(true);
-    l
+fn field(caption: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0x888888))
+                .child(caption),
+        )
+        .child(div().child(value))
 }
 
-fn field(caption: &str, value: &Label) -> GtkBox {
-    let b = GtkBox::new(Orientation::Vertical, 0);
-    b.set_margin_top(6);
-    b.append(&bold_label(caption));
-    b.append(value);
-    b
+fn human_size(n: i64) -> String {
+    const UNIT: i64 = 1024;
+    if n < UNIT {
+        return format!("{n} B");
+    }
+    let mut div = UNIT;
+    let mut exp = 0usize;
+    let mut m = n / UNIT;
+    while m >= UNIT {
+        div *= UNIT;
+        exp += 1;
+        m /= UNIT;
+    }
+    let suffix = ['K', 'M', 'G', 'T', 'P', 'E'][exp];
+    format!("{:.1} {}B", n as f64 / div as f64, suffix)
+}
+
+/// Format a Unix timestamp (UTC) as "YYYY-MM-DD HH:MM:SS".
+fn format_unix(unix: i64) -> String {
+    if unix <= 0 {
+        return "—".to_string();
+    }
+    let days = unix.div_euclid(86400);
+    let s = unix.rem_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }

@@ -11,20 +11,13 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "pichouse"
-path = "src/main.rs"
-
-[[bin]]
-name = "pichouse-gpui"
-path = "src/bin/pichouse-gpui/main.rs"
+path = "src/ui/main.rs"
 
 [[bin]]
 name = "ptr-sync"
 path = "src/bin/ptr-sync.rs"
 
 [dependencies]
-# GUI. Pinned to a gtk4-rs release that targets GLib 2.84 / GTK 4.10 (Debian 13).
-# Do not upgrade past the GLib version Debian 13 ships.
-gtk4 = { version = "0.7", features = ["v4_10"] }
 
 # Database. Bundled SQLite (includes FTS5 for tag search).
 rusqlite = { version = "0.31", features = ["bundled"] }
@@ -83,7 +76,7 @@ hdbscan = "0.12"
 # correctness (inotify does not see remote changes on NFS/SMB mounts).
 notify = "6"
 
-# GPUI front end (gpui branch). Needs Rust 1.100 or later.
+# GUI: GPUI through gpui-kit. Needs Rust 1.100 or later and libxkbcommon-x11-dev.
 gpui-kit = "1"
 smallvec = "1"
 async-channel = "2"
