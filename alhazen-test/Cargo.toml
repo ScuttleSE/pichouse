@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-alhazen-core = { version = "=0.9.1", default-features = false, features = ["native", "native-aac", "native-mp3", "audio-output", "vaapi", "ffmpeg-cli"] }
+pichouse-playback = { path = "../playback" }
 anyhow = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
 png = "0.17"

@@ -68,12 +68,13 @@ impl Backend for Hevc {
 
 #[cfg(test)]
 mod tests {
+    use super::super::config;
     use super::*;
-    use crate::Options;
+    use crate::Config;
 
     #[test]
     fn selects_hevc_before_ffmpeg_only_for_video() {
-        let mut cfg = Options::default().config(None);
+        let mut cfg = config(Config::default());
         let adapter = Hevc::install(&mut cfg);
         let mut video = StreamInfo::new(1, StreamKind::Video, Codec::Hevc);
         let ordered = cfg.registry.unwrap().ordered(None);
@@ -98,13 +99,13 @@ mod tests {
     #[test]
     fn respects_backend_switches() {
         for software in [true, false] {
-            let mut cfg = Options {
-                software,
-                no_ffmpeg: true,
+            let mut cfg = config(Config {
+                software_only: software,
+                disable_external_decoders: true,
                 ..Default::default()
-            }
-            .config(None);
+            });
             let adapter = Hevc::install(&mut cfg);
+            assert_eq!(cfg.ffmpeg.hwaccel, !software);
             let registry = cfg.registry.unwrap();
             assert_eq!(registry.names().contains(&adapter.name()), !software);
             assert!(!registry.names().contains(&"ffmpeg-cli"));

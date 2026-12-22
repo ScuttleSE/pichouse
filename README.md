@@ -391,7 +391,11 @@ driver and a Wayland or X11 session.
 
 ## Alhazen playback test
 
-The separate `alhazen-test` program uses Alhazen 0.9.1 for playback, audio, seeking and synchronization.
+We selected Alhazen 0.9.1 for playback, audio, seeking and synchronization. The standalone `alhazen-test` program uses the `pichouse-playback` library in `playback/`.
+The main photo application does not yet include playback.
+The `Playback` interface accepts commands and returns playback state, warnings and timestamped BGRA frames.
+The adapter owns decoder selection, audio and timing. The client owns the window, rendering and controls.
+To replace the engine, implement `Playback` and change the engine exports and dependencies in `playback/`.
 The Linux build needs NASM, ALSA development files and the Rust toolchain.
 
     cargo build --release --locked --manifest-path alhazen-test/Cargo.toml

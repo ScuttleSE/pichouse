@@ -246,7 +246,9 @@ virtual albums when these tables are empty.
                          lookup.rs (read-only tag lookup), place.rs
                          (filesystem checks, move of ptr.db). See PTR_PLAN.md.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
-    alhazen-test/        Separate Alhazen player. Build it with NASM and ALSA development files.
+    playback/            Shared playback interface. Keep engine types and dependencies inside this crate.
+                         Only its Alhazen adapter imports alhazen_core. It owns VA-API and FFmpeg selection.
+    alhazen-test/        Standalone playback client. Build it with NASM and ALSA development files.
                          Use cargo test --release --locked --manifest-path alhazen-test/Cargo.toml.
     video-test/          Separate OxideAV test app. Keep decoder dependencies in this package.
                          Use cargo test --release --locked --manifest-path video-test/Cargo.toml.

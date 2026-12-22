@@ -1,10 +1,10 @@
 use crate::{Options, Session, LICENSES};
-use alhazen_core::{PlayerState, VideoFrame};
 use anyhow::{Context, Result};
 use eframe::{
     egui::{self, Key},
     glow::{self, HasContext},
 };
+use pichouse_playback::{Command, Frame, State, ENGINE};
 use std::{
     path::PathBuf,
     sync::mpsc,
@@ -26,21 +26,18 @@ impl Display {
             id: frame.register_native_glow_texture(handle),
         })
     }
-    fn upload(&self, gl: &glow::Context, frame: &VideoFrame) -> Result<()> {
-        let VideoFrame::Bgra {
+    fn upload(&self, gl: &glow::Context, frame: &Frame) -> Result<()> {
+        let Frame {
             width,
             height,
             bgra,
             ..
-        } = frame
-        else {
-            anyhow::bail!("Expected BGRA output")
-        };
+        } = frame;
         anyhow::ensure!(
             bgra.len() == *width as usize * *height as usize * 4,
             "Invalid frame size"
         );
-        // SAFETY: Alhazen provides four bytes per pixel without row padding.
+        // SAFETY: The frame has four bytes per pixel without row padding.
         // The caller runs on the GL thread. Restore the binding after each upload.
         unsafe {
             let old = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
@@ -65,16 +62,13 @@ impl Display {
     }
 }
 
-fn save(path: PathBuf, frame: VideoFrame) -> Result<String> {
-    let VideoFrame::Bgra {
+fn save(path: PathBuf, frame: Frame) -> Result<String> {
+    let Frame {
         width,
         height,
         bgra,
         pts,
-    } = frame
-    else {
-        anyhow::bail!("No BGRA frame")
-    };
+    } = frame;
     let file = path.with_extension(format!("alhazen-{}ms.png", pts.as_millis()));
     let mut pixels = bgra.to_vec();
     for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -120,7 +114,7 @@ struct App {
 impl App {
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
         if let Some(old) = self.session.take() {
-            old.player.pause();
+            old.player.command(Command::Pause);
             std::thread::spawn(move || drop(old));
         }
         self.path = Some(path.clone());
@@ -142,8 +136,8 @@ impl App {
                     let session = result?;
                     session
                         .player
-                        .set_max_output_size(self.opts.size(self.window));
-                    session.player.play();
+                        .command(Command::MaxOutputSize(self.opts.size(self.window)));
+                    session.player.command(Command::Play);
                     self.session = Some(session);
                     self.message.clear();
                 }
@@ -185,8 +179,8 @@ impl App {
     fn controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let Some(s) = &mut self.session else { return };
         let key = |key| !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(key));
-        let duration = s.player.duration().unwrap_or_default().as_secs_f64();
-        let mut pos = s.player.position().as_secs_f64();
+        let duration = s.status.duration.unwrap_or_default().as_secs_f64();
+        let mut pos = s.status.position.as_secs_f64();
         ui.horizontal(|ui| {
             ui.monospace(time(pos));
             ui.spacing_mut().slider_width = (ui.available_width() - 110.).max(40.);
@@ -194,7 +188,7 @@ impl App {
                 .show_value(false)
                 .smart_aim(false);
             if ui
-                .add_enabled(duration > 0. && s.player.is_seekable(), slider)
+                .add_enabled(duration > 0. && s.status.seekable, slider)
                 .changed()
             {
                 s.seek(pos);
@@ -202,9 +196,9 @@ impl App {
             ui.monospace(time(duration));
         });
         ui.horizontal_wrapped(|ui| {
-            let title = match s.player.state() {
-                PlayerState::Playing | PlayerState::Buffering => "Pause",
-                PlayerState::Ended => "Replay",
+            let title = match s.status.state {
+                State::Playing | State::Buffering => "Pause",
+                State::Ended => "Replay",
                 _ => "Play",
             };
             if ui.button(title).clicked() || key(Key::Space) {
@@ -216,18 +210,18 @@ impl App {
                     s.seek(pos + step);
                 }
             }
-            let muted = s.player.is_muted();
+            let muted = s.status.muted;
             if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() || key(Key::M) {
-                s.player.set_muted(!muted);
+                s.player.command(Command::Mute(!muted));
             }
-            let mut volume = s.player.volume();
+            let mut volume = s.status.volume;
             if ui
                 .add(egui::Slider::new(&mut volume, 0.0..=1.0).text("Volume"))
                 .changed()
             {
-                s.player.set_volume(volume);
+                s.player.command(Command::Volume(volume));
             }
-            let mut speed = s.player.speed();
+            let mut speed = s.status.speed;
             egui::ComboBox::from_id_salt("speed")
                 .selected_text(format!("{speed}×"))
                 .show_ui(ui, |ui| {
@@ -235,8 +229,8 @@ impl App {
                         ui.selectable_value(&mut speed, rate, format!("{rate}×"));
                     }
                 });
-            if speed != s.player.speed() {
-                s.player.set_speed(speed);
+            if speed != s.status.speed {
+                s.player.command(Command::Speed(speed));
             }
             if ui
                 .add_enabled(
@@ -257,7 +251,7 @@ impl App {
                 ctx.copy_text(format!(
                     "{}\n{:?} at {} / {} · {}×\n{}",
                     s.report(),
-                    s.player.state(),
+                    s.status.state,
                     time(pos),
                     time(duration),
                     speed,
@@ -289,7 +283,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(5.);
             ui.horizontal(|ui| {
-                ui.heading("Alhazen");
+                ui.heading(ENGINE);
                 ui.checkbox(&mut self.opts.stats, "Stats");
                 if ui.button("Licenses").clicked() {
                     self.licenses = true;
@@ -297,8 +291,8 @@ impl eframe::App for App {
                 if let Some(s) = &self.session {
                     ui.label(format!(
                         "{:?} · {}",
-                        s.player.state(),
-                        s.player.stats().video_backend.unwrap_or("pending")
+                        s.status.state,
+                        s.status.decoder.unwrap_or("pending")
                     ));
                 }
                 if let Some(path) = &self.path {
@@ -331,7 +325,8 @@ impl eframe::App for App {
                 if window != self.window {
                     self.window = window;
                     if let Some(s) = &self.session {
-                        s.player.set_max_output_size(self.opts.size(window));
+                        s.player
+                            .command(Command::MaxOutputSize(self.opts.size(window)));
                     }
                 }
                 ui.centered_and_justified(|ui| {
@@ -358,8 +353,8 @@ impl eframe::App for App {
             });
         if let Some(s) = &self.session {
             if matches!(
-                s.player.state(),
-                PlayerState::Playing | PlayerState::Buffering | PlayerState::Loading
+                s.status.state,
+                State::Playing | State::Buffering | State::Loading
             ) || s.seeking.is_some()
             {
                 ctx.request_repaint();
@@ -380,7 +375,7 @@ pub fn run(opts: Options, path: Option<PathBuf>) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Pichouse · Alhazen test",
+        &format!("Pichouse · {ENGINE} test"),
         window,
         Box::new(move |cc| {
             let mut app = App {

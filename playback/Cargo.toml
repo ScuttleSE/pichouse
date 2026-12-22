@@ -1,0 +1,13 @@
+[package]
+name = "pichouse-playback"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["alhazen"]
+alhazen = ["dep:alhazen-core"]
+
+[dependencies]
+anyhow = "1"
+alhazen-core = { version = "=0.9.1", optional = true, default-features = false, features = ["native", "native-aac", "native-mp3", "audio-output", "vaapi", "ffmpeg-cli"] }

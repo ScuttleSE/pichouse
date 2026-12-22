@@ -1,24 +1,18 @@
-mod hevc;
 mod ui;
 
-use alhazen_core::{
-    audio::AudioOutputConfig, backend::Registry, ffmpeg::FfmpegCliBackend, Player, PlayerConfig,
-    PlayerEvent, PlayerState, Source, VideoFrame,
-};
 use anyhow::{bail, ensure, Context, Result};
+use pichouse_playback::{Command, Config, Frame, Playback, State, Status, ENGINE, LICENSES};
 use std::{
     collections::VecDeque,
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 const HELP:&str="alhazen-test [--stats] [--full | --preview HEIGHT] [--software] [--no-ffmpeg] [--no-audio] [--bench] [FILE]
 Drop a local video into the window. Space pauses playback. Left and right seek five seconds.
 Use --bench FILE for 30 seconds of real-time playback without a window or sound.
-Use --licenses for the Alhazen license and notices.";
-const LICENSES: &str = concat!(include_str!("../NOTICE"), "\n", include_str!("../LICENSE"));
+Use --licenses for the playback engine license and notices.";
 
 #[derive(Default, Clone, Copy)]
 struct Options {
@@ -82,32 +76,20 @@ impl Options {
         }
     }
 
-    fn config(self, window: Option<(u32, u32)>) -> PlayerConfig {
-        let mut cfg = PlayerConfig {
+    fn config(self, window: Option<(u32, u32)>) -> Config {
+        Config {
             max_output_size: self.size(window),
-            prefer_hardware: !self.software,
-            ..Default::default()
-        };
-        cfg.ffmpeg.enabled = !self.no_ffmpeg;
-        cfg.ffmpeg.hwaccel = !self.software;
-        if self.no_audio || self.bench {
-            cfg.audio_output = AudioOutputConfig::Disabled;
+            software_only: self.software,
+            disable_external_decoders: self.no_ffmpeg,
+            disable_audio: self.no_audio || self.bench,
         }
-        // A backend preference alone still permits VA-API as a fallback.
-        if self.software {
-            let mut registry = Registry::empty_with_native();
-            if cfg.ffmpeg.enabled {
-                registry.register(Arc::new(FfmpegCliBackend::new(cfg.ffmpeg.clone())));
-            }
-            cfg.registry = Some(Arc::new(registry));
-        }
-        cfg
     }
 }
 
 struct Session {
-    player: Player,
-    frame: Option<VideoFrame>,
+    player: Box<dyn Playback>,
+    status: Status,
+    frame: Option<Frame>,
     samples: VecDeque<(Instant, f64)>,
     warnings: VecDeque<String>,
     seeking: Option<(Instant, Duration)>,
@@ -118,87 +100,60 @@ struct Session {
 }
 
 impl Session {
-    fn open(path: PathBuf, mut config: PlayerConfig) -> Result<Self> {
-        let adapter = hevc::Hevc::install(&mut config);
-        let player = Player::open(Source::File(path), config).map_err(|error| {
-            let error = anyhow::Error::new(error);
-            match adapter.failure() {
-                Some(reason) => error.context(reason),
-                None => error,
-            }
-        })?;
-        let mut warnings = VecDeque::new();
-        if let Some(reason) = adapter.failure() {
-            eprintln!("{reason}");
-            warnings.push_back(reason);
-        }
-        ensure!(player.has_video(), "No video track");
-        Ok(Self {
+    fn open(path: PathBuf, config: Config) -> Result<Self> {
+        Ok(Self::new(pichouse_playback::open(path, config)?))
+    }
+    fn new(player: Box<dyn Playback>) -> Self {
+        Self {
+            status: player.status(),
             player,
             frame: None,
             samples: VecDeque::new(),
-            warnings,
+            warnings: VecDeque::new(),
             seeking: None,
             last_seek: String::new(),
             lag: 0.,
             upload_ms: 0.,
             count: 0,
-        })
+        }
     }
     fn seek(&mut self, seconds: f64) {
-        if !self.player.is_seekable() {
+        if !self.status.seekable {
             return;
         }
         let mut to = Duration::from_secs_f64(seconds.max(0.));
-        if let Some(end) = self.player.duration() {
+        if let Some(end) = self.status.duration {
             to = to.min(end.saturating_sub(Duration::from_millis(1)));
         }
         self.seeking = Some((Instant::now(), to));
         self.samples.clear();
-        self.player.seek(to);
+        self.player.command(Command::Seek(to));
     }
     fn toggle(&mut self) {
-        match self.player.state() {
-            PlayerState::Playing | PlayerState::Buffering => self.player.pause(),
+        match self.status.state {
+            State::Playing | State::Buffering => self.player.command(Command::Pause),
             _ => {
                 self.samples.clear();
-                self.player.play();
+                self.player.command(Command::Play);
             }
         }
     }
     fn tick(&mut self) -> Result<bool> {
-        let mut ready = false;
-        for event in self.player.events().try_iter() {
-            match event {
-                PlayerEvent::Error(e) => bail!("{e}"),
-                PlayerEvent::Warning(w) => {
-                    eprintln!("{w}");
-                    if self.warnings.len() == 5 {
-                        self.warnings.pop_front();
-                    }
-                    self.warnings.push_back(w);
-                }
-                PlayerEvent::FrameReady => ready = true,
-                _ => (),
+        let update = self.player.poll()?;
+        self.status = self.player.status();
+        for w in update.warnings {
+            eprintln!("{w}");
+            if self.warnings.len() == 5 {
+                self.warnings.pop_front();
             }
+            self.warnings.push_back(w);
         }
-        if let PlayerState::Error(e) = self.player.state() {
-            bail!("{e}");
-        }
-        let Some(frame) = self.player.current_frame() else {
+        let Some(frame) = update.frame else {
             return Ok(false);
         };
-        if !ready
-            && self
-                .frame
-                .as_ref()
-                .is_some_and(|old| old.pts() == frame.pts() && old.size() == frame.size())
-        {
-            return Ok(false);
-        }
-        let pts = frame.pts().as_secs_f64();
+        let pts = frame.pts.as_secs_f64();
         let now = Instant::now();
-        self.lag = (self.player.position().as_secs_f64() - pts) * 1000.;
+        self.lag = (self.status.position.as_secs_f64() - pts) * 1000.;
         if let Some((start, target)) = self.seeking.take() {
             self.last_seek = format!(
                 "Seek {:.3} → {pts:.3} s in {:.1} ms",
@@ -206,7 +161,7 @@ impl Session {
                 start.elapsed().as_secs_f64() * 1000.
             );
         }
-        if self.player.state() == PlayerState::Playing {
+        if self.status.state == State::Playing {
             self.samples.push_back((now, pts));
             if self.samples.len() > 60 {
                 self.samples.pop_front();
@@ -226,36 +181,32 @@ impl Session {
         }
     }
     fn report(&self) -> String {
-        let stats = self.player.stats();
+        let stats = &self.status;
         let (fps, rate) = Self::rates(&self.samples);
-        let (w, h) = self.player.video_size().unwrap_or_default();
-        let (ow, oh) = self
-            .frame
-            .as_ref()
-            .map(VideoFrame::size)
-            .unwrap_or_default();
-        let decoder = stats.video_backend.unwrap_or("pending");
-        let audio = if self.player.has_audio() {
+        let (w, h) = stats.source_size.unwrap_or_default();
+        let (ow, oh) = self.frame.as_ref().map(Frame::size).unwrap_or_default();
+        let decoder = stats.decoder.unwrap_or("pending");
+        let audio = if stats.audio_active {
             "active"
         } else {
             "inactive"
         };
-        format!("Alhazen 0.9.1 · {decoder} · conversion {} · {:?} · audio {audio}\n\
+        format!("{ENGINE} · {decoder} · conversion {} · {} · audio {audio}\n\
                 {w}×{h} → {ow}×{oh} · {fps:.1} fps · {rate:.2}× · {} dropped · lag {:.1} ms · upload {:.2} ms\n{}",
-                stats.conversion,stats.hdr,stats.frames_dropped,self.lag,self.upload_ms,self.last_seek)
+                stats.conversion,stats.transfer,stats.dropped,self.lag,self.upload_ms,self.last_seek)
     }
 }
 
 fn bench(path: &Path, opts: Options) -> Result<()> {
     let mut session = Session::open(path.to_owned(), opts.config(None))?;
-    session.player.play();
+    session.player.command(Command::Play);
     let start = Instant::now();
     let mut first = None;
     loop {
         if session.tick()? {
             first.get_or_insert_with(Instant::now);
         }
-        if session.player.state() == PlayerState::Ended
+        if session.status.state == State::Ended
             || first.is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
         {
             break;
@@ -288,6 +239,65 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn substitute_player_handles_seek_and_frame_delivery() {
+        use pichouse_playback::Update;
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Substitute {
+            state: Cell<State>,
+            position: Cell<Duration>,
+            ready: Cell<bool>,
+        }
+        impl Playback for Substitute {
+            fn command(&self, command: Command) {
+                match command {
+                    Command::Play => self.state.set(State::Playing),
+                    Command::Pause => self.state.set(State::Paused),
+                    Command::Seek(t) => {
+                        self.position.set(t);
+                        self.ready.set(true);
+                    }
+                    _ => panic!("Unexpected command"),
+                }
+            }
+            fn status(&self) -> Status {
+                Status {
+                    state: self.state.get(),
+                    position: self.position.get(),
+                    seekable: true,
+                    duration: Some(Duration::from_secs(10)),
+                    decoder: Some("substitute"),
+                    ..Default::default()
+                }
+            }
+            fn poll(&mut self) -> Result<Update> {
+                Ok(Update {
+                    frame: self.ready.replace(false).then(|| Frame {
+                        width: 1,
+                        height: 1,
+                        bgra: [0, 0, 255, 255].into(),
+                        pts: self.position.get(),
+                    }),
+                    ..Default::default()
+                })
+            }
+        }
+        let mut session = Session::new(Box::new(Substitute::default()));
+        session.toggle();
+        session.seek(5.);
+        assert!(session.tick().unwrap());
+        assert_eq!(session.status.state, State::Playing);
+        assert_eq!(session.frame.as_ref().unwrap().pts, Duration::from_secs(5));
+        assert!(session.report().contains("substitute"));
+        assert!(!session.tick().unwrap());
+        session.toggle();
+        session.seek(20.);
+        assert!(session.tick().unwrap());
+        assert_eq!(session.status.state, State::Paused);
+        assert_eq!(session.status.position, Duration::from_millis(9999));
+    }
+    #[test]
     fn frames_and_clock_rate_are_independent() {
         let start = Instant::now();
         let samples = (0..=20)
@@ -300,8 +310,7 @@ mod tests {
     fn software_excludes_hardware() {
         let (cfg, _) = Options::parse(["--software", "--no-ffmpeg"].map(Into::into)).unwrap();
         let config = cfg.config(None);
-        assert!(!config.ffmpeg.hwaccel);
-        assert_eq!(config.registry.unwrap().names(), ["native"]);
+        assert!(config.software_only && config.disable_external_decoders);
     }
     #[test]
     fn preview_options() {
