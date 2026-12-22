@@ -159,20 +159,49 @@ fn copy_image(g: &mut Grid, p: Photo, cx: &mut Context<Grid>) {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .ok()?;
-        Some(png)
+        Some(copy_png(&png))
     });
     cx.emit(GridEvent::Status("Copying image to clipboard…".into()));
     cx.spawn(async move |this, cx| {
         let png = work.await;
-        let _ = this.update(cx, |_, cx| match png {
-            Some(png) => {
-                let image = gpui_kit::Image::from_bytes(ImageFormat::Png, png);
-                log::debug!("clipboard: write image");
-                cx.write_to_clipboard(ClipboardItem::new_image(&image));
-                cx.emit(GridEvent::Status("Image copied to clipboard.".into()));
-            }
-            None => cx.emit(GridEvent::Status("Could not copy the image to the clipboard.".into())),
+        let _ = this.update(cx, |_, cx| {
+            let msg = match png {
+                Some(Ok(())) => "Image copied to clipboard.".to_string(),
+                Some(Err(e)) => format!("Could not copy the image: {e}"),
+                None => "Could not read the image.".to_string(),
+            };
+            cx.emit(GridEvent::Status(msg));
         });
     })
     .detach();
+}
+
+/// Put a PNG on the system clipboard. The GPUI Linux clipboard sends text
+/// only, so this uses wl-copy on Wayland and xclip on X11.
+fn copy_png(png: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let (prog, args): (&str, &[&str]) = if wayland {
+        ("wl-copy", &["--type", "image/png"])
+    } else {
+        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"])
+    };
+    log::debug!("clipboard: {prog} with {} bytes", png.len());
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run {prog} ({e}). Install {}.", if wayland { "wl-clipboard" } else { "xclip" }))?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all(png)
+        .map_err(|e| e.to_string())?;
+    // wl-copy forks and keeps serving the clipboard. The parent exits soon.
+    let _ = child.wait();
+    Ok(())
 }
