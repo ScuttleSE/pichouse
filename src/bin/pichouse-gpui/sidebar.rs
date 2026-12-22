@@ -34,6 +34,12 @@ enum Key {
     NfParent(String),
     NewFiles,
     Missing,
+    Person(i64),
+    PersonGroup(i64),
+    Character(i64),
+    CharGroup(i64),
+    IgnoredFaces,
+    IgnoredChars,
 }
 
 impl Key {
@@ -42,6 +48,15 @@ impl Key {
         match self {
             Key::Header("Albums") => "albumsheader".into(),
             Key::Header("New folders") => "newfolders".into(),
+            Key::Header("People") => "peopleheader".into(),
+            Key::Header("Characters") => "charactersheader".into(),
+            Key::Header("Ignored") => "ignoredheader".into(),
+            Key::Person(i) => format!("person:{i}"),
+            Key::PersonGroup(i) => format!("persongroup:{i}"),
+            Key::Character(i) => format!("character:{i}"),
+            Key::CharGroup(i) => format!("charactergroup:{i}"),
+            Key::IgnoredFaces => "ignoredfaces".into(),
+            Key::IgnoredChars => "ignoredchars".into(),
             Key::Header(_) => "virtualheader".into(),
             Key::Album(i) => format!("album:{i}"),
             Key::Folder(i) => format!("folder:{i}"),
@@ -57,6 +72,12 @@ impl Key {
         if id == "newfolders" {
             return Some(Key::Header("New folders"));
         }
+        match id {
+            "peopleheader" => return Some(Key::Header("People")),
+            "charactersheader" => return Some(Key::Header("Characters")),
+            "ignoredheader" => return Some(Key::Header("Ignored")),
+            _ => {}
+        }
         if id == "virtualheader" {
             return Some(Key::Header("Virtual Albums"));
         }
@@ -69,6 +90,18 @@ impl Key {
         let num = |p: &str| id.strip_prefix(p).and_then(|s| s.parse::<i64>().ok());
         if let Some(i) = num("album:") {
             return Some(Key::Album(i));
+        }
+        if let Some(i) = num("persongroup:") {
+            return Some(Key::PersonGroup(i));
+        }
+        if let Some(i) = num("person:") {
+            return Some(Key::Person(i));
+        }
+        if let Some(i) = num("charactergroup:") {
+            return Some(Key::CharGroup(i));
+        }
+        if let Some(i) = num("character:") {
+            return Some(Key::Character(i));
         }
         if let Some(i) = num("folder:") {
             return Some(Key::Folder(i));
@@ -97,6 +130,24 @@ struct Row {
     source: Option<Source>,
     /// A synthetic "New folders" directory. A click shows its photos.
     dir: Option<String>,
+    /// A click opens the People or Characters view.
+    nav: Option<FacesNav>,
+}
+
+/// A person group or a character group.
+struct GroupInfo {
+    id: i64,
+    parent_id: i64,
+    name: String,
+}
+
+/// A target in the People or Characters view.
+#[derive(Clone, Debug)]
+pub enum FacesNav {
+    People,
+    PersonGroup(i64, String),
+    Characters,
+    CharGroup(i64, String),
 }
 
 #[derive(Default)]
@@ -112,6 +163,21 @@ struct TreeData {
     valbum_kids: HashMap<i64, Vec<i64>>,
     new_count: i64,
     missing_count: i64,
+    persons: Vec<(pichouse::model::Person, i64)>,
+    person_groups: Vec<GroupInfo>,
+    person_group_kids: HashMap<i64, Vec<i64>>,
+    person_group_members: HashMap<i64, Vec<i64>>,
+    grouped_persons: HashSet<i64>,
+    total_faces: i64,
+    characters: Vec<(pichouse::model::Character, i64)>,
+    char_groups: Vec<GroupInfo>,
+    char_group_kids: HashMap<i64, Vec<i64>>,
+    char_group_members: HashMap<i64, Vec<i64>>,
+    grouped_chars: HashSet<i64>,
+    total_style_faces: i64,
+    show_ignored: bool,
+    ignored_faces: i64,
+    ignored_chars: i64,
 }
 
 pub enum SidebarEvent {
@@ -121,6 +187,8 @@ pub enum SidebarEvent {
     ShowDir { path: String, unassigned_only: bool, title: String },
     /// The DB changed. The root reloads the grid.
     LibraryChanged,
+    /// Open the People or Characters view.
+    Faces(FacesNav),
     /// Make the missing thumbnails of a folder (unfinished only).
     EnrichFolder(i64),
     /// Make all thumbnails of a folder again.
@@ -236,6 +304,41 @@ impl Sidebar {
             .new_photos_count(self.shared.prefs().new_max_age_secs())
             .unwrap_or(0);
         d.missing_count = lib.missing_photo_count().unwrap_or(0);
+        d.persons = lib.persons().unwrap_or_default();
+        d.persons.sort_by_key(|(p, _)| p.name.to_lowercase());
+        d.total_faces = lib.total_face_count().unwrap_or(0);
+        d.person_groups = lib
+            .person_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| GroupInfo { id: g.id, parent_id: g.parent_id, name: g.name })
+            .collect();
+        d.person_groups.sort_by_key(|g| g.name.to_lowercase());
+        for g in &d.person_groups {
+            d.person_group_kids.entry(g.parent_id).or_default().push(g.id);
+        }
+        d.person_group_members = lib.person_group_members().unwrap_or_default();
+        d.grouped_persons = d.person_group_members.values().flatten().copied().collect();
+        d.characters = lib.characters().unwrap_or_default();
+        d.characters.sort_by_key(|(c, _)| c.name.to_lowercase());
+        d.total_style_faces = lib.total_style_face_count().unwrap_or(0);
+        d.char_groups = lib
+            .character_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| GroupInfo { id: g.id, parent_id: g.parent_id, name: g.name })
+            .collect();
+        d.char_groups.sort_by_key(|g| g.name.to_lowercase());
+        for g in &d.char_groups {
+            d.char_group_kids.entry(g.parent_id).or_default().push(g.id);
+        }
+        d.char_group_members = lib.character_group_members().unwrap_or_default();
+        d.grouped_chars = d.char_group_members.values().flatten().copied().collect();
+        d.show_ignored = lib.get_setting(pichouse::prefs::KEY_SIDEBAR_SHOW_IGNORED, "0").map(|v| v == "1").unwrap_or(false);
+        if d.show_ignored {
+            d.ignored_faces = lib.ignored_face_photo_count().unwrap_or(0);
+            d.ignored_chars = lib.ignored_style_face_photo_count().unwrap_or(0);
+        }
         self.data = d;
         self.rebuild();
         cx.notify();
@@ -271,6 +374,7 @@ impl Sidebar {
             has_children: true,
             source: None,
             dir: None,
+            nav: None,
         }
     }
 
@@ -286,6 +390,7 @@ impl Sidebar {
                 has_children: false,
                 source: Some(Source::NewFiles),
                 dir: None,
+                nav: None,
             });
         }
         if d.missing_count > 0 {
@@ -297,6 +402,7 @@ impl Sidebar {
                 has_children: false,
                 source: Some(Source::Missing),
                 dir: None,
+                nav: None,
             });
         }
 
@@ -316,7 +422,102 @@ impl Sidebar {
         if self.expanded.contains(&Key::Header("Virtual Albums")) {
             self.push_valbums(0, 1, &mut rows);
         }
+
+        if d.total_faces > 0 {
+            let mut r = self.header_row("People", Some(d.persons.len() as i64));
+            r.nav = Some(FacesNav::People);
+            rows.push(r);
+            if self.expanded.contains(&Key::Header("People")) {
+                self.push_people(false, 0, 1, &mut rows);
+            }
+        }
+        if d.total_style_faces > 0 {
+            let mut r = self.header_row("Characters", Some(d.characters.len() as i64));
+            r.nav = Some(FacesNav::Characters);
+            rows.push(r);
+            if self.expanded.contains(&Key::Header("Characters")) {
+                self.push_people(true, 0, 1, &mut rows);
+            }
+        }
+        if d.show_ignored {
+            rows.push(self.header_row("Ignored", None));
+            if self.expanded.contains(&Key::Header("Ignored")) {
+                for (key, label, n, style) in [
+                    (Key::IgnoredFaces, "Ignored Faces", d.ignored_faces, false),
+                    (Key::IgnoredChars, "Ignored Characters", d.ignored_chars, true),
+                ] {
+                    rows.push(Row {
+                        key,
+                        depth: 1,
+                        label: label.into(),
+                        count: Some(n),
+                        has_children: false,
+                        source: Some(Source::Ignored(style)),
+                        dir: None,
+                        nav: None,
+                    });
+                }
+            }
+        }
         self.rows = rows;
+    }
+
+    /// Push the groups and the members under a group (0 = the top level).
+    /// `style` selects characters instead of persons.
+    fn push_people(&self, style: bool, gid: i64, depth: usize, rows: &mut Vec<Row>) {
+        let d = &self.data;
+        let (groups, kids, members, grouped) = if style {
+            (&d.char_groups, &d.char_group_kids, &d.char_group_members, &d.grouped_chars)
+        } else {
+            (&d.person_groups, &d.person_group_kids, &d.person_group_members, &d.grouped_persons)
+        };
+        for kid in kids.get(&gid).into_iter().flatten() {
+            let Some(g) = groups.iter().find(|g| g.id == *kid) else { continue };
+            let key = if style { Key::CharGroup(g.id) } else { Key::PersonGroup(g.id) };
+            let has_children = kids.contains_key(&g.id) || members.get(&g.id).is_some_and(|m| !m.is_empty());
+            rows.push(Row {
+                key: key.clone(),
+                depth,
+                label: g.name.clone(),
+                count: Some(members.get(&g.id).map_or(0, |m| m.len()) as i64),
+                has_children,
+                source: None,
+                dir: None,
+                nav: Some(if style {
+                    FacesNav::CharGroup(g.id, g.name.clone())
+                } else {
+                    FacesNav::PersonGroup(g.id, g.name.clone())
+                }),
+            });
+            if self.expanded.contains(&key) {
+                self.push_people(style, g.id, depth + 1, rows);
+            }
+        }
+        let list: Vec<(i64, String, i64)> = if style {
+            d.characters.iter().map(|(c, n)| (c.id, c.name.clone(), *n)).collect()
+        } else {
+            d.persons.iter().map(|(p, n)| (p.id, p.name.clone(), *n)).collect()
+        };
+        let wanted: Option<&Vec<i64>> = (gid != 0).then(|| members.get(&gid)).flatten();
+        for (id, name, n) in list {
+            let show = match wanted {
+                Some(m) => m.contains(&id),
+                None => gid == 0 && !grouped.contains(&id),
+            };
+            if !show {
+                continue;
+            }
+            rows.push(Row {
+                key: if style { Key::Character(id) } else { Key::Person(id) },
+                depth,
+                label: name,
+                count: Some(n),
+                has_children: false,
+                source: Some(if style { Source::Character(id) } else { Source::Person(id) }),
+                dir: None,
+                nav: None,
+            });
+        }
     }
 
     fn folder_row(&self, f: &Folder, depth: usize, has_children: bool) -> Row {
@@ -328,6 +529,7 @@ impl Sidebar {
             has_children,
             source: Some(Source::Folder(f.id)),
             dir: None,
+            nav: None,
         }
     }
 
@@ -357,6 +559,7 @@ impl Sidebar {
                         has_children,
                         source: None,
                         dir: matches!(key, Key::NfDir(_)).then(|| n.path.clone()),
+                        nav: None,
                     }
                 }
             };
@@ -384,6 +587,7 @@ impl Sidebar {
                 has_children,
                 source: a.squashed.then_some(Source::SquashedAlbum(*id)),
                 dir: None,
+                nav: None,
             });
             if has_children && self.expanded.contains(&key) {
                 self.push_albums(*id, depth + 1, rows);
@@ -411,6 +615,7 @@ impl Sidebar {
                 has_children,
                 source: Some(Source::VirtualAlbum(*id)),
                 dir: None,
+                nav: None,
             });
             if has_children && self.expanded.contains(&key) {
                 self.push_valbums(*id, depth + 1, rows);
@@ -433,7 +638,11 @@ impl Sidebar {
         let Some(row) = self.rows.get(ix) else { return };
         let key = row.key.clone();
         let label = row.label.clone();
-        if let Some(src) = row.source.clone() {
+        if let Some(nav) = row.nav.clone() {
+            self.selected = Some(key);
+            cx.emit(SidebarEvent::Faces(nav));
+            cx.notify();
+        } else if let Some(src) = row.source.clone() {
             self.selected = Some(key);
             cx.emit(SidebarEvent::Select(src, label));
             cx.notify();
@@ -750,6 +959,9 @@ impl Sidebar {
             Key::Header("Albums") | Key::Header("New folders") => {
                 menu = menu.item(mi(&sb, "New Album…", |s, w, cx| s.prompt_create_album(0, w, cx)));
             }
+            Key::Header("People") | Key::Header("Characters") | Key::Header("Ignored") => {}
+            Key::Person(_) | Key::PersonGroup(_) | Key::Character(_) | Key::CharGroup(_) => {}
+            Key::IgnoredFaces | Key::IgnoredChars => {}
             Key::Header(_) => {
                 menu = menu.item(mi(&sb, "New Virtual Album…", |s, w, cx| s.prompt_create_valbum(0, w, cx)));
             }

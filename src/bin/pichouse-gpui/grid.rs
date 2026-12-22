@@ -23,6 +23,12 @@ pub enum Source {
     NewFiles,
     Missing,
     UnderDir(String, bool),
+    Person(i64),
+    Cluster(i64),
+    Character(i64),
+    StyleCluster(i64),
+    /// Photos with ignored faces. True means stylised faces.
+    Ignored(bool),
 }
 
 pub enum GridEvent {
@@ -154,6 +160,12 @@ impl Grid {
                 Source::NewFiles => lib
                     .new_photos_grouped(max_age)
                     .map(|g| g.into_iter().flat_map(|(_, p)| p).collect()),
+                Source::Person(id) => lib.photos_of_person(id),
+                Source::Cluster(id) => lib.photos_in_cluster(id),
+                Source::Character(id) => lib.photos_of_character(id),
+                Source::StyleCluster(id) => lib.photos_in_style_cluster(id),
+                Source::Ignored(false) => lib.photos_with_ignored_faces(),
+                Source::Ignored(true) => lib.photos_with_ignored_style_faces(),
             }
             .unwrap_or_else(|e| {
                 log::warn!("grid query failed: {e}");

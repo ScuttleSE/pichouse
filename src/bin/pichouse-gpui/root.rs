@@ -84,6 +84,9 @@ impl Root {
                     let src = crate::grid::Source::UnderDir(path.clone(), *unassigned_only);
                     this.grid.update(cx, |g, cx| g.show(src, cx));
                 }
+                SidebarEvent::Faces(nav) => {
+                    log::debug!("root: faces nav {nav:?} (view not yet ported)");
+                }
                 SidebarEvent::LibraryChanged => {
                     this.grid.update(cx, |g, cx| g.reload(cx));
                 }
