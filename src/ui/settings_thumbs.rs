@@ -21,6 +21,8 @@ pub struct ThumbsPane {
     step: Entity<InputState>,
     glide: Entity<InputState>,
     new_days: Entity<InputState>,
+    clip_side: Entity<InputState>,
+    clip_jpeg: bool,
     crop: bool,
     fade: bool,
     smooth: bool,
@@ -86,7 +88,19 @@ impl ThumbsPane {
             cx,
         );
         subs.push(sub);
+        let (clip_side, sub) = s::bound_input(
+            &shared,
+            prefs::KEY_CLIP_SMALL_SIDE,
+            "1280",
+            s::int_range(64, 8192),
+            None,
+            window,
+            cx,
+        );
+        subs.push(sub);
         ThumbsPane {
+            clip_jpeg: s::get_bool(&shared, prefs::KEY_CLIP_JPEG, false),
+            clip_side,
             crop: s::get_bool(&shared, prefs::KEY_GRID_CROP, true),
             fade: s::get_bool(&shared, prefs::KEY_GRID_HOVER_FADE, true),
             smooth: s::get_bool(&shared, prefs::KEY_SCROLL_SMOOTH, true),
@@ -344,6 +358,18 @@ impl Render for ThumbsPane {
                 }),
             ))
             .child(s::row("New Files window (days)", s::field(&self.new_days, 80.0)))
+            .child(s::section("Clipboard"))
+            .child(s::row("\"Copy small image\" long side (px)", s::field(&self.clip_side, 80.0)))
+            .child(s::checkbox(
+                "clip-jpeg",
+                "Copy images as JPEG (else PNG)",
+                self.clip_jpeg,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.clip_jpeg = *v;
+                    s::set_bool(&this.shared, prefs::KEY_CLIP_JPEG, *v);
+                    cx.notify();
+                }),
+            ))
             .child(s::section("Maintenance"));
         let this = cx.entity();
         p.child(s::button(

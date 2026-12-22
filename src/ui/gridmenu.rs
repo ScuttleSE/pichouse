@@ -37,7 +37,15 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
         menu = menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
             log::debug!("menu: copy image");
             if let Some(g) = gw.upgrade() {
-                g.update(cx, |g, cx| copy_image(g, p.clone(), cx));
+                g.update(cx, |g, cx| copy_image(g, p.clone(), false, cx));
+            }
+        }));
+        let p = photos[0].clone();
+        let gw = grid.clone();
+        menu = menu.item(PopupMenuItem::new("Copy small image").on_click(move |_, _, cx| {
+            log::debug!("menu: copy small image");
+            if let Some(g) = gw.upgrade() {
+                g.update(cx, |g, cx| copy_image(g, p.clone(), true, cx));
             }
         }));
         let folder_id = photos[0].folder_id;
@@ -204,15 +212,29 @@ fn create_virtual_album(grid: &WeakEntity<Grid>, ids: &[i64], name: &str, cx: &m
     true
 }
 
-fn copy_image(g: &mut Grid, p: Photo, cx: &mut Context<Grid>) {
+/// Copy a photo to the clipboard. `small` limits the long side to the
+/// `clip.small_side` setting. The `clip.jpeg` setting selects the format.
+fn copy_image(g: &mut Grid, p: Photo, small: bool, cx: &mut Context<Grid>) {
     let edit = g.edit_of(p.id);
+    let lib = &g.shared.lib;
+    let side: u32 = if small {
+        lib.get_setting(pichouse::prefs::KEY_CLIP_SMALL_SIDE, "1280").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1280)
+    } else {
+        0
+    };
+    let jpeg = lib.get_setting(pichouse::prefs::KEY_CLIP_JPEG, "0").ok().as_deref() == Some("1");
     let work = cx.background_executor().spawn(async move {
-        let img = pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, 0).ok()?;
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .ok()?;
-        Some(copy_png(&png))
+        let img = pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, side).ok()?;
+        let mut bytes = Vec::new();
+        let img = image::DynamicImage::ImageRgba8(img);
+        let mut out = std::io::Cursor::new(&mut bytes);
+        if jpeg {
+            let rgb = img.into_rgb8();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&rgb).ok()?;
+        } else {
+            img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        }
+        Some(copy_bytes(&bytes, if jpeg { "image/jpeg" } else { "image/png" }))
     });
     cx.emit(GridEvent::Status("Copying image to clipboard…".into()));
     cx.spawn(async move |this, cx| {
@@ -229,16 +251,16 @@ fn copy_image(g: &mut Grid, p: Photo, cx: &mut Context<Grid>) {
     .detach();
 }
 
-/// Put a PNG on the system clipboard. The GPUI Linux clipboard sends text
+/// Put an image on the system clipboard. The GPUI Linux clipboard sends text
 /// only, so this uses wl-copy on Wayland and xclip on X11.
-fn copy_png(png: &[u8]) -> Result<(), String> {
+fn copy_bytes(png: &[u8], mime: &str) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let (prog, args): (&str, &[&str]) = if wayland {
-        ("wl-copy", &["--type", "image/png"])
+        ("wl-copy", &["--type", mime])
     } else {
-        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"])
+        ("xclip", &["-selection", "clipboard", "-t", mime, "-i"])
     };
     log::debug!("clipboard: {prog} with {} bytes", png.len());
     let mut child = Command::new(prog)

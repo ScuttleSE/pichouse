@@ -144,6 +144,10 @@ pub const KEY_SCROLL_STEP: &str = "scroll.step";
 /// The glide time in seconds (0.1 to 1.0).
 pub const KEY_SCROLL_GLIDE: &str = "scroll.glide";
 /// Default per-image slideshow duration in seconds.
+/// The long side in pixels of "Copy small image".
+pub const KEY_CLIP_SMALL_SIDE: &str = "clip.small_side";
+/// "1": copy images to the clipboard as JPEG. "0": as PNG.
+pub const KEY_CLIP_JPEG: &str = "clip.jpeg";
 pub const DEFAULT_SLIDESHOW_SECS: i32 = 4;
 
 /// The four slider preset sizes in pixels.
