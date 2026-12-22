@@ -14,7 +14,7 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::dedup::DupGroup;
-use pichouse::model::{Album, PhotoEdit};
+use pichouse::model::{Album, Photo, PhotoEdit};
 
 use crate::thumbs::{self, HasThumbs, Request, ThumbCache};
 use crate::Shared;
@@ -376,26 +376,24 @@ impl DedupView {
     }
 
     fn delete_marked(&mut self, cx: &mut Context<Self>) {
-        let victims: Vec<(i64, String, String)> = self
-            .groups
-            .iter()
-            .flat_map(|g| g.photos.iter())
-            .filter(|p| self.marked.contains(&p.id))
-            .map(|p| (p.id, p.path.clone(), p.hash.clone()))
-            .collect();
+        let groups: Vec<Vec<Photo>> = self.groups.iter().map(|g| g.photos.clone()).collect();
+        let marked = self.marked.clone();
+        let count = groups.iter().flatten().filter(|p| marked.contains(&p.id)).count();
         let lib = self.shared.lib.clone();
-        cx.emit(DedupEvent::Status(format!("Deleting {} duplicates…", victims.len())));
+        cx.emit(DedupEvent::Status(format!("Deleting {count} duplicates…")));
         let work = cx.background_executor().spawn(async move {
             let (mut ok, mut failed) = (0, 0);
             let mut errors = Vec::new();
-            for (id, path, hash) in victims {
-                match lib.delete_photo_hard(id, &path, &hash) {
-                    Ok(()) => ok += 1,
-                    Err(e) => {
-                        failed += 1;
-                        log::warn!("delete duplicate {path}: {e}");
-                        if errors.len() < 3 {
-                            errors.push(format!("{path}: {e}"));
+            for group in &groups {
+                for (p, result) in lib.delete_duplicate_group(group, &marked) {
+                    match result {
+                        Ok(()) => ok += 1,
+                        Err(e) => {
+                            failed += 1;
+                            log::warn!("delete duplicate {}: {e}", p.path);
+                            if errors.len() < 3 {
+                                errors.push(format!("{}: {e}", p.path));
+                            }
                         }
                     }
                 }

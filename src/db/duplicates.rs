@@ -6,6 +6,9 @@
 //! row from `photos`. The schema's `ON DELETE CASCADE` foreign keys clean up
 //! tags, edits, faces, and album membership.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
 use rusqlite::params;
 
 use super::library::map_photo;
@@ -139,11 +142,49 @@ impl Library {
         Ok(())
     }
 
+    /// Delete the `marked` photos of one duplicate group. Deletes nothing
+    /// unless an unmarked photo of the group still has its content on disk.
+    /// Returns the result for each marked photo.
+    pub fn delete_duplicate_group<'a>(
+        &self,
+        group: &'a [Photo],
+        marked: &HashSet<i64>,
+    ) -> Vec<(&'a Photo, Result<()>)> {
+        let (victims, others): (Vec<&Photo>, Vec<&Photo>) =
+            group.iter().partition(|p| marked.contains(&p.id));
+        if victims.is_empty() {
+            return Vec::new();
+        }
+        let copies: Vec<PathBuf> = others
+            .iter()
+            .filter(|p| {
+                !p.hash.is_empty()
+                    && crate::scan::hash_file(Path::new(&p.path)).is_ok_and(|h| h == p.hash)
+            })
+            .filter_map(|p| std::fs::canonicalize(&p.path).ok())
+            .collect();
+        victims
+            .into_iter()
+            .map(|v| {
+                // A copy that is a symlink to the victim is lost with it.
+                let is_link = std::fs::symlink_metadata(&v.path).is_ok_and(|m| m.is_symlink());
+                let real = std::fs::canonicalize(&v.path).ok();
+                let remains = copies.iter().any(|c| is_link || Some(c) != real.as_ref());
+                let result = if remains {
+                    self.delete_photo_hard(v.id, &v.path, &v.hash)
+                } else {
+                    Err(std::io::Error::other("no unmarked copy passed the check").into())
+                };
+                (v, result)
+            })
+            .collect()
+    }
+
     /// Hard delete a photo: remove the file from disk and the row (cascading
     /// to tags/edits/faces/album membership). The file must still have the
     /// content hash `hash` from the duplicate results. The row delete commits
     /// only when the file is gone. An absent file counts as success.
-    pub fn delete_photo_hard(&self, id: i64, path: &str, hash: &str) -> Result<()> {
+    pub(crate) fn delete_photo_hard(&self, id: i64, path: &str, hash: &str) -> Result<()> {
         self.delete_photo_with(id, path, hash, |p| std::fs::remove_file(p))
     }
 
@@ -250,6 +291,92 @@ mod tests {
         lib.delete_photo_hard(id, &path, &hash).unwrap();
         assert!(lib.photo_by_id(id).unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder with one row and one identical file for each name.
+    fn copies(tag: &str, names: &[&str]) -> (Library, PathBuf, Vec<Photo>) {
+        let dir = std::env::temp_dir().join(format!("pichouse-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = Library::open_at(dir.join("library.db")).unwrap();
+        let folder_id = lib
+            .upsert_folder(&Folder {
+                path: dir.to_string_lossy().into_owned(),
+                name: "d".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        for name in names {
+            let file = dir.join(name);
+            std::fs::write(&file, b"same").unwrap();
+            let id = lib
+                .upsert_photo_structure(&Photo {
+                    folder_id,
+                    path: file.to_string_lossy().into_owned(),
+                    filename: name.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let hash = crate::scan::hash_file(&file).unwrap();
+            lib.enrich_photo(id, 0, 1, 1, &hash, 0).unwrap();
+            lib.add_photo_tags(id, &["keep".to_string()], TagSource::User).unwrap();
+            lib.set_photo_edit(&PhotoEdit { photo_id: id, brightness: 7, ..Default::default() })
+                .unwrap();
+        }
+        let mut photos = lib.photos_in_folders(&[folder_id]).unwrap();
+        photos.sort_by(|a, b| a.filename.cmp(&b.filename));
+        (lib, dir, photos)
+    }
+
+    fn assert_intact(lib: &Library, p: &Photo) {
+        assert!(Path::new(&p.path).exists());
+        assert_eq!(lib.photo_tags(p.id).unwrap().len(), 1);
+        assert_eq!(lib.photo_edit(p.id).unwrap().brightness, 7);
+    }
+
+    #[test]
+    fn group_delete_needs_a_remaining_copy() {
+        for replace in [false, true] {
+            let (lib, dir, photos) = copies(&format!("nocopy{replace}"), &["a.jpg", "b.jpg"]);
+            if replace {
+                std::fs::write(&photos[0].path, b"other").unwrap();
+            } else {
+                std::fs::remove_file(&photos[0].path).unwrap();
+            }
+            let marked = HashSet::from([photos[1].id]);
+            let results = lib.delete_duplicate_group(&photos, &marked);
+            assert_eq!(results.len(), 1);
+            assert!(results[0].1.is_err());
+            assert_intact(&lib, &photos[1]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn group_delete_accepts_a_third_copy() {
+        let (lib, dir, photos) = copies("third", &["a.jpg", "b.jpg", "c.jpg"]);
+        std::fs::remove_file(&photos[0].path).unwrap();
+        let results = lib.delete_duplicate_group(&photos, &HashSet::from([photos[1].id]));
+        assert!(results[0].1.is_ok());
+        assert!(!Path::new(&photos[1].path).exists());
+        assert!(lib.photo_by_id(photos[1].id).unwrap().is_none());
+        assert_intact(&lib, &photos[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_delete_keeps_the_last_real_file() {
+        let (lib, dir, photos) = copies("lastfile", &["a.jpg", "b.jpg"]);
+        let all = photos.iter().map(|p| p.id).collect();
+        assert!(lib.delete_duplicate_group(&photos, &all).iter().all(|r| r.1.is_err()));
+
+        std::fs::remove_file(&photos[0].path).unwrap();
+        std::os::unix::fs::symlink(&photos[1].path, &photos[0].path).unwrap();
+        let results = lib.delete_duplicate_group(&photos, &HashSet::from([photos[1].id]));
+        assert!(results[0].1.is_err());
+        assert_intact(&lib, &photos[1]);
+        assert_intact(&lib, &photos[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
