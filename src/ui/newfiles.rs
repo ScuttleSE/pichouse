@@ -318,7 +318,11 @@ impl NewFilesView {
                         .border_color(if sel { rgb(0x4a90e2) } else { rgb(0x1c1c1f) });
                     if p.is_video {
                         if let Some(image) = self.thumbs.posters.get(p, &self.shared.videos) {
-                            inner = inner.child(img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain));
+                            use crate::viewer_video::paint;
+                            let item = paint::Item::Poster(p.id, image.id.0);
+                            inner = inner.child(paint::observe(
+                                img(image).size_full().aspect_ratio(1.0).object_fit(ObjectFit::Contain), item,
+                            ));
                         } else {
                             inner = inner.child(crate::video_thumbs::placeholder());
                         }
@@ -423,6 +427,10 @@ impl Render for NewFilesView {
                 .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.list))
                 .into_any_element()
         };
-        div().id("newfiles-root").size_full().child(body)
+        div().id("newfiles-root").size_full()
+            .when(log::log_enabled!(log::Level::Debug), |d| {
+                d.child(crate::viewer_video::paint::marker("New Files"))
+            })
+            .child(body)
     }
 }

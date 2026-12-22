@@ -19,7 +19,9 @@ use std::{
 type Size = (u32, u32);
 type Viewport = Arc<Mutex<Option<Size>>>;
 type Image = Arc<RenderImage>;
-type Output = Result<Image, String>;
+type Output = Result<(Image, Duration), String>;
+
+pub(crate) mod paint;
 
 // Measure from selection. GPUI paint precedes submission to the compositor.
 struct Timing {
@@ -186,7 +188,7 @@ impl Request {
                         image.id.0, frame.pts
                     ));
                 }
-                if self.frames.force_send(Ok(image)).is_err() {
+                if self.frames.force_send(Ok((image, frame.pts))).is_err() {
                     break;
                 }
                 displayed = true;
@@ -227,7 +229,7 @@ pub struct Video {
     last_paint: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     viewport: Viewport,
     frames: Receiver<Output>,
-    image: Option<Image>,
+    image: Option<(Image, Duration)>,
     failed: bool,
     _task: Task<()>,
 }
@@ -240,6 +242,9 @@ impl Video {
         cx: &mut Context<Self>,
     ) -> Self {
         let timing = Timing::start();
+        if let Some(t) = &timing {
+            paint::select(t, photo.id);
+        }
         let viewport = Viewport::default();
         let (tx, frames) = bounded(1);
         let key = Key {
@@ -284,7 +289,7 @@ impl Video {
     }
 
     fn release_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(image) = self.image.take() {
+        if let Some((image, _)) = self.image.take() {
             cx.drop_image(image, Some(window));
         }
     }
@@ -307,7 +312,7 @@ impl Render for Video {
             .as_ref()
             .filter(|t| t.paints.load(Ordering::Relaxed) < 5)
             .zip(self.image.as_ref())
-            .map(|(t, img)| (t.clone(), self.last_paint.clone(), img.id.0));
+            .map(|(t, (img, _))| (t.clone(), self.last_paint.clone(), img.id.0));
         div()
             .relative()
             .size_full()
@@ -316,15 +321,19 @@ impl Render for Video {
             .items_center()
             .justify_center()
             .map(|d| match &self.image {
-                Some(image) => d.child(
+                Some((image, pts)) => d.child(paint::observe(
                     img(image.clone())
                         .absolute()
                         .inset_0()
                         .size_full()
                         .object_fit(ObjectFit::Contain),
-                ),
-                None if self.failed => d.child("Cannot play this video"),
-                None => d.child("Loading…"),
+                    paint::Item::Frame(image.id.0, *pts),
+                )),
+                None if self.failed => d.child(paint::observe(
+                    "Cannot play this video",
+                    paint::Item::Label("error"),
+                )),
+                None => d.child(paint::observe("Loading…", paint::Item::Label("Loading…"))),
             })
             .child(
                 canvas(
@@ -407,11 +416,11 @@ mod tests {
         assert_eq!(old.size(90), Some((360, 640)));
         let send = |rotation| {
             old.frames
-                .force_send(Ok(prepare(&frame(), rotation).unwrap()))
+                .force_send(Ok((prepare(&frame(), rotation).unwrap(), Duration::ZERO)))
         };
         assert!(matches!(send(0), Ok(None)));
         assert!(matches!(send(90), Ok(Some(_))));
-        assert_eq!(rx.try_recv().unwrap().unwrap().size(0).height.0, 2);
+        assert_eq!(rx.try_recv().unwrap().unwrap().0.size(0).height.0, 2);
         rx.close();
         let (_new, next) = request(key);
         assert!(send(180).is_err());
@@ -453,7 +462,7 @@ mod tests {
         let rx = submit();
         let mut count = 0;
         while let Ok(frame) = rx.recv_blocking() {
-            let size = frame.unwrap().size(0);
+            let size = frame.unwrap().0.size(0);
             assert!(size.width.0 <= 640 && size.height.0 <= 360);
             if count == 0 {
                 eprintln!("Rotation: {rotation}, size: {size:?}");

@@ -658,6 +658,9 @@ impl Render for Viewer {
             .bg(rgb(0x0e0e10))
             .flex()
             .flex_col()
+            .when(log::log_enabled!(log::Level::Debug), |d| {
+                d.child(crate::viewer_video::paint::marker("viewer background"))
+            })
             .when(self.show.is_none(), |d| d.child(
                 div()
                     .flex()
