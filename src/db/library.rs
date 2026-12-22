@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::model::{Folder, LibraryFolder, Photo, PhotoScanState, ScanStatus};
+use crate::model::{IndexRow, Folder, LibraryFolder, Photo, PhotoScanState, ScanStatus};
 
 use super::Result;
 
@@ -334,6 +334,19 @@ fn migrate(conn: &Connection) -> Result<()> {
          DROP INDEX IF EXISTS idx_faces_cluster;
          DROP INDEX IF EXISTS idx_style_faces_character;
          DROP INDEX IF EXISTS idx_style_faces_cluster;",
+    )?;
+    // New content at a known path makes the derived data stale. The trigger
+    // covers every writer of size and mod_time. A move changes the path and
+    // has a verified hash, so the trigger skips it.
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS photos_content_changed
+         AFTER UPDATE OF size, mod_time ON photos
+         WHEN (NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time) AND NEW.hash = OLD.hash
+              AND NEW.path = OLD.path
+         BEGIN
+             UPDATE photos SET hash = '', phash = 0, thumb_ready = 0, scan_state = 0
+             WHERE id = NEW.id;
+         END;",
     )?;
     migrate_face_stats(conn)?;
     migrate_unassigned_faces(conn)?;
@@ -693,9 +706,10 @@ impl Library {
     pub fn remove_library_folder(&self, path: &str) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let prefix = format!("{}{}%", path, std::path::MAIN_SEPARATOR);
+        // Not LIKE: it treats `_` and `%` as wildcards and ignores case.
+        let prefix = descendant_prefix(path);
         tx.execute(
-            "DELETE FROM folders WHERE path = ?1 OR path LIKE ?2",
+            "DELETE FROM folders WHERE path = ?1 OR instr(path, ?2) = 1",
             params![path, prefix],
         )?;
         tx.execute("DELETE FROM library_folders WHERE path = ?1", params![path])?;
@@ -1028,16 +1042,26 @@ impl Library {
                 )?;
             }
 
+            // Changed files: the photos_content_changed trigger resets the
+            // hashes and the enrichment state.
+            for c in &plan.changed {
+                tx.execute(
+                    "UPDATE photos SET size = ?1, mod_time = ?2 WHERE id = ?3",
+                    params![c.size, c.mod_time, c.id],
+                )?;
+            }
+
             // 3. Moves: re-point a missing row at a new path (keeps tags/edits).
             for m in &plan.moves {
                 let Some(fid) = folder_ids.get(&m.new_dir) else {
                     continue; // folder upsert failed; skip
                 };
                 tx.execute(
-                    "UPDATE photos SET folder_id = ?1, path = ?2, filename = ?3, missing = 0 WHERE id = ?4",
-                    params![fid, m.new_path, m.new_name, m.id],
+                    "UPDATE photos SET folder_id = ?1, path = ?2, filename = ?3, mod_time = ?4,
+                     missing = 0 WHERE id = ?5",
+                    params![fid, m.new_path, m.new_name, m.mod_time, m.id],
                 )?;
-                added.push(m.id); // re-hash to confirm identity
+                added.push(m.id);
             }
 
             // 4. New photos: insert a Phase-1 structure row, collect its id.
@@ -1069,9 +1093,14 @@ impl Library {
             }
 
             // 6. Delete folder rows that hold no images and have no image
-            //    subfolders (cascades their now-missing photos).
+            //    subfolders. A folder with photo rows stays: the cascade would
+            //    delete the tags and edits of missing photos.
             for id in &plan.folder_deletes {
-                tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+                tx.execute(
+                    "DELETE FROM folders WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM photos WHERE folder_id = ?1)",
+                    params![id],
+                )?;
             }
 
             // 7. Replace the walked-directory table, when the plan has one.
@@ -1470,8 +1499,7 @@ impl Library {
     /// no folder row of their own. When `unassigned_only` is true, the query
     /// skips folders that are in an album.
     pub fn photos_under_dir(&self, dir: &str, unassigned_only: bool) -> Result<Vec<Photo>> {
-        let sep = std::path::MAIN_SEPARATOR.to_string();
-        let prefix = format!("{}{}%", dir, sep);
+        let prefix = descendant_prefix(dir);
         let filter = if unassigned_only {
             " AND NOT EXISTS (SELECT 1 FROM album_folders af WHERE af.folder_id = f.id)"
         } else {
@@ -1481,7 +1509,7 @@ impl Library {
         let mut stmt = conn.prepare(&format!(
             "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan
              FROM photos p JOIN folders f ON f.id = p.folder_id
-             WHERE (f.path = ?1 OR f.path LIKE ?2) AND p.missing = 0{filter}
+             WHERE (f.path = ?1 OR instr(f.path, ?2) = 1) AND p.missing = 0{filter}
              ORDER BY p.taken_at ASC, p.filename ASC"
         ))?;
         let rows = stmt.query_map(params![dir, prefix], map_photo)?;
@@ -1522,25 +1550,33 @@ impl Library {
     }
 
     /// The photo index of the given folders only: folder id -> (file path ->
-    /// (photo id, size, missing)). Reconciliation reads the changed folders.
+    /// row). Reconciliation reads the changed folders.
     #[allow(clippy::type_complexity)]
     pub fn photo_index_for_folders(
         &self,
         folder_ids: &[i64],
-    ) -> Result<std::collections::HashMap<i64, std::collections::HashMap<String, (i64, i64, bool)>>> {
-        let mut out: std::collections::HashMap<i64, std::collections::HashMap<String, (i64, i64, bool)>> =
+    ) -> Result<std::collections::HashMap<i64, std::collections::HashMap<String, IndexRow>>> {
+        let mut out: std::collections::HashMap<i64, std::collections::HashMap<String, IndexRow>> =
             std::collections::HashMap::new();
         if folder_ids.is_empty() {
             return Ok(out);
         }
         let conn = self.read_lock();
-        let mut stmt =
-            conn.prepare_cached("SELECT path, id, size, missing FROM photos WHERE folder_id = ?1")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, id, size, mod_time, missing, hash FROM photos WHERE folder_id = ?1",
+        )?;
         for fid in folder_ids {
             let map = out.entry(*fid).or_default();
             let mut rows = stmt.query(params![fid])?;
             while let Some(r) = rows.next()? {
-                map.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0));
+                let row = IndexRow {
+                    id: r.get(1)?,
+                    size: r.get(2)?,
+                    mod_time: r.get(3)?,
+                    missing: r.get::<_, i64>(4)? != 0,
+                    hash: r.get(5)?,
+                };
+                map.insert(r.get(0)?, row);
             }
         }
         Ok(out)
@@ -1698,6 +1734,12 @@ impl Library {
     }
 }
 
+/// The text that starts the path of every descendant of `dir`.
+fn descendant_prefix(dir: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    format!("{}{sep}", dir.trim_end_matches(sep))
+}
+
 /// Map a photo row (16 columns, in schema order) to a `Photo`.
 pub(super) fn map_photo(r: &rusqlite::Row) -> rusqlite::Result<Photo> {
     Ok(Photo {
@@ -1739,6 +1781,54 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         (Library::open_at(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn root_removal_and_under_dir_match_paths_literally() {
+        let (lib, path) = temp_lib();
+        let dirs = ["Trip_2025", "Trip-2025", "trip_2025", "Trip%2025", "Trip_2026"];
+        let mut ids = Vec::new();
+        for d in dirs {
+            let dir = format!("/pics/{d}/day1");
+            let fid = lib
+                .upsert_folder(&Folder {
+                    path: dir.clone(),
+                    name: "day1".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let id = lib
+                .upsert_photo_structure(&Photo {
+                    folder_id: fid,
+                    path: format!("{dir}/a.jpg"),
+                    filename: "a.jpg".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            lib.set_photo_edit(&crate::model::PhotoEdit {
+                photo_id: id,
+                brightness: 10,
+                ..Default::default()
+            })
+            .unwrap();
+            ids.push(id);
+        }
+
+        let under = lib.photos_under_dir("/pics/Trip_2025", false).unwrap();
+        assert_eq!(under.iter().map(|p| p.id).collect::<Vec<_>>(), vec![ids[0]]);
+        assert_eq!(lib.photos_under_dir("/pics/Trip%2025", false).unwrap().len(), 1);
+
+        lib.remove_library_folder("/pics/Trip_2025").unwrap();
+        assert!(lib.photo_by_id(ids[0]).unwrap().is_none());
+        let edits = lib.photo_edits_for_photos(&ids).unwrap();
+        assert_eq!(edits.len(), 4);
+        for id in &ids[1..] {
+            assert_eq!(edits[id].brightness, 10);
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]

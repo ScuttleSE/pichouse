@@ -570,6 +570,10 @@ Both systems take a `ClusterParams` struct. The config builds it with
 - `add_library_folder` and `remove_library_folder` clear `scan_dirs`.
 - Tools > "Full Library Check" (`freshness::full_check`) ignores the mtimes.
 - The timer starts a reconcile 15 min after the last one ended.
+- A folder row with photo rows stays, also when all photos are missing.
+- A full check and a returning file compare the size and the mtime. The
+  trigger `photos_content_changed` then clears the hashes and the scan state.
+- A move needs the same content hash. It works in one folder only.
 
 ### Background HTTP pattern
 

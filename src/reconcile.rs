@@ -11,10 +11,11 @@
 //! - On disk, not in DB  -> insert as Phase-1 structure, queue for enrichment.
 //! - In DB, not on disk  -> soft-mark `missing` (keep the row so tags/edits
 //!   survive a temporary unmount, move, or delete).
-//! - Missing row reappears on disk -> clear `missing`; if size changed, re-queue
-//!   for enrichment.
-//! - Move/rename (best effort) -> a new file whose size matches a currently
-//!   missing row in the same root re-points that row (preserving tags/edits)
+//! - Missing row reappears on disk -> clear `missing`; if size or mtime changed,
+//!   re-queue for enrichment.
+//! - Full check: a known file with a new size or mtime is re-queued too.
+//! - Move/rename (best effort) -> a new file whose content hash matches a
+//!   missing row in the same folder re-points that row (preserving tags/edits)
 //!   instead of creating a new row plus a missing row.
 
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use crate::db::Library;
-use crate::model::Folder;
+use crate::model::{Folder, IndexRow};
 use crate::scan::is_image;
 
 /// A summary of what a reconciliation changed. `added` photo ids are the ones
@@ -34,6 +35,8 @@ pub struct Report {
     pub added: Vec<i64>,
     pub missing: usize,
     pub reappeared: usize,
+    /// Ids of photos with new file content. They need Phase 2 enrichment.
+    pub updated: Vec<i64>,
     pub moved: usize,
     pub removed: usize,
 }
@@ -44,6 +47,7 @@ impl Report {
         !self.added.is_empty()
             || self.missing > 0
             || self.reappeared > 0
+            || !self.updated.is_empty()
             || self.moved > 0
             || self.removed > 0
     }
@@ -121,6 +125,8 @@ pub struct ReconcilePlan {
     pub photo_inserts: Vec<PhotoInsert>,
     /// Ids of missing rows whose file is back at the same path.
     pub reappeared: Vec<i64>,
+    /// Known rows whose file has a new size or mtime.
+    pub changed: Vec<PhotoChange>,
     /// Missing rows re-pointed at a new path (a move/rename).
     pub moves: Vec<PhotoMove>,
     /// Ids of rows whose file is gone from disk: soft-mark missing.
@@ -142,12 +148,20 @@ pub struct PhotoInsert {
     pub mod_time: i64,
 }
 
+/// The new file data of a row with changed content.
+pub struct PhotoChange {
+    pub id: i64,
+    pub size: i64,
+    pub mod_time: i64,
+}
+
 /// A move/rename: re-point a missing row `id` at a new path under `new_dir`.
 pub struct PhotoMove {
     pub id: i64,
     pub new_dir: String,
     pub new_path: String,
     pub new_name: String,
+    pub mod_time: i64,
 }
 
 /// A read-only snapshot of the folder rows and the photo indexes of the
@@ -155,9 +169,9 @@ pub struct PhotoMove {
 struct DbSnapshot {
     /// folder path -> folder id.
     folder_id_by_path: HashMap<String, i64>,
-    /// folder id -> (photo path -> (id, size, missing)). Only the folders
-    /// that the plan reads have an entry.
-    index_by_folder: HashMap<i64, HashMap<String, (i64, i64, bool)>>,
+    /// folder id -> (photo path -> row). Only the folders that the plan reads
+    /// have an entry.
+    index_by_folder: HashMap<i64, HashMap<String, IndexRow>>,
 }
 
 impl DbSnapshot {
@@ -183,7 +197,7 @@ impl DbSnapshot {
     }
 
     /// The photo index for a directory path, if the directory has a folder row.
-    fn index_for(&self, dir: &str) -> Option<&HashMap<String, (i64, i64, bool)>> {
+    fn index_for(&self, dir: &str) -> Option<&HashMap<String, IndexRow>> {
         let id = self.folder_id_by_path.get(dir)?;
         self.index_by_folder.get(id)
     }
@@ -382,7 +396,7 @@ pub fn reconcile_all_with(lib: &Library, cancel: &Arc<AtomicBool>, full: bool) -
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        plan_dir(&snapshot, dir, files, &mut plan, &mut report);
+        plan_dir(&snapshot, dir, files, full, &mut plan, &mut report);
         progress::CHECKED_DIRS.fetch_add(1, Ordering::Relaxed);
     }
     log::info!(
@@ -433,6 +447,7 @@ fn plan_dir(
     snap: &DbSnapshot,
     dir: &Path,
     files: &[PathBuf],
+    full: bool,
     plan: &mut ReconcilePlan,
     report: &mut Report,
 ) {
@@ -452,11 +467,12 @@ fn plan_dir(
     let on_disk: std::collections::HashSet<String> =
         files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
 
-    // Currently-missing rows in this folder, grouped by size, for move matching.
-    let mut missing_by_size: HashMap<i64, Vec<i64>> = HashMap::new();
-    for (_path, (id, size, missing)) in index {
-        if *missing {
-            missing_by_size.entry(*size).or_default().push(*id);
+    // Move candidates, grouped by size: missing rows with a stored hash whose
+    // path does not exist again.
+    let mut missing_by_size: HashMap<i64, Vec<&IndexRow>> = HashMap::new();
+    for (path, row) in index {
+        if row.missing && !row.hash.is_empty() && !on_disk.contains(path) {
+            missing_by_size.entry(row.size).or_default().push(row);
         }
     }
 
@@ -468,14 +484,26 @@ fn plan_dir(
     for path in files {
         let path_str = path.to_string_lossy().into_owned();
         match index.get(&path_str) {
-            Some((id, _old_size, true)) => {
-                // A missing row's file is back at the same path.
-                plan.reappeared.push(*id);
-                report.reappeared += 1;
-                changes += 1;
-            }
-            Some(_) => {
-                // Present and known. Do not stat it. The walk found it.
+            Some(row) => {
+                if row.missing {
+                    // A missing row's file is back at the same path.
+                    plan.reappeared.push(row.id);
+                    report.reappeared += 1;
+                    changes += 1;
+                } else if !full {
+                    // Present and known. Do not stat it. The walk found it.
+                    continue;
+                }
+                progress::stat();
+                let Ok(meta) = std::fs::metadata(path) else {
+                    continue;
+                };
+                let (size, mod_time) = (meta.len() as i64, mtime_secs(&meta));
+                if size != row.size || mod_time != row.mod_time {
+                    plan.changed.push(PhotoChange { id: row.id, size, mod_time });
+                    report.updated.push(row.id);
+                    changes += 1;
+                }
             }
             None => {
                 // A new path. Only a new path needs the size and the mtime.
@@ -495,14 +523,15 @@ fn plan_dir(
 
     for (path_str, name, size, mod_time) in new_files {
         changes += 1;
-        // Try to treat it as a move of a missing row with the same size
+        // Try to treat it as a move of a missing row with the same content
         // (preserves tags/edits). Else insert fresh.
-        if let Some(moved_id) = take_move_candidate(&mut missing_by_size, size) {
+        if let Some(moved_id) = take_move_candidate(&mut missing_by_size, size, &path_str) {
             plan.moves.push(PhotoMove {
                 id: moved_id,
                 new_dir: dir_str.clone(),
                 new_path: path_str,
                 new_name: name,
+                mod_time,
             });
             report.moved += 1;
         } else {
@@ -518,9 +547,9 @@ fn plan_dir(
     }
 
     // Rows whose file is gone from disk: soft-mark missing (unless already so).
-    for (path, (id, _size, missing)) in index {
-        if !missing && !on_disk.contains(path) {
-            plan.mark_missing.push(*id);
+    for (path, row) in index {
+        if !row.missing && !on_disk.contains(path) {
+            plan.mark_missing.push(row.id);
             report.missing += 1;
             changes += 1;
         }
@@ -545,11 +574,12 @@ fn plan_dir(
         }
     }
 
-    // If this directory holds no images on disk and has no image-containing
-    // subfolders, remove the folder row outright (cascading its now-missing
-    // photos). A pure container (subfolders that hold images) is NEVER removed —
-    // it stays as an album in the Library tree.
-    if files.is_empty() && !dir_has_images(dir) {
+    // If this directory holds no images on disk, has no photo rows and has no
+    // image-containing subfolders, remove the folder row. Missing photos keep
+    // the row; only an explicit cleanup removes them. A pure container
+    // (subfolders that hold images) is NEVER removed — it stays as an album in
+    // the Library tree.
+    if files.is_empty() && index.is_empty() && !dir_has_images(dir) {
         if let Some(id) = snap.folder_id_by_path.get(&dir_str) {
             plan.folder_deletes.push(*id);
             report.removed += 1;
@@ -589,10 +619,20 @@ fn dir_has_images(dir: &Path) -> bool {
     false
 }
 
-/// Pop one missing-row id with the given size, if any (move candidate).
-fn take_move_candidate(missing_by_size: &mut HashMap<i64, Vec<i64>>, size: i64) -> Option<i64> {
-    let ids = missing_by_size.get_mut(&size)?;
-    ids.pop()
+/// Pop the id of the missing row with the content of the file at `path`, if
+/// any. The size selects the candidates. The content hash confirms one.
+fn take_move_candidate(
+    missing_by_size: &mut HashMap<i64, Vec<&IndexRow>>,
+    size: i64,
+    path: &str,
+) -> Option<i64> {
+    let rows = missing_by_size.get_mut(&size)?;
+    if rows.is_empty() {
+        return None;
+    }
+    let hash = crate::scan::hash_file(Path::new(path)).ok()?;
+    let i = rows.iter().position(|row| row.hash == hash)?;
+    Some(rows.remove(i).id)
 }
 
 /// Plan missing-marks for recorded folders under a root whose directory the
@@ -614,15 +654,15 @@ fn plan_vanished_dirs(
         }
         // Directory gone (or unreadable). Mark its non-missing photos missing.
         if let Some(index) = snap.index_by_folder.get(fid) {
-            if !index.values().any(|(_, _, m)| !*m) {
+            if !index.values().any(|row| !row.missing) {
                 continue; // all rows already missing
             }
             // A directory that is gone needs no per-file stat. Stat each file
             // only when the directory still exists (for example, unreadable).
             progress::stat();
             let dir_exists = Path::new(path).exists();
-            for (p, (id, _size, missing)) in index {
-                if *missing {
+            for (p, row) in index {
+                if row.missing {
                     continue;
                 }
                 let gone = if dir_exists {
@@ -632,7 +672,7 @@ fn plan_vanished_dirs(
                     true
                 };
                 if gone {
-                    plan.mark_missing.push(*id);
+                    plan.mark_missing.push(row.id);
                     report.missing += 1;
                 }
             }
@@ -681,7 +721,7 @@ pub fn reconcile_one_dir(lib: &Library, dir: &Path) -> Report {
     let snapshot = DbSnapshot::read(lib, |p| p == dir_key);
     let mut plan = ReconcilePlan::default();
     let mut report = Report::default();
-    plan_dir(&snapshot, dir, &files, &mut plan, &mut report);
+    plan_dir(&snapshot, dir, &files, false, &mut plan, &mut report);
     if let Ok(added) = lib.apply_reconcile_plan(&plan) {
         report.added = added;
     }
@@ -731,10 +771,14 @@ mod tests {
         let r = reconcile_all(&lib, &cancel);
         assert!(!r.changed());
 
-        // Remove the only image: the leaf folder is now empty on disk and has no
-        // image subfolders, so its folder row (and photo) is removed outright.
+        // Remove the only image: the photo goes missing. The folder row stays
+        // until the user clears the missing photo.
         std::fs::remove_file(sub.join("a.png")).unwrap();
         let r = reconcile_all(&lib, &cancel);
+        assert_eq!((r.missing, r.removed), (1, 0));
+        assert_eq!(lib.folders().unwrap().len(), 1);
+        lib.delete_missing_photos().unwrap();
+        let r = reconcile_all_with(&lib, &cancel, true);
         assert_eq!(r.removed, 1);
         assert!(lib.folders().unwrap().is_empty());
 
@@ -775,6 +819,267 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    fn png(path: &Path, w: u32, h: u32) {
+        image::RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    fn enrich(lib: &Library, id: i64) {
+        let p = lib.photo_by_id(id).unwrap().unwrap();
+        let (e, _) = crate::scan::enrich_file_with_image(Path::new(&p.path)).unwrap();
+        lib.enrich_photo(id, e.taken_at, e.width, e.height, &e.hash, e.phash).unwrap();
+    }
+
+    fn exact_groups(lib: &Library) -> usize {
+        let folders: Vec<i64> = lib.folders().unwrap().iter().map(|f| f.id).collect();
+        let photos = lib.photos_in_folders(&folders).unwrap();
+        crate::dedup::find_duplicates(&photos, 0, &Default::default(), &AtomicBool::new(false)).len()
+    }
+
+    #[test]
+    fn changed_content_resets_hashes() {
+        for missing_scan in [false, true] {
+            let tmp = TempDir::new(&format!("changed{missing_scan}"));
+            let dir = tmp.0.join("lib");
+            std::fs::create_dir_all(&dir).unwrap();
+            let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+            png(&a, 4, 4);
+            png(&b, 4, 4);
+            let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+            lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            for id in reconcile_all(&lib, &cancel).added {
+                enrich(&lib, id);
+            }
+            assert_eq!(exact_groups(&lib), 1);
+            let find = |name: &str| {
+                let fid = lib.folders().unwrap()[0].id;
+                let photos = lib.photos_in_folder(fid).unwrap();
+                photos.into_iter().find(|p| p.filename == name).unwrap()
+            };
+            let before = find("b.png");
+
+            if missing_scan {
+                std::fs::remove_file(&b).unwrap();
+                reconcile_all_with(&lib, &cancel, true);
+            }
+            png(&b, 40, 30);
+            let r = reconcile_all_with(&lib, &cancel, true);
+            assert_eq!(r.updated, vec![before.id]);
+            let reset = find("b.png");
+            assert_eq!((reset.hash.as_str(), reset.phash, reset.thumb_ready), ("", 0, false));
+            assert_eq!(reset.scan_state, crate::model::PhotoScanState::Structured);
+            assert_eq!(exact_groups(&lib), 0);
+
+            enrich(&lib, before.id);
+            let after = find("b.png");
+            assert_eq!((after.width, after.height), (40, 30));
+            assert_ne!(after.hash, before.hash);
+            assert_eq!(exact_groups(&lib), 0);
+        }
+    }
+
+    #[test]
+    fn move_needs_the_same_content() {
+        let tmp = TempDir::new("move");
+        let dir = tmp.0.join("lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, outside) = (dir.join("a.bmp"), tmp.0.join("a.bmp"));
+        let bmp = |path: &Path, v: u8| {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([v, v, v])).save(path).unwrap();
+        };
+        bmp(&a, 1);
+        bmp(&dir.join("other.bmp"), 2);
+        let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+        lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for id in reconcile_all(&lib, &cancel).added {
+            enrich(&lib, id);
+        }
+        let row = |name: &str| {
+            let fid = lib.folders().unwrap()[0].id;
+            let photos = lib.photos_in_folder(fid).unwrap();
+            photos.into_iter().find(|p| p.filename == name).unwrap()
+        };
+        let id = row("a.bmp").id;
+        lib.add_photo_tags(id, &["keep".to_string()], crate::model::TagSource::User)
+            .unwrap();
+        lib.set_photo_edit(&crate::model::PhotoEdit {
+            photo_id: id,
+            brightness: 7,
+            ..Default::default()
+        })
+        .unwrap();
+        let check = |name: &str| {
+            let p = row(name);
+            assert_eq!((p.id, p.missing), (id, false));
+            assert!(p.path.ends_with(name));
+            assert_eq!(lib.photo_tags(id).unwrap().len(), 1);
+            assert_eq!(lib.photo_edit(id).unwrap().brightness, 7);
+        };
+        let check_new = |name: &str| {
+            let p = row(name);
+            assert_ne!(p.id, id);
+            assert!(lib.photo_tags(p.id).unwrap().is_empty());
+            assert_eq!(lib.photo_edit(p.id).unwrap().brightness, 0);
+        };
+        let full = || reconcile_all_with(&lib, &cancel, true);
+
+        // Different content with the same size.
+        std::fs::rename(&a, &outside).unwrap();
+        full();
+        bmp(&dir.join("new.bmp"), 3);
+        assert_eq!(full().moved, 0);
+        check_new("new.bmp");
+        assert!(row("a.bmp").missing);
+
+        // The same content under a new name.
+        std::fs::rename(&outside, dir.join("renamed.bmp")).unwrap();
+        assert_eq!(full().moved, 1);
+        check("renamed.bmp");
+
+        // The file returns together with a copy.
+        std::fs::rename(dir.join("renamed.bmp"), &outside).unwrap();
+        full();
+        std::fs::rename(&outside, dir.join("renamed.bmp")).unwrap();
+        std::fs::copy(dir.join("renamed.bmp"), dir.join("copy.bmp")).unwrap();
+        let r = full();
+        assert_eq!((r.reappeared, r.moved), (1, 0));
+        check("renamed.bmp");
+        check_new("copy.bmp");
+    }
+
+    #[test]
+    fn verified_move_takes_the_new_mtime() {
+        let tmp = TempDir::new("movetime");
+        let dir = tmp.0.join("lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, outside) = (dir.join("a.png"), tmp.0.join("a.png"));
+        png(&a, 4, 4);
+        let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+        lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = reconcile_all(&lib, &cancel).added[0];
+        enrich(&lib, id);
+        let before = lib.photo_by_id(id).unwrap().unwrap();
+
+        std::fs::rename(&a, &outside).unwrap();
+        reconcile_all_with(&lib, &cancel, true);
+        let renamed = dir.join("b.png");
+        std::fs::rename(&outside, &renamed).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(100);
+        std::fs::File::options()
+            .write(true)
+            .open(&renamed)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        assert_eq!(reconcile_all_with(&lib, &cancel, true).moved, 1);
+        assert!(reconcile_all_with(&lib, &cancel, true).updated.is_empty());
+        let after = lib.photo_by_id(id).unwrap().unwrap();
+        assert!(after.path.ends_with("b.png"));
+        assert!(after.mod_time > before.mod_time);
+        assert_eq!((after.hash, after.phash), (before.hash, before.phash));
+        assert_eq!(after.scan_state, crate::model::PhotoScanState::Done);
+    }
+
+    #[test]
+    fn delete_keeps_a_changed_duplicate() {
+        for full_check in [false, true] {
+            let tmp = TempDir::new(&format!("dupchanged{full_check}"));
+            let dir = tmp.0.join("lib");
+            std::fs::create_dir_all(&dir).unwrap();
+            png(&dir.join("a.png"), 4, 4);
+            png(&dir.join("b.png"), 4, 4);
+            let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+            lib.add_library_folder(&dir.to_string_lossy()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            for id in reconcile_all(&lib, &cancel).added {
+                enrich(&lib, id);
+            }
+            let fid = lib.folders().unwrap()[0].id;
+            let photos = lib.photos_in_folders(&[fid]).unwrap();
+            let groups =
+                crate::dedup::find_duplicates(&photos, 0, &Default::default(), &cancel);
+            let group = &groups[0];
+            let victim = group.photos.iter().find(|p| p.id != group.keep_id).unwrap();
+            lib.add_photo_tags(victim.id, &["keep".to_string()], crate::model::TagSource::User)
+                .unwrap();
+            lib.set_photo_edit(&crate::model::PhotoEdit {
+                photo_id: victim.id,
+                brightness: 7,
+                ..Default::default()
+            })
+            .unwrap();
+
+            png(Path::new(&victim.path), 40, 30);
+            if full_check {
+                assert_eq!(reconcile_all_with(&lib, &cancel, true).updated, vec![victim.id]);
+            }
+            let new_bytes = std::fs::read(&victim.path).unwrap();
+            assert!(lib.delete_photo_hard(victim.id, &victim.path, &victim.hash).is_err());
+            assert_eq!(std::fs::read(&victim.path).unwrap(), new_bytes);
+            assert_eq!(lib.photo_tags(victim.id).unwrap().len(), 1);
+            assert_eq!(lib.photo_edit(victim.id).unwrap().brightness, 7);
+        }
+    }
+
+    #[test]
+    fn emptied_folder_keeps_tags_and_edits() {
+        let tmp = TempDir::new("emptied");
+        let lib_dir = tmp.0.join("lib");
+        let leaf = lib_dir.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let photo = leaf.join("a.png");
+        let outside = tmp.0.join("a.png");
+        std::fs::write(&photo, tiny_png()).unwrap();
+
+        let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+        lib.add_library_folder(&lib_dir.to_string_lossy()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = reconcile_all(&lib, &cancel).added[0];
+        lib.add_photo_tags(id, &["keep".to_string()], crate::model::TagSource::User).unwrap();
+        lib.set_photo_edit(&crate::model::PhotoEdit {
+            photo_id: id,
+            brightness: 7,
+            ..Default::default()
+        })
+        .unwrap();
+
+        std::fs::rename(&photo, &outside).unwrap();
+        reconcile_all_with(&lib, &cancel, true);
+        reconcile_all_with(&lib, &cancel, true);
+        assert_eq!(lib.photos_missing().unwrap()[0].id, id);
+
+        std::fs::rename(&outside, &photo).unwrap();
+        assert_eq!(reconcile_all_with(&lib, &cancel, true).reappeared, 1);
+        let p = lib.photo_by_id(id).unwrap().unwrap();
+        assert!(!p.missing);
+        assert_eq!(lib.photo_tags(id).unwrap().len(), 1);
+        assert_eq!(lib.photo_edit(id).unwrap().brightness, 7);
+    }
+
+    /// A temporary folder that is removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("pichouse-recon-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// Set the mtime of `p` to one hour ago, so the walk trusts it.

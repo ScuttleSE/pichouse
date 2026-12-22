@@ -3,6 +3,7 @@
 //! picks the format and the JPEG quality, then a destination folder.
 
 use std::cell::Cell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -195,20 +196,12 @@ fn run_export(
     let ext = if opts.png { "png" } else { "jpg" };
     let mut ok = 0;
     let mut errors = Vec::new();
-    let mut used: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for photo in photos {
-        let mut path = dir.join(format!("{}-edited.{ext}", stem(&photo.filename)));
-        let mut n = 2;
-        while used.contains(&path) {
-            path = dir.join(format!("{}-edited-{n}.{ext}", stem(&photo.filename)));
-            n += 1;
-        }
-        used.insert(path.clone());
         let edit = edits.get(&photo.id).cloned().unwrap_or_else(|| PhotoEdit {
             photo_id: photo.id,
             ..Default::default()
         });
-        match bake_and_write(shared, photo, &edit, &path, opts) {
+        match bake_and_write(shared, photo, &edit, dir, ext, opts) {
             Ok(()) => ok += 1,
             Err(e) => errors.push(e),
         }
@@ -220,14 +213,15 @@ fn bake_and_write(
     shared: &Shared,
     photo: &Photo,
     edit: &PhotoEdit,
-    path: &Path,
+    dir: &Path,
+    ext: &str,
     opts: &ExportOpts,
 ) -> Result<(), String> {
     let img = load_image(shared, photo)
         .ok_or_else(|| format!("Could not read the source image for {}", photo.filename))?;
     let img = rotate_full(img, photo.orientation);
     let out = pichouse::edit::apply_edits(img, edit);
-    write_image(&out, path, opts)
+    write_new(&out, dir, &stem(&photo.filename), ext, opts).map(|_| ())
 }
 
 /// Load the original: a local file or an Immich asset.
@@ -247,17 +241,45 @@ fn load_image(shared: &Shared, photo: &Photo) -> Option<image::RgbaImage> {
     Some(img.to_rgba8())
 }
 
-fn write_image(img: &image::RgbaImage, path: &Path, opts: &ExportOpts) -> Result<(), String> {
+/// Write `img` to the first free name `<stem>-edited[-n].<ext>` in `dir`.
+/// Never replace a file. Remove the new file when the write fails.
+fn write_new(
+    img: &image::RgbaImage,
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    opts: &ExportOpts,
+) -> Result<PathBuf, String> {
+    let mut path = dir.join(format!("{stem}-edited.{ext}"));
+    let mut n = 2;
+    let file = loop {
+        match std::fs::File::create_new(&path) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{stem}-edited-{n}.{ext}"));
+                n += 1;
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    };
+    if let Err(e) = write_image(img, file, opts) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(path)
+}
+
+fn write_image(img: &image::RgbaImage, file: std::fs::File, opts: &ExportOpts) -> Result<(), String> {
+    let mut w = std::io::BufWriter::new(file);
     if opts.png {
-        img.save(path).map_err(|e| e.to_string())
+        img.write_to(&mut w, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     } else {
         let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut w = std::io::BufWriter::new(file);
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, opts.quality)
             .write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
     }
+    w.flush().map_err(|e| e.to_string())
 }
 
 /// Rotate a full-resolution image clockwise by 0/90/180/270 degrees.
@@ -274,5 +296,65 @@ fn stem(filename: &str) -> String {
     match filename.rsplit_once('.') {
         Some((s, _)) => s.to_string(),
         None => filename.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_export, write_new, ExportOpts};
+    use crate::Shared;
+    use pichouse::db::Library;
+    use pichouse::model::Photo;
+    use std::sync::Arc;
+
+    #[test]
+    fn export_keeps_existing_files() {
+        let dir = std::env::temp_dir().join(format!("pichouse-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(5, 3, image::Rgba([1, 2, 3, 255]));
+        for (png, ext) in [(false, "jpg"), (true, "png")] {
+            let first = dir.join(format!("a-edited.{ext}"));
+            let second = dir.join(format!("a-edited-2.{ext}"));
+            std::fs::write(&first, b"one").unwrap();
+            std::fs::write(&second, b"two").unwrap();
+            let out = write_new(&img, &dir, "a", ext, &ExportOpts { png, quality: 90 }).unwrap();
+            assert_eq!(out, dir.join(format!("a-edited-3.{ext}")));
+            assert_eq!(std::fs::read(&first).unwrap(), b"one");
+            assert_eq!(std::fs::read(&second).unwrap(), b"two");
+            assert_eq!(image::image_dimensions(&out).unwrap(), (5, 3));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_nothing_when_edits_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("pichouse-exportfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let source = dir.join("a.png");
+        image::RgbaImage::new(2, 2).save(&source).unwrap();
+        let db = dir.join("library.db");
+        let lib = Arc::new(Library::open_at(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE photo_edits")
+            .unwrap();
+        let prefs = pichouse::prefs::Prefs::load(&lib);
+        let gen = Arc::new(pichouse::thumb::Generator::new(0));
+        let shared = Shared { lib, gen, prefs: std::sync::RwLock::new(prefs) };
+        let photo = Photo {
+            id: 1,
+            path: source.to_string_lossy().into_owned(),
+            filename: "a.png".into(),
+            ..Default::default()
+        };
+
+        let opts = ExportOpts { png: true, quality: 90 };
+        let (ok, errors) = run_export(&shared, &[photo], &out, &opts);
+        assert_eq!((ok, errors.len()), (0, 1));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

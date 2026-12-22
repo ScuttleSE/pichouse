@@ -125,6 +125,9 @@ impl Background {
                     cx.emit(BgEvent::Status("Library scan cancelled.".into()));
                     return;
                 }
+                if !report.updated.is_empty() {
+                    self.append(report.updated.clone());
+                }
                 if report.changed() {
                     self.shared.lib.invalidate_count_cache();
                     cx.emit(BgEvent::LibraryChanged);
@@ -135,6 +138,7 @@ impl Background {
                     for (n, what) in [
                         (report.missing, "missing"),
                         (report.reappeared, "back"),
+                        (report.updated.len(), "changed"),
                         (report.moved, "moved"),
                         (report.removed, "removed"),
                     ] {
