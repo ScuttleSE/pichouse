@@ -76,12 +76,14 @@ impl Root {
                 }
                 GridEvent::ShowFolder(fid) => {
                     let fid = *fid;
+                    log::debug!("root: show folder {fid}");
                     if let Ok(Some(f)) = this.shared.lib.folder_by_id(fid) {
                         this.title = f.name.clone();
                     }
                     this.grid.update(cx, |g, cx| g.show(crate::grid::Source::Folder(fid), cx));
                 }
                 GridEvent::LibraryChanged => {
+                    log::debug!("root: library changed, reload sidebar");
                     this.sidebar.update(cx, |s, cx| s.reload(cx));
                 }
                 GridEvent::Status(m) => {

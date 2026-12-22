@@ -118,6 +118,7 @@ impl Grid {
     }
 
     fn load(&mut self, source: Source, keep: bool, cx: &mut Context<Self>) {
+        log::debug!("grid: load {source:?} keep = {keep}");
         self.source = Some(source.clone());
         self.generation += 1;
         let generation = self.generation;
@@ -146,8 +147,10 @@ impl Grid {
         });
         cx.spawn(async move |this, cx| {
             let (photos, edits, ms) = work.await;
+            log::debug!("grid: query done, {} photos in {ms} ms", photos.len());
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
+                    log::debug!("grid: stale result dropped");
                     return;
                 }
                 this.loading = false;

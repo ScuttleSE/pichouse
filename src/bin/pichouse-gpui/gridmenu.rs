@@ -117,9 +117,11 @@ fn new_virtual_album_dialog(grid: WeakEntity<Grid>, ids: Vec<i64>, window: &mut 
             let ids = ids.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 let name = input.read(cx).value().trim().to_string();
+                log::debug!("dialog: create clicked, name = {name:?}");
                 if name.is_empty() {
                     return;
                 }
+                log::debug!("dialog: grid alive = {}", grid.upgrade().is_some());
                 if let Some(g) = grid.upgrade() {
                     g.update(cx, |g, cx| {
                         match g.shared.lib.create_virtual_album(&name, 0) {
