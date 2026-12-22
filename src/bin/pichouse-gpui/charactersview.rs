@@ -66,6 +66,7 @@ struct Loaded {
 }
 
 pub struct CharactersView {
+    alt: crate::altpreview::AltPreview,
     scroll: ScrollHandle,
     shared: Arc<Shared>,
     scope: i64,
@@ -96,6 +97,7 @@ impl CharactersView {
         Self {
             shared,
             scroll: ScrollHandle::new(),
+            alt: Default::default(),
             scope: 0,
             groups: Vec::new(),
             top: Vec::new(),
@@ -538,7 +540,10 @@ impl CharactersView {
                 }
                 grid.into_any_element()
             }
-            _ => self.crop_el(tile.faces.first().copied().unwrap_or(0), size),
+            _ => match alt_src(tile.key).and_then(|src| self.alt.image_for(&src)) {
+                Some(image) => alt_image(image, size),
+                None => self.crop_el(tile.faces.first().copied().unwrap_or(0), size),
+            },
         };
         let named = !matches!(tile.key, TileKey::Cluster(_));
         let label = div()
@@ -563,9 +568,12 @@ impl CharactersView {
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.tile_click(&t, ev, cx)))
             .child(picture)
             .child(label);
-        if matches!(tile.key, TileKey::Group(_)) {
+        let Some(src) = alt_src(tile.key) else {
             return el.into_any_element();
-        }
+        };
+        let el = el.on_hover(cx.listener(move |this, on: &bool, window, cx| {
+            crate::altpreview::hover(this, src.clone(), *on, window, cx)
+        }));
         let me = cx.entity().downgrade();
         let key = tile.key;
         el.context_menu(move |menu, window, cx| CharactersView::tile_menu(me.clone(), key, menu, window, cx))
@@ -845,5 +853,34 @@ impl Render for CharactersView {
                     .child(div().id("chars-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(content))
                     .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
             )
+    }
+}
+
+impl crate::altpreview::HasAlt for CharactersView {
+    fn alt(&mut self) -> &mut crate::altpreview::AltPreview {
+        &mut self.alt
+    }
+    fn alt_shared(&self) -> Arc<crate::Shared> {
+        self.shared.clone()
+    }
+}
+
+/// The preview image in a tile, fitted in a square of `size` pixels.
+fn alt_image(image: Arc<RenderImage>, size: f32) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex_none()
+        .relative()
+        .bg(rgb(0x111114))
+        .child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
+        .into_any_element()
+}
+
+/// The grid source of a tile's photos. A group tile has none.
+fn alt_src(key: TileKey) -> Option<crate::grid::Source> {
+    match key {
+        TileKey::Named(id) => Some(crate::grid::Source::Character(id)),
+        TileKey::Cluster(id) => Some(crate::grid::Source::StyleCluster(id)),
+        TileKey::Group(_) => None,
     }
 }

@@ -1,6 +1,7 @@
 //! pichouse GPUI front end (work in progress on the `gpui` branch).
 
 mod people;
+mod altpreview;
 mod bg;
 mod charactersview;
 #[allow(dead_code)]

@@ -128,8 +128,9 @@ Phase 4: faces and characters.
       `stylefacescan.rs`). Untested. No auto scan after enrichment yet.
 - [x] Sidebar menus and drag for person and character groups. Untested.
       "Add selected here" waits for sidebar multi-select.
-- [ ] Alt-hover preview on face tiles
-- [ ] Face crops load for all tiles in an open section, not only visible ones
+- [x] Alt-hover preview on face tiles (`altpreview.rs`). Untested.
+- [ ] Face crops load for all tiles in an open section, not only visible ones.
+      Low priority. The user sees no problem.
 Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,
 virtual album rules, mosaic, path tooltip.
 Phase 6: remove GTK and prepare CI for the merge.
