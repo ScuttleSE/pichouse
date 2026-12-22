@@ -212,3 +212,23 @@ pub fn make_crop(image: &RenderImage, focus: Focus) -> Option<Arc<RenderImage>> 
         smallvec::SmallVec::from_elem(image::Frame::new(buf), 1);
     Some(Arc::new(RenderImage::new(frames)))
 }
+
+/// The green face badge in the bottom right corner of a face-scanned cell.
+pub fn face_badge() -> Div {
+    div()
+        .absolute()
+        .bottom(px(3.0))
+        .right(px(3.0))
+        .size(px(14.0))
+        .rounded_full()
+        .bg(rgba(0x33bf4cf2))
+        .border_1()
+        .border_color(rgba(0x00000099))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.0))
+        .line_height(px(10.0))
+        .text_color(rgb(0x00330d))
+        .child("☺")
+}

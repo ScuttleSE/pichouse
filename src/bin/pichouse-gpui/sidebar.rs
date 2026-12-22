@@ -178,6 +178,10 @@ struct TreeData {
     show_ignored: bool,
     ignored_faces: i64,
     ignored_chars: i64,
+    /// Folder id to (photo count, face-scanned count).
+    face_scan: HashMap<i64, (i64, i64)>,
+    /// The folders with an unassigned, not-ignored face.
+    unassigned_faces: HashSet<i64>,
 }
 
 pub enum SidebarEvent {
@@ -339,6 +343,8 @@ impl Sidebar {
             d.ignored_faces = lib.ignored_face_photo_count().unwrap_or(0);
             d.ignored_chars = lib.ignored_style_face_photo_count().unwrap_or(0);
         }
+        d.face_scan = lib.folder_face_scan_counts().unwrap_or_default();
+        d.unassigned_faces = lib.folders_with_unassigned_faces().unwrap_or_default();
         self.data = d;
         self.rebuild();
         cx.notify();
@@ -363,6 +369,49 @@ impl Sidebar {
             .map(|k| k.iter().map(|c| self.album_count(*c)).sum())
             .unwrap_or(0);
         own + kids
+    }
+
+    /// The (photo count, face-scanned count) of an album and its sub-albums.
+    /// `depth` stops a cycle in a broken album tree.
+    fn album_scan_totals(&self, id: i64, depth: u32) -> (i64, i64) {
+        let d = &self.data;
+        let mut t = (0, 0);
+        if depth > 64 {
+            return t;
+        }
+        for f in d.album_folders.get(&id).into_iter().flatten() {
+            if let Some(&(a, b)) = d.face_scan.get(&f.id) {
+                t.0 += a;
+                t.1 += b;
+            }
+        }
+        for &c in d.album_kids.get(&id).into_iter().flatten() {
+            let (a, b) = self.album_scan_totals(c, depth + 1);
+            t.0 += a;
+            t.1 += b;
+        }
+        t
+    }
+
+    /// Report whether an album or a sub-album has an unassigned face.
+    fn album_has_unassigned(&self, id: i64, depth: u32) -> bool {
+        let d = &self.data;
+        depth <= 64
+            && (d.album_folders.get(&id).into_iter().flatten().any(|f| d.unassigned_faces.contains(&f.id))
+                || d.album_kids.get(&id).into_iter().flatten().any(|&c| self.album_has_unassigned(c, depth + 1)))
+    }
+
+    /// The scan badge and the unassigned-face badge of a row.
+    fn face_badges(&self, key: &Key) -> (bool, bool) {
+        let ((total, done), unassigned) = match key {
+            Key::Album(id) => (self.album_scan_totals(*id, 0), self.album_has_unassigned(*id, 0)),
+            Key::Folder(id) => (
+                self.data.face_scan.get(id).copied().unwrap_or((0, 0)),
+                self.data.unassigned_faces.contains(id),
+            ),
+            _ => return (false, false),
+        };
+        (total > 0 && done >= total, unassigned)
     }
 
     fn header_row(&self, name: &'static str, count: Option<i64>) -> Row {
@@ -1069,6 +1118,7 @@ impl Sidebar {
                 let drag = row.key.drag().map(|k| DraggedNode { key: k, label: row.label.clone() });
                 let key = row.key.clone();
                 let me = me.clone();
+                let (scanned, unassigned) = self.face_badges(&row.key);
                 div()
                     .id(("side", ix))
                     .h(px(ROW_H))
@@ -1117,6 +1167,8 @@ impl Sidebar {
                             .text_ellipsis()
                             .child(row.label.clone()),
                     )
+                    .when(scanned, |d| d.child(side_badge(("scanbadge", ix), 0x33bf4c, "All photos are face-scanned")))
+                    .when(unassigned, |d| d.child(side_badge(("ubadge", ix), 0x8cc8ff, "Has unassigned faces")))
                     .children(row.count.map(|n| {
                         div()
                             .flex_none()
@@ -1152,4 +1204,16 @@ impl Render for Sidebar {
                 ),
             )
     }
+}
+
+/// A small face badge after a sidebar row label.
+fn side_badge(id: (&'static str, usize), color: u32, tip: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .mr_1()
+        .text_xs()
+        .text_color(rgb(color))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+        .child("☺")
 }

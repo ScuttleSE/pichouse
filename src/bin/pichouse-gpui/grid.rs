@@ -67,6 +67,8 @@ pub struct Grid {
     /// Face crops: photo id to (thumbnail pointer, cropped image).
     crops: HashMap<i64, (usize, Arc<RenderImage>)>,
     tag_matches: HashSet<i64>,
+    /// The photos with a finished face or character scan.
+    face_scanned: HashSet<i64>,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
@@ -108,6 +110,7 @@ impl Grid {
             crop_focus: HashMap::new(),
             crops: HashMap::new(),
             tag_matches: HashSet::new(),
+            face_scanned: HashSet::new(),
         }
     }
 
@@ -175,10 +178,11 @@ impl Grid {
             let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
             let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
-            (photos, edits, tag_state, focus, t.elapsed().as_millis())
+            let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
+            (photos, edits, tag_state, focus, scanned, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, tag_state, focus, ms) = work.await;
+            let (photos, edits, tag_state, focus, scanned, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
@@ -214,6 +218,7 @@ impl Grid {
                 this.edits = edits;
                 this.tag_state = tag_state;
                 this.crop_focus = focus;
+                this.face_scanned = scanned;
                 this.refilter();
                 if !keep {
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -624,6 +629,9 @@ impl Grid {
                 if let Some(image) = self.thumbs.get(pid).cloned() {
                     let crop = self.crop_for(pid, &image, window, cx);
                     inner = inner.child(grid_cell::thumb(&image, crop.as_ref(), &self.cfg, inner_side, vi));
+                }
+                if self.face_scanned.contains(&pid) {
+                    inner = inner.child(grid_cell::face_badge());
                 }
                 let state = self.tag_state.get(&pid).copied();
                 let show = grid_cell::icon_show(&self.cfg, state);
