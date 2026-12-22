@@ -1,7 +1,6 @@
 //! Grid cell parts: the cell settings, the tag icon, and the cropped thumbnail.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -71,12 +70,23 @@ fn style(state: Option<TagState>) -> (Rgba, &'static str) {
 }
 
 /// True when the icon shows for this state and hover.
-pub fn icon_visible(cfg: &CellCfg, state: Option<TagState>, hovered: bool) -> bool {
+/// The group name of a grid cell, for hover styles.
+pub const CELL_GROUP: &str = "thumb-cell";
+
+/// How the tag icon shows: never, always, or only on hover.
+pub enum IconShow {
+    Never,
+    Always,
+    Hover,
+}
+
+pub fn icon_show(cfg: &CellCfg, state: Option<TagState>) -> IconShow {
     match cfg.mode {
-        IconMode::Off => false,
-        IconMode::Always => true,
-        IconMode::Hover => hovered,
-        IconMode::Auto => hovered || state.is_some(),
+        IconMode::Off => IconShow::Never,
+        IconMode::Always => IconShow::Always,
+        IconMode::Hover => IconShow::Hover,
+        IconMode::Auto if state.is_some() => IconShow::Always,
+        IconMode::Auto => IconShow::Hover,
     }
 }
 
@@ -142,7 +152,6 @@ pub fn thumb(
     image: &Arc<RenderImage>,
     focus: Option<Focus>,
     cfg: &CellCfg,
-    hovered: bool,
     a: f32,
     key: usize,
 ) -> AnyElement {
@@ -176,16 +185,17 @@ pub fn thumb(
         }
         None => img(image.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element(),
     };
-    if !hovered {
-        return cropped;
-    }
-    let layer = div().absolute().top_0().left_0().size_full().bg(rgb(0x26262b)).child(whole(image));
-    let layer = if cfg.hover_fade {
-        layer
-            .with_animation(("fade", key), Animation::new(Duration::from_millis(150)), |d, t| d.opacity(t))
-            .into_any_element()
-    } else {
-        layer.into_any_element()
-    };
+    // The whole photo shows while the pointer is on the cell. GPUI group
+    // hover does this without a redraw of the grid.
+    let layer = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(rgb(0x26262b))
+        .opacity(0.0)
+        .group_hover(CELL_GROUP, |s| s.opacity(1.0))
+        .child(whole(image));
+    let _ = key;
     div().size_full().relative().child(cropped).child(layer).into_any_element()
 }

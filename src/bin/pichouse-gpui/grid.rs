@@ -58,7 +58,6 @@ pub struct Grid {
     cfg: CellCfg,
     tag_state: HashMap<i64, TagState>,
     crop_focus: HashMap<i64, Focus>,
-    hovered: Option<usize>,
     tag_matches: HashSet<i64>,
 }
 
@@ -99,7 +98,6 @@ impl Grid {
             cfg,
             tag_state: HashMap::new(),
             crop_focus: HashMap::new(),
-            hovered: None,
             tag_matches: HashSet::new(),
         }
     }
@@ -542,7 +540,6 @@ impl Grid {
                 let pid = p.id;
                 let sel = self.selected.contains(&pid);
                 let cur = self.cursor == Some(vi);
-                let hovered = self.hovered == Some(vi);
                 let mut inner = div()
                     .size_full()
                     .relative()
@@ -562,12 +559,17 @@ impl Grid {
                 }
                 if let Some(image) = self.thumbs.get(pid) {
                     let focus = self.crop_focus.get(&pid).copied();
-                    inner = inner.child(grid_cell::thumb(image, focus, &self.cfg, hovered, inner_side, vi));
+                    inner = inner.child(grid_cell::thumb(image, focus, &self.cfg, inner_side, vi));
                 }
                 let state = self.tag_state.get(&pid).copied();
-                if pid != 0 && grid_cell::icon_visible(&self.cfg, state, hovered) {
+                let show = grid_cell::icon_show(&self.cfg, state);
+                if pid != 0 && !matches!(show, grid_cell::IconShow::Never) {
+                    let hover_only = matches!(show, grid_cell::IconShow::Hover);
                     inner = inner.child(
                         div()
+                            .when(hover_only, |d| {
+                                d.opacity(0.0).group_hover(grid_cell::CELL_GROUP, |s| s.opacity(1.0))
+                            })
                             .id(("tagicon", vi))
                             .absolute()
                             .top(px(2.0))
@@ -588,19 +590,7 @@ impl Grid {
                         .id(("cell", vi))
                         .size(cell)
                         .p(px(margin))
-                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                            let new = if *h {
-                                Some(vi)
-                            } else if this.hovered == Some(vi) {
-                                None
-                            } else {
-                                return;
-                            };
-                            if this.hovered != new {
-                                this.hovered = new;
-                                cx.notify();
-                            }
-                        }))
+                        .group(grid_cell::CELL_GROUP)
                         .on_drag(crate::dnd::DraggedPhotos { ids: payload }, |d, _, _, cx| cx.new(|_| d.clone()))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(vi, ev, cx)))
                         .on_mouse_down(
