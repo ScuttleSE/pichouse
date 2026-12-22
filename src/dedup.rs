@@ -9,7 +9,7 @@
 //! Each group names a "keep" photo. The keep photo is the best copy by a
 //! quality ranking. Every other photo in the group is a delete candidate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,6 +17,12 @@ use crate::db::Library;
 use crate::model::Photo;
 
 const HASH_BATCH: usize = 256;
+
+/// The block index is used only for this many hashes or more, and only up to
+/// this threshold. A larger threshold gives blocks that are too narrow to
+/// filter well.
+const INDEX_MIN_PHOTOS: usize = 2000;
+const INDEX_MAX_THRESHOLD: u32 = 10;
 
 /// Normalise a photo-id pair to `(low, high)` so a banned pair is order
 /// independent. Used as the key in the banned-pair set.
@@ -184,6 +190,71 @@ impl UnionFind {
     }
 }
 
+/// Call `visit` for each pair within `threshold`, by a compare of every pair.
+/// `hashed` holds (photo index, hash). Returns the number of full compares.
+fn near_pairs_all(
+    hashed: &[(usize, u64)],
+    threshold: u32,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(usize, usize),
+) -> u64 {
+    let mut compared = 0;
+    for (n, &(i, hi)) in hashed.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for &(j, hj) in &hashed[n + 1..] {
+            compared += 1;
+            if crate::phash::hamming(hi, hj) <= threshold {
+                visit(i, j);
+            }
+        }
+    }
+    compared
+}
+
+/// Same result as `near_pairs_all` with fewer compares. The hash is split into
+/// `threshold + 1` blocks. Two hashes within `threshold` differ in at most
+/// `threshold` blocks, so at least one block is equal.
+fn near_pairs_indexed(
+    hashed: &[(usize, u64)],
+    threshold: u32,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(usize, usize),
+) -> u64 {
+    let blocks = (threshold + 1).min(64);
+    let block = |hash: u64, b: u32| {
+        let start = b * 64 / blocks;
+        let width = (b + 1) * 64 / blocks - start;
+        (hash >> start) & (u64::MAX >> (64 - width))
+    };
+    let mut index: Vec<HashMap<u64, Vec<usize>>> = (0..blocks).map(|_| HashMap::new()).collect();
+    // The last query that saw each entry, to compare each candidate one time.
+    let mut seen = vec![usize::MAX; hashed.len()];
+    let mut compared = 0;
+    for (n, &(i, hi)) in hashed.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        for (b, table) in index.iter_mut().enumerate() {
+            let bucket = table.entry(block(hi, b as u32)).or_default();
+            for &m in bucket.iter() {
+                if seen[m] == n {
+                    continue;
+                }
+                seen[m] = n;
+                compared += 1;
+                let (j, hj) = hashed[m];
+                if crate::phash::hamming(hi, hj) <= threshold {
+                    visit(j, i);
+                }
+            }
+            bucket.push(n);
+        }
+    }
+    compared
+}
+
 /// Find duplicate groups among `photos`.
 ///
 /// `threshold` is the maximum Hamming distance (0..=64) between two dHashes for
@@ -208,7 +279,6 @@ pub fn find_duplicates(
 
     // Exact pass: union photos that share a non-empty SHA-256 hash.
     {
-        use std::collections::HashMap;
         let mut by_hash: HashMap<&str, usize> = HashMap::new();
         for (i, p) in photos.iter().enumerate() {
             if p.hash.is_empty() {
@@ -227,33 +297,27 @@ pub fn find_duplicates(
         }
     }
 
-    // Near pass: pairwise Hamming compare on the perceptual hash. O(n^2) in the
-    // worst case, but the photo set is one scope (album), not the whole library.
+    // Near pass: compare the perceptual hashes.
     if threshold > 0 {
-        for i in 0..n {
-            if cancel.load(Ordering::Relaxed) {
-                break;
+        let hashed: Vec<(usize, u64)> = photos
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.phash != 0)
+            .map(|(i, p)| (i, p.phash))
+            .collect();
+        let visit = |i: usize, j: usize| {
+            if !banned.contains(&norm_pair(photos[i].id, photos[j].id)) {
+                uf.union(i, j);
             }
-            let hi = photos[i].phash;
-            if hi == 0 {
-                continue;
-            }
-            for j in (i + 1)..n {
-                let hj = photos[j].phash;
-                if hj == 0 {
-                    continue;
-                }
-                if crate::phash::hamming(hi, hj) <= threshold
-                    && !banned.contains(&norm_pair(photos[i].id, photos[j].id))
-                {
-                    uf.union(i, j);
-                }
-            }
+        };
+        if hashed.len() >= INDEX_MIN_PHOTOS && threshold <= INDEX_MAX_THRESHOLD {
+            near_pairs_indexed(&hashed, threshold, cancel, visit);
+        } else {
+            near_pairs_all(&hashed, threshold, cancel, visit);
         }
     }
 
     // Collect connected components with more than one member.
-    use std::collections::HashMap;
     let mut groups: HashMap<usize, Vec<Photo>> = HashMap::new();
     for i in 0..n {
         let root = uf.find(i);
@@ -406,6 +470,127 @@ mod tests {
         impl Drop for Dir {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    /// Pseudo-random hashes (splitmix64). Each group of four is a base hash and
+    /// copies at a distance of 1 to 18 bits from it.
+    fn clustered_hashes(n: usize) -> Vec<(usize, u64)> {
+        let mut state = 7u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut base = 0;
+        (0..n)
+            .map(|i| {
+                if i % 4 == 0 {
+                    base = next();
+                    return (i, base);
+                }
+                let mut h = base;
+                let flips = 1 + next() % 18;
+                while u64::from((h ^ base).count_ones()) < flips {
+                    h ^= 1 << (next() % 64);
+                }
+                (i, h)
+            })
+            .collect()
+    }
+
+    type PairFn = fn(&[(usize, u64)], u32, &AtomicBool, &mut dyn FnMut(usize, usize)) -> u64;
+
+    fn pairs(
+        f: PairFn,
+        hashed: &[(usize, u64)],
+        threshold: u32,
+    ) -> (Vec<(usize, usize)>, u64) {
+        let mut out = Vec::new();
+        let compared = f(hashed, threshold, &AtomicBool::new(false), &mut |i, j| out.push((i, j)));
+        out.sort_unstable();
+        (out, compared)
+    }
+
+    fn all(h: &[(usize, u64)], t: u32, c: &AtomicBool, v: &mut dyn FnMut(usize, usize)) -> u64 {
+        near_pairs_all(h, t, c, v)
+    }
+
+    fn indexed(h: &[(usize, u64)], t: u32, c: &AtomicBool, v: &mut dyn FnMut(usize, usize)) -> u64 {
+        near_pairs_indexed(h, t, c, v)
+    }
+
+    #[test]
+    fn index_finds_the_same_pairs() {
+        let hashed = clustered_hashes(600);
+        for t in 1..=16 {
+            let (want, _) = pairs(all, &hashed, t);
+            let (got, _) = pairs(indexed, &hashed, t);
+            assert!(!want.is_empty());
+            assert_eq!(got, want, "threshold {t}");
+        }
+    }
+
+    #[test]
+    fn large_set_groups_match_full_compare() {
+        let photos: Vec<Photo> = clustered_hashes(INDEX_MIN_PHOTOS + 400)
+            .into_iter()
+            .map(|(i, h)| photo(i as i64 + 1, "", h, 100, 100, "a.jpg"))
+            .collect();
+        let hashed: Vec<(usize, u64)> = photos.iter().map(|p| p.phash).enumerate().collect();
+        for t in [1, 6, INDEX_MAX_THRESHOLD] {
+            let (want, _) = pairs(all, &hashed, t);
+            // Ban some matching pairs.
+            let banned: HashSet<(i64, i64)> = want
+                .iter()
+                .step_by(3)
+                .map(|&(i, j)| norm_pair(photos[i].id, photos[j].id))
+                .collect();
+            let mut uf = UnionFind::new(photos.len());
+            for &(i, j) in &want {
+                if !banned.contains(&norm_pair(photos[i].id, photos[j].id)) {
+                    uf.union(i, j);
+                }
+            }
+            let mut expect: HashMap<usize, Vec<i64>> = HashMap::new();
+            for (i, p) in photos.iter().enumerate() {
+                expect.entry(uf.find(i)).or_default().push(p.id);
+            }
+            let mut expect: Vec<Vec<i64>> = expect.into_values().filter(|g| g.len() > 1).collect();
+            expect.sort();
+            let mut got: Vec<Vec<i64>> =
+                find_duplicates(&photos, t, &banned, &AtomicBool::new(false))
+                    .iter()
+                    .map(|g| {
+                        let mut ids: Vec<i64> = g.photos.iter().map(|p| p.id).collect();
+                        ids.sort_unstable();
+                        ids
+                    })
+                    .collect();
+            got.sort();
+            assert_eq!(got, expect, "threshold {t}");
+        }
+    }
+
+    /// cargo test --release bench_near -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_near() {
+        for n in [2_000, 10_000, 50_000] {
+            let hashed = clustered_hashes(n);
+            for t in [1, 6, 8, 10, 11, 12] {
+                for (name, f) in [("all", all as PairFn), ("index", indexed)] {
+                    let start = std::time::Instant::now();
+                    let (found, compared) = pairs(f, &hashed, t);
+                    println!(
+                        "n={n} t={t} {name}: {compared} compared, {} pairs, {:?}",
+                        found.len(),
+                        start.elapsed()
+                    );
+                }
             }
         }
     }
