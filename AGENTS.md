@@ -252,7 +252,7 @@ virtual albums when these tables are empty.
                          lookup.rs (read-only tag lookup), place.rs
                          (filesystem checks, move of ptr.db). See PTR_PLAN.md.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
-    HANDOFF.md           Current video decisions, milestone 2 work order and tests. Read before video work.
+    HANDOFF.md           Current video decisions, milestone 3 work order and tests. Read before video work.
     playback/            Shared playback interface. Keep engine types and dependencies inside this crate.
                          The library uses the metadata and poster interfaces.
                          The metadata worker needs ffprobe at run time.

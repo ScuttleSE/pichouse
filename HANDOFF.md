@@ -2,53 +2,66 @@
 
 ## Current task: local video support, 22 December 2026
 
-**Next: Verify [#30](https://git.hemmalab.se/scuttle/pichouse/issues/30) on the test machine. Check scrolling for #22.**
-This is the last implementation task in [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41).
+**Next: [#17 — Render video frames in the GPUI viewer](https://git.hemmalab.se/scuttle/pichouse/issues/17).**
+[Video milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39) has four open issues. No viewer implementation started in this session.
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files on a NAS.
 The user selected Alhazen. Do not repeat the engine evaluation.
 
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
 
-### Status and user tests
+### Milestone 3 work order
+
+1. [#17](https://git.hemmalab.se/scuttle/pichouse/issues/17): Open local videos in the existing GPUI viewer. Test silent clips first.
+   Decode on a worker. Limit buffered frames. Respect timestamps, display rotation and aspect ratio.
+   Stop decoding when the viewer closes or the file changes. Reject late frames. Verify photo navigation.
+2. [#21](https://git.hemmalab.se/scuttle/pichouse/issues/21): Verify audio output and synchronization through the existing engine.
+   Check sample rates, channels, pause, resume, seeks and stale samples. Measure drift on a long clip.
+   Test silent clips and unavailable audio devices.
+3. [#26](https://git.hemmalab.se/scuttle/pichouse/issues/26): Add play, pause, timeline seeks, elapsed time, duration, volume, mute and full screen.
+   Hide idle controls. Document shortcuts. Test repeated seeks, playback end and mixed navigation.
+4. [#29](https://git.hemmalab.se/scuttle/pichouse/issues/29): Measure dropped frames, CPU use, memory use and seek latency on the target machine with MP4 and MKV files.
+   Test the viewer and thumbnails with a substitute backend. Verify that a backend change requires no viewer, scanner or database changes.
+   Record remaining dependencies and failures.
+
+### Start with #17
+
+- Review `GridEvent::Open` and `NewFilesEvent::Open` in `src/ui/root.rs`. Both handlers reject videos and remove them from the navigation list.
+  Review `play_slideshow` separately. Preserve the photo-only slideshow unless the user requests a change.
+- Review `src/ui/viewer.rs`. Keep videos outside image decoding, edits, rotation and face processing. Preserve the existing photo shortcuts.
+  Check the current file, index and properties when navigation changes the media type.
+- Read `playback/src/lib.rs` and the existing client in `alhazen-test/`. The engine already controls timing, buffering and audio.
+  Open playback on a worker. `Playback::poll` returns a due BGRA frame. Check rotation handling before you apply any transform.
+  Release replaced GPUI images. Avoid waits on the UI thread when a file on the NAS opens or closes.
+- Discuss the design with the user before edits. Start with #17 only. Update Gitea after tests and user feedback.
+  Test rapid navigation and closure during loading. Check that stale frames cannot replace a later photo or video.
+
+### Milestone 2 results
 
 | Issue | Commit | Result |
 | --- | --- | --- |
 | #18 | `f779f2f` | The user confirmed MP4 and MKV discovery. |
 | #22 | `bc050c1`, `dac8e8a` | The user confirmed thumbnails after the fix for repeated cancellations in a stationary grid. |
 | #25 | `4534d79` | The user confirmed that the build with badges and media filters works. |
-| #30 | See `git log --grep='#30'` | Local tests passed. The GUI test remains open. |
+| #30 | `75dc682` | The user confirmed the local build after the mixed selection and date fixes. |
 
-All four Gitea issues remain open. The comments record progress and user results. Update the relevant issues as work progresses.
+The user requested closure. Gitea shows [Milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41) and all four issues as closed.
+CI set `main` to 0.3.44 in `f0848b3`.
 The user did not report separate scrolling measurements. The build machine has no display. The user tests on Sway and Wayland.
 The last local binary is `target/pichouse-video-30-linux-amd64` (0.3.43). Preserve it for the user.
 The standard release suite passed 182 tests and skipped nine. Both video database tests passed with local clips.
 The thumbnail worker returned no frame for the rotated MPEG-4 Part 2 test clip. The H.264 version passed all three worker tests.
-Both clips had the same dimensions, rotation and duration. Use H.264 for the cache test. Record the other result under #22.
+Both clips had the same dimensions, rotation and duration. Use H.264 for the cache test. Issue #22 records both results.
 
 ### Milestone 2 review
 
 - #18: The migration, discovery and metadata tests passed. The user confirmed discovery.
-- #22: The user confirmed thumbnails. Check scrolling with NAS files. The build machine has no display.
+- #22: The user confirmed thumbnails. The build machine has no display.
 - #25: The filter and badge tests passed. The user confirmed the build.
 - #30: Tests cover mixed albums, manual tags, search, pins, exclusions, date rules and photo-only queries.
   A video without a capture date uses its file modification date for virtual album rules. A video without either date matches neither limit.
   The AI command uses the first selected photo in view order. The tag dialog sends only photos with hashes to PTR.
-  Check mixed selections in the grid and New Files. Check video-only selections and photo editing. Do not start milestone 3.
-
-### Original scope of #30
-
-1. Check normal and squashed albums, manual tags, file name search and exact `tag:` search with mixed media.
-   Start with `src/db/albums.rs`, `src/db/tags.rs`, `src/ui/grid.rs`, `src/ui/newfiles.rs` and `src/ui/properties.rs`.
-2. Check manual membership, pins, exclusions and applicable rules in `src/db/virtual_albums.rs`.
-   See `virtual_album_member_sql`, `build_membership_sql`, `rule_clause` and the existing tests.
-   Ask the user if a rule has unclear video semantics. Keep unknown metadata distinct from zero.
-3. Test photo-only, video-only and mixed selections. Check menus, keyboard actions, tool actions and background queries.
-   Check `src/ui/gridmenu.rs`, `src/ui/root.rs`, `src/ui/editor.rs`, `src/ui/export.rs` and the scan jobs.
-   Keep videos outside photo edits, image AI, both face scanners and perceptual duplicate comparisons.
-   Some paths already exclude videos. Verify the current behavior before you change it.
-4. Use temporary profiles and database copies. Preserve photo behavior and performance. Avoid full video reads and UI thread I/O.
-   Give the user a local test binary before CI finishes. Record results in #30.
+  Keep videos outside image AI, both face scanners and perceptual duplicate comparisons.
 
 ### Local test builds
 
@@ -60,8 +73,8 @@ Use these commands from the repository if the temporary installation still exist
 export PATH="/tmp/opencode/pichouse-tools/usr/bin:$PATH"
 cargo test --release --locked --offline
 cargo build --release --locked --offline --bin pichouse
-install -m 755 target/release/pichouse target/pichouse-video-30b-linux-amd64
-target/pichouse-video-30b-linux-amd64 --help
+install -m 755 target/release/pichouse target/pichouse-video-17-linux-amd64
+target/pichouse-video-17-linux-amd64 --help
 rm -rf target/debug/incremental
 ```
 
@@ -126,7 +139,6 @@ Check `origin/main` for a CI version commit before you start. Use a fast-forward
    `Library::video_durations` reads cached durations in batches on a background thread.
    Keep video requests in `PosterViewport`. GPUI calls `render_rows` to measure row zero. Those calls can cancel valid requests.
 
-Defer the embedded GPUI viewer to [milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39).
 Defer custom posters, timeline previews, video AI and video duplicate detection. Do not remove either test app in this phase.
 
 ### Additional tests
