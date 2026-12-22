@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
@@ -106,6 +106,20 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
 
 fn new_virtual_album_dialog(grid: WeakEntity<Grid>, ids: Vec<i64>, window: &mut Window, cx: &mut App) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder("Album name"));
+    let handle = window.window_handle();
+    {
+        let grid = grid.clone();
+        let ids = ids.clone();
+        cx.subscribe(&input, move |input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let name = input.read(cx).value().trim().to_string();
+                if create_virtual_album(&grid, &ids, &name, cx) {
+                    let _ = handle.update(cx, |_, window, cx| window.close_dialog(cx));
+                }
+            }
+        })
+        .detach();
+    }
     let first = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
@@ -117,24 +131,9 @@ fn new_virtual_album_dialog(grid: WeakEntity<Grid>, ids: Vec<i64>, window: &mut 
             let ids = ids.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 let name = input.read(cx).value().trim().to_string();
-                log::debug!("dialog: create clicked, name = {name:?}");
-                if name.is_empty() {
-                    return;
+                if create_virtual_album(&grid, &ids, &name, cx) {
+                    window.close_dialog(cx);
                 }
-                log::debug!("dialog: grid alive = {}", grid.upgrade().is_some());
-                if let Some(g) = grid.upgrade() {
-                    g.update(cx, |g, cx| {
-                        match g.shared.lib.create_virtual_album(&name, 0) {
-                            Ok(vid) => {
-                                log::debug!("menu: created virtual album {vid}");
-                                let _ = g.shared.lib.add_photos_to_virtual_album(vid, &ids);
-                            }
-                            Err(e) => log::warn!("create virtual album failed: {e}"),
-                        }
-                        cx.emit(GridEvent::LibraryChanged);
-                    });
-                }
-                window.close_dialog(cx);
             }
         };
         dialog
@@ -151,6 +150,26 @@ fn new_virtual_album_dialog(grid: WeakEntity<Grid>, ids: Vec<i64>, window: &mut 
                     .child(Button::new("create").primary().label("Create").on_click(create)),
             )
     });
+}
+
+/// Create a virtual album with the photos. Returns false for an empty name.
+fn create_virtual_album(grid: &WeakEntity<Grid>, ids: &[i64], name: &str, cx: &mut App) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(g) = grid.upgrade() {
+        g.update(cx, |g, cx| {
+            match g.shared.lib.create_virtual_album(name, 0) {
+                Ok(vid) => {
+                    log::debug!("menu: created virtual album {vid}");
+                    let _ = g.shared.lib.add_photos_to_virtual_album(vid, ids);
+                }
+                Err(e) => log::warn!("create virtual album failed: {e}"),
+            }
+            cx.emit(GridEvent::LibraryChanged);
+        });
+    }
+    true
 }
 
 fn copy_image(g: &mut Grid, p: Photo, cx: &mut Context<Grid>) {
