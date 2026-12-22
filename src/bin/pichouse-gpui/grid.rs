@@ -271,16 +271,34 @@ impl Grid {
     pub fn rotate(&mut self, ids: &[i64], window: &mut Window, cx: &mut Context<Self>) {
         let set: HashSet<i64> = ids.iter().copied().collect();
         let mut photos = (*self.photos).clone();
+        let mut work = Vec::new();
         for p in photos.iter_mut().filter(|p| set.contains(&p.id)) {
             p.orientation = (p.orientation + 90) % 360;
-            let _ = self.shared.lib.set_orientation(p.id, p.orientation);
-            if !p.hash.is_empty() {
-                let _ = self.shared.gen.invalidate(&p.hash);
-            }
-            self.thumbs.invalidate(p.id, window, cx);
+            work.push((p.id, p.orientation, p.hash.clone()));
         }
+        log::debug!("rotate {} photos", work.len());
         self.photos = Arc::new(photos);
-        cx.notify();
+        let lib = self.shared.lib.clone();
+        let gen = self.shared.gen.clone();
+        let task = cx.background_executor().spawn(async move {
+            for (id, orient, hash) in &work {
+                let _ = lib.set_orientation(*id, *orient);
+                if !hash.is_empty() {
+                    let _ = gen.invalidate(hash);
+                }
+            }
+            work.into_iter().map(|w| w.0).collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let ids = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for id in ids {
+                    this.thumbs.invalidate(id, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn right_click(&mut self, vix: usize, cx: &mut Context<Self>) {

@@ -1,0 +1,539 @@
+[New LWP 1360212 (id 2)]
+[New LWP 1360211 (id 3)]
+[New LWP 1360210 (id 4)]
+[New LWP 1360209 (id 5)]
+[New LWP 1360208 (id 6)]
+[New LWP 1360207 (id 7)]
+[New LWP 1360206 (id 8)]
+[New LWP 1360205 (id 9)]
+[New LWP 1360204 (id 10)]
+[New LWP 1360203 (id 11)]
+[New LWP 1360202 (id 12)]
+[New LWP 1360200 (id 13)]
+[New LWP 1360199 (id 14)]
+[New LWP 1360198 (id 15)]
+[New LWP 1360197 (id 16)]
+[New LWP 1360196 (id 17)]
+[New LWP 1360195 (id 18)]
+[New LWP 1360194 (id 19)]
+[New LWP 1360193 (id 20)]
+[New LWP 1360192 (id 21)]
+[New LWP 1360191 (id 22)]
+[New LWP 1360190 (id 23)]
+[New LWP 1360189 (id 24)]
+[New LWP 1360188 (id 25)]
+[New LWP 1360187 (id 26)]
+[New LWP 1360186 (id 27)]
+[New LWP 1360185 (id 28)]
+[New LWP 1360184 (id 29)]
+[New LWP 1360183 (id 30)]
+[New LWP 1360182 (id 31)]
+[New LWP 1360181 (id 32)]
+[New LWP 1360180 (id 33)]
+[New LWP 1360179 (id 34)]
+[New LWP 1360178 (id 35)]
+[New LWP 1360177 (id 36)]
+[New LWP 1360176 (id 37)]
+[New LWP 1360175 (id 38)]
+[New LWP 1360174 (id 39)]
+[New LWP 1360173 (id 40)]
+[New LWP 1360172 (id 41)]
+[New LWP 1360171 (id 42)]
+[New LWP 1360170 (id 43)]
+[New LWP 1360169 (id 44)]
+[New LWP 1360168 (id 45)]
+[New LWP 1360167 (id 46)]
+[New LWP 1360166 (id 47)]
+[New LWP 1360165 (id 48)]
+[New LWP 1360164 (id 49)]
+[New LWP 1360163 (id 50)]
+[New LWP 1360162 (id 51)]
+[New LWP 1360161 (id 52)]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+[Switching to thread 1 (Thread 0x7f76ee078c40 (LWP 1360159))]
+0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+
+Thread 52 (Thread 0x7f76cddff6c0 (LWP 1360161) "Worker-0"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 51 (Thread 0x7f76cdbfe6c0 (LWP 1360162) "Worker-1"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 50 (Thread 0x7f76c57ff6c0 (LWP 1360163) "Worker-2"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 49 (Thread 0x7f76cd9fd6c0 (LWP 1360164) "Worker-3"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 48 (Thread 0x7f76cd7fc6c0 (LWP 1360165) "Worker-4"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 47 (Thread 0x7f76cd5fb6c0 (LWP 1360166) "Worker-5"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 46 (Thread 0x7f76cd3f76c0 (LWP 1360167) "Worker-6"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 45 (Thread 0x7f76cd1f36c0 (LWP 1360168) "Worker-7"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 44 (Thread 0x7f76ccfef6c0 (LWP 1360169) "Worker-8"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 43 (Thread 0x7f76ccdeb6c0 (LWP 1360170) "Worker-9"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 42 (Thread 0x7f76ccbe76c0 (LWP 1360171) "Worker-10"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 41 (Thread 0x7f76cc9e06c0 (LWP 1360172) "Worker-11"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 40 (Thread 0x7f76cc7df6c0 (LWP 1360173) "Worker-12"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 39 (Thread 0x7f76cc5db6c0 (LWP 1360174) "Worker-13"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 38 (Thread 0x7f76cc3d76c0 (LWP 1360175) "Worker-14"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 37 (Thread 0x7f76c7fff6c0 (LWP 1360176) "Worker-15"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 36 (Thread 0x7f76c7dfe6c0 (LWP 1360177) "Worker-16"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 35 (Thread 0x7f76c7bfd6c0 (LWP 1360178) "Worker-17"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 34 (Thread 0x7f76c79fc6c0 (LWP 1360179) "Worker-18"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 33 (Thread 0x7f76c77fb6c0 (LWP 1360180) "Worker-19"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 32 (Thread 0x7f76c75fa6c0 (LWP 1360181) "Worker-20"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 31 (Thread 0x7f76c73f96c0 (LWP 1360182) "Worker-21"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 30 (Thread 0x7f76c71f86c0 (LWP 1360183) "Worker-22"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 29 (Thread 0x7f76c6ff76c0 (LWP 1360184) "Worker-23"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 28 (Thread 0x7f76c6df66c0 (LWP 1360185) "Worker-24"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 27 (Thread 0x7f76c6bf56c0 (LWP 1360186) "Worker-25"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 26 (Thread 0x7f76c69f46c0 (LWP 1360187) "Worker-26"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 25 (Thread 0x7f76c67f36c0 (LWP 1360188) "Worker-27"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 24 (Thread 0x7f76c65f26c0 (LWP 1360189) "Worker-28"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 23 (Thread 0x7f76c63f16c0 (LWP 1360190) "Worker-29"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 22 (Thread 0x7f76c61f06c0 (LWP 1360191) "Worker-30"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 21 (Thread 0x7f76c5fef6c0 (LWP 1360192) "Worker-31"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x00005617796a190d in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()> ()
+#2  0x00005617797e6060 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#1}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 20 (Thread 0x7f76c5dee6c0 (LWP 1360193) "Timer"):
+#0  0x0000561779f6021c in <polling::Poller>::wait_impl ()
+#1  0x0000561778dc2e54 in <calloop::sys::Poll>::poll ()
+#2  0x0000561779640e18 in <calloop::loop_logic::EventLoop<()>>::dispatch::<core::option::Option<core::time::Duration>> ()
+#3  0x00005617796a2cae in std::sys::backtrace::__rust_begin_short_backtrace::<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#2}, ()> ()
+#4  0x00005617797e64b1 in <std::thread::lifecycle::spawn_unchecked<<gpui_platform_linux::linux::dispatcher::LinuxDispatcher>::new::{closure#2}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#5  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 19 (Thread 0x7f76c5aec6c0 (LWP 1360194) "smol-1"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561779d55935 in <parking::Inner>::park ()
+#2  0x000056177a14c57e in async_io::driver::block_on::<(), <async_executor::Executor>::run<(), core::future::pending::Pending<()>>::{closure#0}> ()
+#3  0x000056177a1510f9 in smol::spawn::spawn::global::{closure#0}::{closure#1} ()
+#4  0x000056177a14f5be in std::sys::backtrace::__rust_begin_short_backtrace::<smol::spawn::spawn::global::{closure#0}::{closure#1}, !> ()
+#5  0x000056177a15109d in std::thread::lifecycle::spawn_unchecked::<smol::spawn::spawn::global::{closure#0}::{closure#1}, !>::{closure#1}::{closure#0} ()
+#6  0x000056177a1542e6 in <core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<smol::spawn::spawn::global::{closure#0}::{closure#1}, !>::{closure#1}::{closure#0}> as core::ops::function::FnOnce<()>>::call_once ()
+#7  0x000056177a15125c in <std::thread::lifecycle::spawn_unchecked<smol::spawn::spawn::global::{closure#0}::{closure#1}, !>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#8  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#9  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#10 0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 18 (Thread 0x7f76c55fe6c0 (LWP 1360195) "blocking-1"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561778dbed5b in std::sys::backtrace::__rust_begin_short_backtrace::<<blocking::Executor>::grow_pool::{closure#0}, ()> ()
+#2  0x0000561778dbf0ca in <std::thread::lifecycle::spawn_unchecked<<blocking::Executor>::grow_pool::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 17 (Thread 0x7f76c53fd6c0 (LWP 1360196) "async-io"):
+#0  0x0000561779f6021c in <polling::Poller>::wait_impl ()
+#1  0x0000561778dafbcf in <async_io::reactor::ReactorLock>::react ()
+#2  0x0000561778da9cb3 in std::sys::backtrace::__rust_begin_short_backtrace::<async_io::driver::unparker::{closure#0}::{closure#0}, ()> ()
+#3  0x0000561778dab024 in <std::thread::lifecycle::spawn_unchecked<async_io::driver::unparker::{closure#0}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#4  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#5  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#6  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 16 (Thread 0x7f76c51fc6c0 (LWP 1360197) "blocking-2"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561778dbed5b in std::sys::backtrace::__rust_begin_short_backtrace::<<blocking::Executor>::grow_pool::{closure#0}, ()> ()
+#2  0x0000561778dbf0ca in <std::thread::lifecycle::spawn_unchecked<<blocking::Executor>::grow_pool::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#3  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#4  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#5  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 15 (Thread 0x7f76c4ffb6c0 (LWP 1360198) "zbus::Connectio"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561779d55935 in <parking::Inner>::park ()
+#2  0x000056177a662cac in std::sys::backtrace::__rust_begin_short_backtrace::<zbus::connection::builder::start_internal_executor::{closure#0}, ()> ()
+#3  0x000056177a6d1324 in <std::thread::lifecycle::spawn_unchecked<zbus::connection::builder::start_internal_executor::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#4  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#5  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#6  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 14 (Thread 0x7f76c4dfa6c0 (LWP 1360199) "zbus::Connectio"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561779d55935 in <parking::Inner>::park ()
+#2  0x000056177a662cac in std::sys::backtrace::__rust_begin_short_backtrace::<zbus::connection::builder::start_internal_executor::{closure#0}, ()> ()
+#3  0x000056177a6d1324 in <std::thread::lifecycle::spawn_unchecked<zbus::connection::builder::start_internal_executor::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#4  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#5  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#6  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 13 (Thread 0x7f76c4bf96c0 (LWP 1360200) "zbus::Connectio"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561779d55935 in <parking::Inner>::park ()
+#2  0x000056177a66300b in std::sys::backtrace::__rust_begin_short_backtrace::<zbus::connection::builder::start_internal_executor::{closure#0}, ()> ()
+#3  0x000056177a6d1324 in <std::thread::lifecycle::spawn_unchecked<zbus::connection::builder::start_internal_executor::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#4  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#5  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#6  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 12 (Thread 0x7f764ffff6c0 (LWP 1360202) "zruntime"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76edf20fcb in epoll_wait () from /usr/lib/libc.so.6
+#2  0x000056177a72b93f in <zruntime::poll::epoll::Poller>::wait ()
+#3  0x000056177a72860a in <zruntime::runtime::Core<zruntime::mode::Shared>>::wait ()
+#4  0x000056177a726b6d in std::sys::backtrace::__rust_begin_short_backtrace::<zruntime::driver::spawn_helper::{closure#0}, ()> ()
+#5  0x000056177a7274a4 in <std::thread::lifecycle::spawn_unchecked<zruntime::driver::spawn_helper::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#6  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#7  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#8  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 11 (Thread 0x7f763a1ff6c0 (LWP 1360203) "pichouse-g:cs0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 10 (Thread 0x7f76397fb6c0 (LWP 1360204) "pichous:disk$0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 9 (Thread 0x7f7638ffa6c0 (LWP 1360205) "pichouse-g:sh0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 8 (Thread 0x7f76387f96c0 (LWP 1360206) "pichou:sh_opt0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 7 (Thread 0x7f7637bf86c0 (LWP 1360207) "pichou:traceq0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 6 (Thread 0x7f76373f76c0 (LWP 1360208) "pichouse:gdrv0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 5 (Thread 0x7f7636b276c0 (LWP 1360209) "pichouse-g:gl0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f763a834dce in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#4  0x00007f763a7e9c9d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#5  0x00007f763a834d0d in ?? () from /usr/lib/libgallium-26.3.1-arch1.3.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 4 (Thread 0x7f76361236c0 (LWP 1360210) "pichous:disk$0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f764efb325e in ?? () from /usr/lib/libvulkan_radeon.so
+#4  0x00007f764ef7c8fd in ?? () from /usr/lib/libvulkan_radeon.so
+#5  0x00007f764efb31cd in ?? () from /usr/lib/libvulkan_radeon.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 3 (Thread 0x7f763571f6c0 (LWP 1360211) "pichous:disk$0"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76ede94c79 in ?? () from /usr/lib/libc.so.6
+#2  0x00007f76ede974ec in pthread_cond_wait () from /usr/lib/libc.so.6
+#3  0x00007f764efb325e in ?? () from /usr/lib/libvulkan_radeon.so
+#4  0x00007f764ef7c8fd in ?? () from /usr/lib/libvulkan_radeon.so
+#5  0x00007f764efb31cd in ?? () from /usr/lib/libvulkan_radeon.so
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 2 (Thread 0x7f7634b0a6c0 (LWP 1360212) "pichouse-gpui"):
+#0  0x00007f76edf1e86d in syscall () from /usr/lib/libc.so.6
+#1  0x0000561779d55935 in <parking::Inner>::park ()
+#2  0x0000561778cb49fe in accesskit_unix::context::get_or_init_messages::{closure#0}::{closure#0} ()
+#3  0x0000561778c655ee in std::sys::backtrace::__rust_begin_short_backtrace::<accesskit_unix::context::get_or_init_messages::{closure#0}::{closure#0}, ()> ()
+#4  0x0000561778d2a820 in <std::thread::lifecycle::spawn_unchecked<accesskit_unix::context::get_or_init_messages::{closure#0}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} ()
+#5  0x000056177a18e9e4 in <std::sys::thread::unix::Thread>::new::thread_start ()
+#6  0x00007f76ede98042 in ?? () from /usr/lib/libc.so.6
+#7  0x00007f76edf20b2c in ?? () from /usr/lib/libc.so.6
+
+Thread 1 (Thread 0x7f76ee078c40 (LWP 1360159) "pichouse-gpui"):
+#0  0x00007f76edea08f2 in ?? () from /usr/lib/libc.so.6
+#1  0x00007f76edef195a in pread64 () from /usr/lib/libc.so.6
+#2  0x000056177a75af58 in unixRead ()
+#3  0x000056177a7a853f in readDbPage ()
+#4  0x000056177a8072e7 in getPageNormal ()
+#5  0x000056177a7acfdc in moveToLeftmost ()
+#6  0x000056177a8716f6 in sqlite3VdbeExec ()
+#7  0x000056177a87639f in sqlite3_step ()
+#8  0x0000561779e1554b in <rusqlite::statement::Statement>::execute_with_bound_parameters ()
+#9  0x0000561779d6b9d3 in <rusqlite::Connection>::execute::<&[&dyn rusqlite::types::to_sql::ToSql]> ()
+#10 0x0000561779e3f0ef in <pichouse::db::thumbs::Thumbs>::delete_hash_and_edits ()
+#11 0x0000561779e50b33 in <pichouse::thumb::Generator>::invalidate ()
+#12 0x0000561779f25c19 in <pichouse_gpui::grid::Grid>::rotate ()
+#13 0x0000561779ef9d75 in <gpui::app::App as gpui::AppContext>::update_entity::<pichouse_gpui::grid::Grid, (), pichouse_gpui::gridmenu::build::{closure#4}::{closure#0}>::{closure#0} ()
+#14 0x000056177901a1b9 in <gpui::app::App>::update_entity_erased ()
+#15 0x0000561779f0cd33 in pichouse_gpui::gridmenu::build::{closure#4} ()
+#16 0x00005617794ae309 in <gpui_component::menu::popup_menu::PopupMenu>::activate ()
+#17 0x000056177945f462 in <gpui::app::App as gpui::AppContext>::update_entity::<gpui_component::menu::popup_menu::PopupMenu, (), gpui::app::context::invoke_listener<gpui_component::menu::popup_menu::PopupMenu>::{closure#0}>::{closure#0} ()
+#18 0x000056177901a1b9 in <gpui::app::App>::update_entity_erased ()
+#19 0x00005617793c9924 in gpui::app::context::invoke_listener::<gpui_component::menu::popup_menu::PopupMenu> ()
+#20 0x000056177941205d in <gpui::app::context::Context<gpui_component::menu::popup_menu::PopupMenu>>::listener::<gpui::interactive::ClickEvent, <gpui_component::menu::popup_menu::PopupMenu>::render_item::{closure#8}::{closure#0}>::{closure#0} ()
+#21 0x0000561778f4a968 in <gpui::window::Window>::on_mouse_event::<gpui::interactive::MouseUpEvent, <gpui::elements::div::Interactivity>::paint_mouse_listeners::{closure#20}>::{closure#0} ()
+#22 0x0000561779051f45 in <gpui::window::Window>::dispatch_mouse_event ()
+#23 0x000056177904ac54 in <gpui::window::Window>::dispatch_event ()
+#24 0x0000561778f3e533 in <gpui::app::App>::update_window_id::<gpui::window::DispatchEventResult, <gpui::window::Window>::new::{closure#27}::{closure#0}>::{closure#0} ()
+#25 0x000056177901a3e2 in <gpui::app::App>::update_window_erased ()
+#26 0x0000561778f7a6a6 in <gpui::window::Window>::new::{closure#27} ()
+#27 0x0000561779825917 in <gpui_platform_linux::linux::wayland::window::WaylandWindowStatePtr>::handle_input ()
+#28 0x00005617798d5b76 in <gpui_platform_linux::linux::wayland::client::WaylandClientStatePtr as wayland_client::event_queue::Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()>>::event ()
+#29 0x000056177964ff63 in wayland_client::event_queue::queue_callback::<wayland_client::protocol::wl_pointer::WlPointer, (), gpui_platform_linux::linux::wayland::client::WaylandClientStatePtr> ()
+#30 0x000056177980a02b in <wayland_client::event_queue::EventQueue<gpui_platform_linux::linux::wayland::client::WaylandClientStatePtr>>::dispatching_impl ()
+#31 0x0000561779882951 in <core::cell::RefCell<calloop::sources::DispatcherInner<calloop_wayland_source::WaylandSource<gpui_platform_linux::linux::wayland::client::WaylandClientStatePtr>, <gpui_platform_linux::linux::wayland::client::WaylandConnection>::attach::{closure#6}>> as calloop::sources::EventDispatcher<()>>::process_events ()
+#32 0x0000561779641c8a in <calloop::loop_logic::EventLoop<()>>::dispatch::<core::option::Option<core::time::Duration>> ()
+#33 0x000056177986a0a9 in <gpui_platform_linux::linux::platform::LinuxPlatform as gpui::platform::Platform>::run ()
+#34 0x0000561779f14c62 in pichouse_gpui::main ()
+#35 0x0000561779ed0db3 in std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()> ()
+#36 0x0000561779eeda49 in std::rt::lang_start::<()>::{closure#0} ()
+#37 0x000056177a185be8 in std::rt::lang_start_internal ()
+#38 0x0000561779f52a45 in main ()
+[Inferior 1 (process 1360159) detached]

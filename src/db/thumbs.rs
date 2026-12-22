@@ -116,8 +116,10 @@ impl Thumbs {
     pub fn delete_hash_and_edits(&self, hash: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "DELETE FROM thumbnails WHERE photo_hash = ?1 OR photo_hash LIKE ?2",
-            params![hash, format!("{hash}|%")],
+            // A key range, not LIKE, so SQLite uses the primary key index.
+            // '}' is the character after '|'.
+            "DELETE FROM thumbnails WHERE photo_hash = ?1 OR (photo_hash >= ?2 AND photo_hash < ?3)",
+            params![hash, format!("{hash}|"), format!("{hash}}}")],
         )?;
         Ok(())
     }

@@ -32,6 +32,7 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
         let p = photos[0].clone();
         let gw = grid.clone();
         menu = menu.item(PopupMenuItem::new("Copy image").on_click(move |_, _, cx| {
+            log::debug!("menu: copy image");
             if let Some(g) = gw.upgrade() {
                 g.update(cx, |g, cx| copy_image(g, p.clone(), cx));
             }
@@ -39,6 +40,7 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
         let folder_id = photos[0].folder_id;
         let gw = grid.clone();
         menu = menu.item(PopupMenuItem::new("Show source folder").on_click(move |_, _, cx| {
+            log::debug!("menu: show source folder {folder_id}");
             if let Some(g) = gw.upgrade() {
                 g.update(cx, |_, cx| cx.emit(GridEvent::ShowFolder(folder_id)));
             }
@@ -68,6 +70,7 @@ pub fn build(grid: WeakEntity<Grid>, menu: PopupMenu, window: &mut Window, cx: &
                 let ids = ids.clone();
                 let vid = v.id;
                 sub = sub.item(PopupMenuItem::new(v.name.clone()).on_click(move |_, _, cx| {
+                    log::debug!("menu: add {} photos to virtual album {vid}", ids.len());
                     if let Some(g) = gw.upgrade() {
                         g.update(cx, |g, cx| {
                             let _ = g.shared.lib.add_photos_to_virtual_album(vid, &ids);
@@ -119,8 +122,12 @@ fn new_virtual_album_dialog(grid: WeakEntity<Grid>, ids: Vec<i64>, window: &mut 
                 }
                 if let Some(g) = grid.upgrade() {
                     g.update(cx, |g, cx| {
-                        if let Ok(vid) = g.shared.lib.create_virtual_album(&name, 0) {
-                            let _ = g.shared.lib.add_photos_to_virtual_album(vid, &ids);
+                        match g.shared.lib.create_virtual_album(&name, 0) {
+                            Ok(vid) => {
+                                log::debug!("menu: created virtual album {vid}");
+                                let _ = g.shared.lib.add_photos_to_virtual_album(vid, &ids);
+                            }
+                            Err(e) => log::warn!("create virtual album failed: {e}"),
                         }
                         cx.emit(GridEvent::LibraryChanged);
                     });
@@ -160,6 +167,7 @@ fn copy_image(g: &mut Grid, p: Photo, cx: &mut Context<Grid>) {
         let _ = this.update(cx, |_, cx| match png {
             Some(png) => {
                 let image = gpui_kit::Image::from_bytes(ImageFormat::Png, png);
+                log::debug!("clipboard: write image");
                 cx.write_to_clipboard(ClipboardItem::new_image(&image));
                 cx.emit(GridEvent::Status("Image copied to clipboard.".into()));
             }
