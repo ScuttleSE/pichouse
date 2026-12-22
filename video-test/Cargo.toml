@@ -8,6 +8,7 @@ publish = false
 anyhow = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 oxideav-core = "0.1.44"
+oxideav-vaapi = { version = "0.0.6", default-features = false, features = ["system-loader", "h264", "hevc"] }
 oxideav-h264 = "0.2.1"
 oxideav-h265 = "0.0.20"
 oxideav-mp4 = "0.0.12"

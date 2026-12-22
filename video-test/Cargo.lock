@@ -484,6 +484,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dlsym"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "652359da831bdf58d1e2ef75ffe39e59f96f6f8fc8243550317b58519f0481af"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1786,6 +1796,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-bitstream"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff5ed210743521897224fe2c5b33aed722359dfcb17fdee4b6725e01ea86c614"
+
+[[package]]
 name = "oxideav-core"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1834,6 +1850,17 @@ dependencies = [
  "cbc",
  "ctr",
  "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-vaapi"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "727370cff9f883da0d86f79afb19d14601a49d9dfdbf1fb8b8ba2189203c0072"
+dependencies = [
+ "dlsym",
+ "libc",
+ "oxideav-bitstream",
 ]
 
 [[package]]
@@ -2586,6 +2613,7 @@ dependencies = [
  "oxideav-h265",
  "oxideav-mkv",
  "oxideav-mp4",
+ "oxideav-vaapi",
  "png 0.17.16",
 ]
 

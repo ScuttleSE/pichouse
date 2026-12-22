@@ -28,6 +28,7 @@ type Request = (usize, PathBuf, Action);
 type Response = (usize, Action, Result<Reply>);
 
 fn worker(
+    mode: crate::Mode,
     ctx: egui::Context,
     version: Arc<AtomicUsize>,
     rx: mpsc::Receiver<Request>,
@@ -45,7 +46,7 @@ fn worker(
                 || matches!(action, Action::Open)
                 || decoder.is_none()
             {
-                decoder = Some(oxide::open(&path)?);
+                decoder = Some(oxide::open(&path, mode)?);
                 current = Some(path.clone());
             }
             let d = decoder.as_deref_mut().unwrap();
@@ -58,7 +59,7 @@ fn worker(
                     Some(p)
                 }
                 Action::Bench => {
-                    let mut test = oxide::open(&path)?;
+                    let mut test = oxide::open(&path, mode)?;
                     message = benchmark(test.as_mut(), &cancelled)?;
                     None
                 }
@@ -87,6 +88,7 @@ fn worker(
 }
 
 struct App {
+    mode: crate::Mode,
     responses: mpsc::Sender<Response>,
     tx: mpsc::Sender<Request>,
     rx: mpsc::Receiver<Response>,
@@ -106,14 +108,15 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: egui::Context, path: Option<PathBuf>) -> Self {
+    fn new(ctx: egui::Context, path: Option<PathBuf>, mode: crate::Mode) -> Self {
         let (tx, requests) = mpsc::channel();
         let (responses, rx) = mpsc::channel();
         let version = Arc::new(AtomicUsize::new(0));
         let counter = version.clone();
         let worker_tx = responses.clone();
-        std::thread::spawn(move || worker(ctx, counter, requests, worker_tx));
+        std::thread::spawn(move || worker(mode, ctx, counter, requests, worker_tx));
         let mut app = Self {
+            mode,
             tx,
             rx,
             responses,
@@ -284,6 +287,7 @@ impl App {
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 ui.heading("OxideAV");
+                ui.label(self.mode.label());
                 ui.separator();
                 if let Some(p) = &self.path {
                     ui.add(
@@ -419,7 +423,7 @@ impl App {
     }
 }
 
-pub fn run(path: Option<PathBuf>) -> Result<()> {
+pub fn run(path: Option<PathBuf>, mode: crate::Mode) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960., 680.])
@@ -429,7 +433,7 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
     eframe::run_native(
         "Pichouse · Video test",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), path)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), path, mode)))),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -440,7 +444,7 @@ mod tests {
     #[test]
     fn drop_selects_path_without_a_display() {
         let ctx = egui::Context::default();
-        let mut app = App::new(ctx.clone(), None);
+        let mut app = App::new(ctx.clone(), None, crate::Mode::Software);
         let mut input = egui::RawInput::default();
         let path = PathBuf::from("/nonexistent/clip.mkv");
         input.dropped_files.push(egui::DroppedFile {
@@ -454,7 +458,7 @@ mod tests {
     #[test]
     fn earlier_seek_cannot_replace_newer_position() {
         let ctx = egui::Context::default();
-        let mut app = App::new(ctx.clone(), None);
+        let mut app = App::new(ctx.clone(), None, crate::Mode::Hardware);
         app.version.store(2, Ordering::Relaxed);
         app.position = 9.;
         app.responses

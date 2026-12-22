@@ -1,4 +1,5 @@
-use crate::{Decoder, Picture};
+mod va;
+use crate::{Decoder, Mode, Picture};
 use anyhow::{bail, ensure, Context, Result};
 use oxideav_core::{self as av, MediaType, PixelFormat::*};
 use std::{fs::File, io::BufReader, path::Path};
@@ -7,7 +8,7 @@ struct Movie {
     ctx: av::RuntimeContext,
     input: Box<dyn av::Demuxer>,
     track: av::StreamInfo,
-    video: Box<dyn av::Decoder>,
+    video: Video,
     audio: Option<(u32, Box<dyn av::Decoder>)>,
     audio_report: String,
     audio_frames: usize,
@@ -16,16 +17,64 @@ struct Movie {
     target: Option<f64>,
 }
 
-fn video_decoder(ctx: &av::RuntimeContext, track: &av::StreamInfo) -> Result<Box<dyn av::Decoder>> {
+enum Video {
+    Cpu(Box<dyn av::Decoder>),
+    Gpu(Box<va::Gpu>),
+}
+
+struct Decoded {
+    frame: av::VideoFrame,
+    size: [usize; 2],
+    format: av::PixelFormat,
+}
+
+impl Video {
+    fn receive(&mut self, track: &av::StreamInfo, drained: bool) -> Result<Option<Decoded>> {
+        match self {
+            Self::Gpu(gpu) => Ok(gpu.receive(drained)),
+            Self::Cpu(cpu) => loop {
+                match cpu.receive_frame() {
+                    Ok(av::Frame::Video(frame)) => {
+                        let p = cpu.output_params().unwrap_or_else(|| track.params.clone());
+                        let size = [
+                            p.width.or(track.params.width).context("Missing width")? as usize,
+                            p.height.or(track.params.height).context("Missing height")? as usize,
+                        ];
+                        let format = cpu
+                            .output_pixel_format()
+                            .or(p.pixel_format)
+                            .unwrap_or(Yuv420P);
+                        return Ok(Some(Decoded {
+                            frame,
+                            size,
+                            format,
+                        }));
+                    }
+                    Ok(_) => continue,
+                    Err(av::Error::NeedMore | av::Error::Eof) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                }
+            },
+        }
+    }
+}
+
+fn video_decoder(ctx: &av::RuntimeContext, track: &av::StreamInfo, mode: Mode) -> Result<Video> {
+    if mode == Mode::Hardware {
+        return Ok(Video::Gpu(Box::new(
+            va::Gpu::open(&track.params)
+                .context("VA-API failed. Use --software for CPU decoding")?,
+        )));
+    }
     let mut decoder = ctx
         .codecs
         .first_decoder(&track.params)
         .with_context(|| format!("Cannot decode {}", track.params.codec_id))?;
     decoder.set_execution_context(&av::ExecutionContext::auto());
-    Ok(decoder)
+    Ok(Video::Cpu(decoder))
 }
 
-pub fn open(path: &Path) -> Result<Box<dyn Decoder>> {
+pub fn open(path: &Path, mode: Mode) -> Result<Box<dyn Decoder>> {
     let mut ctx = av::RuntimeContext::new();
     oxideav_mp4::register(&mut ctx);
     oxideav_mkv::register(&mut ctx);
@@ -62,7 +111,7 @@ pub fn open(path: &Path) -> Result<Box<dyn Decoder>> {
         .or_else(|| input.duration_micros().map(|d| d as f64 / 1e6))
         .unwrap_or_default()
         .max(0.);
-    let video = video_decoder(&ctx, &track)?;
+    let video = video_decoder(&ctx, &track, mode)?;
     let mut audio_report = "none".to_string();
     let audio = find(MediaType::Audio).and_then(|s| {
         audio_report = format!(
@@ -128,8 +177,12 @@ impl Decoder for Movie {
             .frame_rate
             .map(|r| format!("{:.2} fps", r.as_f64()))
             .unwrap_or_else(|| "unknown fps".into());
+        let decoder = match &self.video {
+            Video::Cpu(_) => Mode::Software.label(),
+            Video::Gpu(g) => &g.label,
+        };
         format!(
-            "{} · {} · {}×{} · {} · {:.3} s\nAudio: {} · {} frames decoded (silent)",
+            "{decoder}\n{} · {} · {}×{} · {} · {:.3} s\nAudio: {} · {} frames decoded (silent)",
             self.input.format_name(),
             p.codec_id,
             p.width.unwrap_or_default(),
@@ -143,7 +196,11 @@ impl Decoder for Movie {
     fn seek(&mut self, at: f64) -> Result<()> {
         let pts = self.track.time_base.ticks_of(at) + self.track.start_time.unwrap_or(0);
         self.input.seek_to(self.track.index, pts)?;
-        self.video = video_decoder(&self.ctx, &self.track)?;
+        let mode = match self.video {
+            Video::Cpu(_) => Mode::Software,
+            Video::Gpu(_) => Mode::Hardware,
+        };
+        self.video = video_decoder(&self.ctx, &self.track, mode)?;
         if let Some((idx, a)) = &mut self.audio {
             let stream = self
                 .input
@@ -161,30 +218,17 @@ impl Decoder for Movie {
         let mut fallback = None;
         let target = self.target.take();
         while !cancelled() {
-            match self.video.receive_frame() {
-                Ok(av::Frame::Video(v)) => {
+            match self.video.receive(&self.track, self.drained)? {
+                Some(Decoded {
+                    frame: v,
+                    size,
+                    format: fmt,
+                }) => {
                     let pts = v.pts.context("Missing video timestamp")?;
                     let at = self
                         .track
                         .time_base
                         .seconds_of(pts - self.track.start_time.unwrap_or(0));
-                    let p = self
-                        .video
-                        .output_params()
-                        .unwrap_or_else(|| self.track.params.clone());
-                    let size = [
-                        p.width
-                            .or(self.track.params.width)
-                            .context("Missing width")? as usize,
-                        p.height
-                            .or(self.track.params.height)
-                            .context("Missing height")? as usize,
-                    ];
-                    let fmt = self
-                        .video
-                        .output_pixel_format()
-                        .or(p.pixel_format)
-                        .unwrap_or(Yuv420P);
                     if target.is_some_and(|t| at + 0.000_001 < t) {
                         fallback = Some((at, size, v, fmt));
                         continue;
@@ -196,8 +240,7 @@ impl Decoder for Movie {
                     };
                     return Ok(Some(Picture { at, size, rgb }));
                 }
-                Ok(_) => continue,
-                Err(av::Error::NeedMore | av::Error::Eof) if self.drained => {
+                None if self.drained => {
                     if let Some((at, size, v, fmt)) = fallback {
                         return Ok(Some(Picture {
                             at,
@@ -207,11 +250,13 @@ impl Decoder for Movie {
                     }
                     return Ok(None);
                 }
-                Err(av::Error::NeedMore) => (),
-                Err(e) => return Err(e.into()),
+                None => (),
             }
             match self.input.next_packet() {
-                Ok(p) if p.stream_index == self.track.index => self.video.send_packet(&p)?,
+                Ok(p) if p.stream_index == self.track.index => match &mut self.video {
+                    Video::Cpu(cpu) => cpu.send_packet(&p)?,
+                    Video::Gpu(gpu) => gpu.send(&p).context("VA-API decode failed")?,
+                },
                 Ok(p)
                     if self
                         .audio
@@ -222,7 +267,9 @@ impl Decoder for Movie {
                 }
                 Ok(_) => (),
                 Err(av::Error::Eof) => {
-                    self.video.flush()?;
+                    if let Video::Cpu(cpu) = &mut self.video {
+                        cpu.flush()?;
+                    }
                     self.check_audio(None);
                     self.drained = true;
                 }

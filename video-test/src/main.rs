@@ -4,6 +4,21 @@ mod ui;
 use anyhow::{ensure, Context, Result};
 use std::{path::Path, time::Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Hardware,
+    Software,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hardware => "VA-API hardware",
+            Self::Software => "CPU software",
+        }
+    }
+}
+
 struct Picture {
     at: f64,
     size: [usize; 2],
@@ -103,23 +118,65 @@ fn benchmark(d: &mut dyn Decoder, cancel: &dyn Fn() -> bool) -> Result<String> {
     Ok(report)
 }
 
+fn options(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<(Mode, bool, Vec<std::ffi::OsString>)> {
+    let mut mode = Mode::Hardware;
+    let mut bench = false;
+    let mut files = Vec::new();
+    let mut flags = true;
+    for arg in args {
+        if flags && arg == "--software" {
+            mode = Mode::Software;
+        } else if flags && arg == "--bench" {
+            bench = true;
+        } else if flags && arg == "--" {
+            flags = false;
+        } else {
+            ensure!(
+                !flags || !arg.as_encoded_bytes().starts_with(b"-"),
+                "Unknown option: {}",
+                arg.to_string_lossy()
+            );
+            files.push(arg);
+        }
+    }
+    ensure!(if bench {(1..=2).contains(&files.len())}else{files.len()<=1},"Usage: video-test [--software] [FILE] or video-test [--software] --bench FILE [SAMPLE.png]");
+    Ok((mode, bench, files))
+}
+
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    if first.as_deref() == Some(std::ffi::OsStr::new("--bench")) {
+    let (mode, bench, files) = options(std::env::args_os().skip(1))?;
+    let mut args = files.into_iter();
+    if bench {
         let path = args
             .next()
             .context("Usage: video-test --bench FILE [SAMPLE.png]")?;
-        let mut d = oxide::open(Path::new(&path))?;
+        let mut d = oxide::open(Path::new(&path), mode)?;
         if let Some(out) = args.next() {
             d.next(true, &|| false)?
                 .context("No video frame")?
                 .save(Path::new(&out))?;
-            d = oxide::open(Path::new(&path))?;
+            d = oxide::open(Path::new(&path), mode)?;
         }
         println!("{}", benchmark(d.as_mut(), &|| false)?);
         Ok(())
     } else {
-        ui::run(first.map(Into::into))
+        ui::run(args.next().map(Into::into), mode)
     }
+}
+
+#[test]
+fn decoder_selection() {
+    assert_eq!(options([]).unwrap().0, Mode::Hardware);
+    for args in [
+        ["--software", "--bench", "file.mkv"],
+        ["--bench", "file.mkv", "--software"],
+    ] {
+        let (mode, bench, files) = options(args.map(Into::into)).unwrap();
+        assert_eq!(mode, Mode::Software);
+        assert!(bench);
+        assert_eq!(files.len(), 1);
+    }
+    assert!(options(["--sofware".into()]).is_err());
 }

@@ -396,6 +396,11 @@ Download `video-test-linux-amd64` from the Gitea rolling release. Alternatively,
 
     cargo run --release --locked --manifest-path video-test/Cargo.toml
 
+The default mode requires VA-API hardware decoding. It prefers AMD render nodes.
+The host needs libva, a compatible driver and access to a render node in `/dev/dri`.
+If hardware decoding fails, the program reports an error. Use `--software` to select CPU decoding.
+The window and the report identify the decoder. Hardware measurements include the transfer of frames to system memory.
+
 Drag an MP4 or MKV file into the window. Press Space to play or pause.
 Drag the timeline to seek. The arrow keys move five seconds in either direction.
 **Save PNG** writes the current frame beside the video. It does not replace existing files.
@@ -408,6 +413,7 @@ CPU use includes all process threads. Peak memory covers the full process lifeti
 For separate measurements, start a new process for each clip:
 
     video-test/target/release/video-test --bench FILE [SAMPLE.png]
+    video-test/target/release/video-test --software --bench FILE [SAMPLE.png]
 
 ## Logging / troubleshooting
 
