@@ -298,10 +298,8 @@ impl Root {
             }),
             cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, window, cx| match ev {
                 GridEvent::Open(list, ix) => {
-                    if list.get(*ix).is_none_or(|p| p.is_video) { return; }
-                    let ix = list[..*ix].iter().filter(|p| !p.is_video).count();
-                    let list = list.iter().filter(|p| !p.is_video).cloned().collect();
-                    this.viewer.update(cx, |v, cx| v.open(list, ix, window, cx));
+                    if *ix >= list.len() { return; }
+                    this.viewer.update(cx, |v, cx| v.open(list.clone(), *ix, window, cx));
                     this.viewer_open = true;
                     let f = this.viewer.read(cx).focus.clone();
                     f.focus(window, cx);
@@ -374,10 +372,8 @@ impl Root {
             }),
             cx.subscribe_in(&newfiles, window, |this, _, ev: &NewFilesEvent, window, cx| match ev {
                 NewFilesEvent::Open(list, ix) => {
-                    if list.get(*ix).is_none_or(|p| p.is_video) { return; }
-                    let ix = list[..*ix].iter().filter(|p| !p.is_video).count();
-                    let list = list.iter().filter(|p| !p.is_video).cloned().collect();
-                    this.viewer.update(cx, |v, cx| v.open(list, ix, window, cx));
+                    if *ix >= list.len() { return; }
+                    this.viewer.update(cx, |v, cx| v.open(list.clone(), *ix, window, cx));
                     this.viewer_open = true;
                     let f = this.viewer.read(cx).focus.clone();
                     f.focus(window, cx);

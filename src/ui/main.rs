@@ -56,6 +56,7 @@ mod thumbs;
 mod video_thumbs;
 mod tagmanager;
 mod viewer;
+mod viewer_video;
 mod vrules;
 mod watcher;
 

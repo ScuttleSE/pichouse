@@ -1,4 +1,4 @@
-//! The photo viewer. It shows one photo at screen size. Left and right keys
+//! The viewer shows one photo or video. Left and right keys
 //! move through the list. Escape closes the viewer.
 
 use std::collections::HashMap;
@@ -10,10 +10,43 @@ use pichouse::model::{Photo, PhotoEdit};
 
 use crate::shortcuts::Action;
 use crate::thumbs::to_render_image;
+use crate::viewer_video::{Video, Worker};
 use crate::Shared;
 
 const MAX_SIDE: u32 = 3000;
 const KEEP: usize = 2;
+
+fn destination(files: &[Photo], index: usize, delta: isize, slideshow: bool) -> usize {
+    let last = files.len().saturating_sub(1);
+    let next = index.saturating_add_signed(delta).min(last);
+    if !slideshow { return next; }
+    // Home and End start at the boundary and search toward the current photo.
+    match delta {
+        -1 => (0..index).rev().find(|&i| !files[i].is_video),
+        1 => (index + 1..files.len()).find(|&i| !files[i].is_video),
+        d if d < 0 => files.iter().position(|p| !p.is_video),
+        _ => files.iter().rposition(|p| !p.is_video),
+    }.unwrap_or(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{destination, Photo};
+
+    #[test]
+    fn mixed_navigation_and_photo_slideshow() {
+        let files = [true, false, true, true, false, true].map(|is_video| Photo {
+            is_video, ..Default::default()
+        });
+        for i in 0..files.len() {
+            assert_eq!(destination(&files, i, 1, false), (i + 1).min(5));
+            assert_eq!(destination(&files, i, -1, false), i.saturating_sub(1));
+        }
+        for (index, delta, expected) in [(1, 1, 4), (4, -1, 1), (4, 1, 4), (1, -1, 1), (4, -6, 1), (1, 6, 4)] {
+            assert_eq!(destination(&files, index, delta, true), expected);
+        }
+    }
+}
 
 pub enum ViewerEvent {
     Close,
@@ -32,6 +65,8 @@ pub struct Viewer {
     shared: Arc<Shared>,
     photos: Vec<Photo>,
     index: usize,
+    worker: Option<Worker>,
+    video: Option<Entity<Video>>,
     images: HashMap<i64, Arc<RenderImage>>,
     loading: HashMap<i64, ()>,
     failed: HashMap<i64, ()>,
@@ -71,6 +106,8 @@ impl Viewer {
             shared,
             photos: Vec::new(),
             index: 0,
+            worker: None,
+            video: None,
             images: HashMap::new(),
             loading: HashMap::new(),
             failed: HashMap::new(),
@@ -91,6 +128,21 @@ impl Viewer {
         self.photos = photos;
         self.index = index;
         self.failed.clear();
+        self.select_media(window, cx);
+    }
+
+    fn stop_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(video) = self.video.take() {
+            video.update(cx, |v, cx| v.stop(window, cx));
+        }
+    }
+
+    fn select_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_video(window, cx);
+        if let Some(p) = self.photos.get(self.index).filter(|p| p.is_video) {
+            let worker = self.worker.get_or_insert_with(|| Worker::new(self.shared.lib.clone()));
+            self.video = Some(cx.new(|cx| Video::new(worker, p, window, cx)));
+        }
         self.prune(window, cx);
         self.ensure(cx);
         self.emit_current(cx);
@@ -113,7 +165,7 @@ impl Viewer {
     /// Load the face boxes of the current photo when the boxes show.
     fn load_faces(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.photos.get(self.index).map(|p| p.id) else { return };
-        if !self.show_faces {
+        if !self.show_faces || self.video.is_some() {
             return;
         }
         let lib = self.shared.lib.clone();
@@ -298,6 +350,9 @@ impl Viewer {
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_video(window, cx);
+        self.img_gen += 1;
+        self.loading.clear();
         self.stop_slideshow(window, cx);
         for (_, img) in self.images.drain() {
             cx.drop_image(img, Some(window));
@@ -309,12 +364,12 @@ impl Viewer {
         let lo = self.index.saturating_sub(1);
         let hi = (self.index + 1).min(self.photos.len().saturating_sub(1));
         let mut ids = vec![];
-        if let Some(p) = self.photos.get(self.index) {
+        if let Some(p) = self.photos.get(self.index).filter(|p| !p.is_video) {
             ids.push(p.id);
         }
         for i in [hi, lo] {
             if let Some(p) = self.photos.get(i) {
-                if !ids.contains(&p.id) {
+                if !p.is_video && !ids.contains(&p.id) {
                     ids.push(p.id);
                 }
             }
@@ -393,18 +448,16 @@ impl Viewer {
         if n == 0 {
             return;
         }
-        let next = (self.index as isize + delta).clamp(0, n - 1) as usize;
+        let next = destination(&self.photos, self.index, delta, self.show.is_some());
         if next != self.index {
             self.index = next;
-            self.prune(window, cx);
-            self.ensure(cx);
-            self.emit_current(cx);
-            cx.notify();
+            self.select_media(window, cx);
         }
     }
 
     fn rotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.photos.get_mut(self.index) else { return };
+        if p.is_video { return; }
         p.orientation = (p.orientation + 90) % 360;
         let id = p.id;
         if let Some(img) = self.images.remove(&id) {
@@ -421,7 +474,7 @@ impl Viewer {
     pub fn start_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use pichouse::prefs;
         let len = self.photos.len();
-        if len == 0 {
+        if len == 0 || self.video.is_some() {
             return;
         }
         let lib = &self.shared.lib;
@@ -432,7 +485,7 @@ impl Viewer {
             .clamp(1, 120);
         let shuffle = get(prefs::KEY_SLIDESHOW_SHUFFLE, "0") == "1";
         let looped = get(prefs::KEY_SLIDESHOW_LOOP, "1") == "1";
-        let mut order: Vec<usize> = (0..len).collect();
+        let mut order: Vec<usize> = (0..len).filter(|&i| !self.photos[i].is_video).collect();
         if shuffle {
             shuffle_indices(&mut order);
         }
@@ -540,6 +593,7 @@ impl Render for Viewer {
             .map(|p| format!("{}   ({} / {})", p.filename, self.index + 1, self.photos.len()))
             .unwrap_or_default();
         let body = match photo {
+            Some(p) if p.is_video => div().size_full().children(self.video.clone()).into_any_element(),
             Some(p) => match self.images.get(&p.id) {
                 Some(image) => {
                     let area = self.area.clone();
@@ -625,7 +679,7 @@ impl Render for Viewer {
                     )
                     .child(title)
                     .child(div().flex_1())
-                    .child(
+                    .when(self.video.is_none(), |d| d.child(
                         div()
                             .id("viewer-faces")
                             .px_2()
@@ -646,7 +700,7 @@ impl Render for Viewer {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| this.start_slideshow(window, cx)))
                             .child("Slideshow"),
-                    ),
+                    )),
             ))
             .when(self.show.as_ref().is_some_and(|s| s.paused), |d| {
                 d.child(

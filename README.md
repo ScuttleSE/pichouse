@@ -423,7 +423,10 @@ If you replace a video with a file of the same size and modification time, clear
 Use **Settings → Thumbnails → Show Video Cache Size** to see the count and JPEG data size.
 **Clear Video Thumbnail Cache** preserves the photo caches and library metadata. Visible videos can generate new thumbnails immediately.
 
-The library does not yet play videos. Run `pichouse --playback-licenses` to read the playback notices and license.
+Open a video from the grid or New Files. The viewer starts playback without sound.
+Use the left and right arrow keys to move between photos and videos. Press Escape to close the viewer.
+The slideshow skips videos. The viewer keeps the last frame on the screen when playback ends.
+Run `pichouse --playback-licenses` to read the playback notices and license.
 
 ## Alhazen playback test
 
