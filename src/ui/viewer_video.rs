@@ -8,9 +8,12 @@ use pichouse::{
 };
 use pichouse_playback::{Command, Config, Frame, Playback, State};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Size = (u32, u32);
@@ -18,7 +21,39 @@ type Viewport = Arc<Mutex<Option<Size>>>;
 type Image = Arc<RenderImage>;
 type Output = Result<Image, String>;
 
+// Measure from selection. GPUI paint precedes submission to the compositor.
+struct Timing {
+    session: usize,
+    start: Instant,
+    paints: AtomicUsize,
+}
+
+impl Timing {
+    fn start() -> Option<Arc<Self>> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        if !log::log_enabled!(log::Level::Info) {
+            return None;
+        }
+        let timing = Arc::new(Self {
+            session: NEXT.fetch_add(1, Ordering::Relaxed),
+            start: Instant::now(),
+            paints: AtomicUsize::new(0),
+        });
+        timing.event(format_args!("selected"));
+        Some(timing)
+    }
+
+    fn event(&self, message: std::fmt::Arguments<'_>) {
+        log::info!(
+            "video-timing session={} +{:.2}ms {message}",
+            self.session,
+            self.start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 struct Request {
+    timing: Option<Arc<Timing>>,
     key: Key,
     viewport: Viewport,
     frames: Sender<Output>,
@@ -58,6 +93,9 @@ impl Request {
         if self.frames.is_closed() {
             return Ok(());
         }
+        if let Some(t) = &self.timing {
+            t.event(format_args!("worker started"));
+        }
         let (path, rotation) = lib
             .poster_source(self.key)
             .map_err(|e| e.to_string())?
@@ -74,6 +112,12 @@ impl Request {
             max_output_size: self.size(rotation),
             ..Default::default()
         };
+        if let Some(t) = &self.timing {
+            t.event(format_args!(
+                "open size={:?} rotation={rotation}",
+                config.max_output_size
+            ));
+        }
         let mut player = pichouse_playback::open(path.into(), config).map_err(|e| e.to_string())?;
         self.play(&mut *player, rotation, config.max_output_size)
     }
@@ -87,8 +131,15 @@ impl Request {
         if self.frames.is_closed() {
             return Ok(());
         }
+        let mut previous = None;
+        if let Some(t) = &self.timing {
+            let state = player.status().state;
+            t.event(format_args!("play state={state:?}"));
+            previous = Some(state);
+        }
         player.command(Command::Play);
         let mut displayed = false;
+        let mut traced = 0;
         while !self.frames.is_closed() {
             let current = self.size(rotation);
             if size != current {
@@ -96,6 +147,16 @@ impl Request {
                 player.command(Command::MaxOutputSize(size));
             }
             let update = player.poll().map_err(|e| e.to_string())?;
+            let status = player.status();
+            if previous != Some(status.state) {
+                if let Some(t) = &self.timing {
+                    t.event(format_args!(
+                        "state={:?} position={:?}",
+                        status.state, status.position
+                    ));
+                }
+                previous = Some(status.state);
+            }
             for warning in update.warnings {
                 log::warn!("Video {}: {warning}", self.key.id);
             }
@@ -103,13 +164,34 @@ impl Request {
                 if self.frames.is_closed() {
                     break;
                 }
+                let trace = self
+                    .timing
+                    .as_ref()
+                    .filter(|t| traced < 20 && t.paints.load(Ordering::Relaxed) < 5);
+                if let Some(t) = trace {
+                    traced += 1;
+                    t.event(format_args!(
+                        "poll pts={:?} size={:?} state={:?} position={:?} decoder={:?}",
+                        frame.pts,
+                        frame.size(),
+                        status.state,
+                        status.position,
+                        status.decoder
+                    ));
+                }
                 let image = prepare(&frame, rotation)?;
+                if let Some(t) = trace {
+                    t.event(format_args!(
+                        "ready image={} pts={:?}",
+                        image.id.0, frame.pts
+                    ));
+                }
                 if self.frames.force_send(Ok(image)).is_err() {
                     break;
                 }
                 displayed = true;
             }
-            match player.status().state {
+            match status.state {
                 State::Ended if displayed => break,
                 State::Ended | State::Failed => return Err("Video playback failed".into()),
                 _ => thread::sleep(Duration::from_millis(4)),
@@ -141,6 +223,8 @@ fn prepare(frame: &Frame, rotation: i32) -> Result<Image, String> {
 }
 
 pub struct Video {
+    timing: Option<Arc<Timing>>,
+    last_paint: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     viewport: Viewport,
     frames: Receiver<Output>,
     image: Option<Image>,
@@ -155,6 +239,7 @@ impl Video {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let timing = Timing::start();
         let viewport = Viewport::default();
         let (tx, frames) = bounded(1);
         let key = Key {
@@ -165,6 +250,7 @@ impl Video {
         let failed = worker
             .0
             .force_send(Request {
+                timing: timing.clone(),
                 key,
                 viewport: viewport.clone(),
                 frames: tx,
@@ -187,6 +273,8 @@ impl Video {
             }
         });
         Self {
+            timing,
+            last_paint: Default::default(),
             viewport,
             frames,
             image: None,
@@ -202,6 +290,9 @@ impl Video {
     }
 
     pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = &self.timing {
+            t.event(format_args!("stop"));
+        }
         self.frames.close();
         self.release_image(window, cx);
     }
@@ -211,6 +302,12 @@ impl Render for Video {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let viewport = self.viewport.clone();
         let scale = window.scale_factor();
+        let trace = self
+            .timing
+            .as_ref()
+            .filter(|t| t.paints.load(Ordering::Relaxed) < 5)
+            .zip(self.image.as_ref())
+            .map(|(t, img)| (t.clone(), self.last_paint.clone(), img.id.0));
         div()
             .relative()
             .size_full()
@@ -238,7 +335,14 @@ impl Render for Video {
                             *viewport.lock().unwrap() = Some((width, height));
                         }
                     },
-                    |_, _, _, _| {},
+                    move |_, _, _, _| {
+                        if let Some((t, last, id)) = trace {
+                            if last.replace(Some(id)) != Some(id) {
+                                let n = t.paints.fetch_add(1, Ordering::Relaxed) + 1;
+                                t.event(format_args!("paint={n} image={id}"));
+                            }
+                        }
+                    },
                 )
                 .absolute()
                 .inset_0(),
@@ -283,6 +387,7 @@ mod tests {
         let viewport = Arc::new(Mutex::new(Some((640, 360))));
         (
             Request {
+                timing: super::Timing::start(),
                 key,
                 viewport,
                 frames,
@@ -317,6 +422,7 @@ mod tests {
     #[ignore = "Set PICHOUSE_VIEWER_CLIP to a local video"]
     fn play_local_clip() {
         use std::{fs, path::PathBuf, time::Instant};
+        let _ = env_logger::try_init();
         let source = PathBuf::from(std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap());
         let dir = std::env::temp_dir().join(format!("pichouse-viewer-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
