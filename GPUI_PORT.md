@@ -66,6 +66,12 @@ does not change until the merge.
   an offset inside a clipped box.
 - A `cx.listener` handler from a popup menu runs inside the menu update.
   Emit an event or update another entity there. Do not block.
+- Do not use `flex_wrap` for a fixed grid of cells. Float rounding can push
+  a cell to a new row. Build explicit rows and floor the cell size.
+- An `img()` that must fit inside a box: make it `.absolute().inset_0()`
+  in a `relative()` box, so its aspect ratio cannot size the box.
+- A settings window is a second GPUI window. `Root` subscribes to it with
+  `subscribe_in` inside `main.update(...)` (see `Root::open_settings`).
 - Never run a query that cannot use an index on the UI thread. A `LIKE`
   delete on the thumbnail DB took minutes (fixed in `db/thumbs.rs`).
 
@@ -112,6 +118,14 @@ Phase 3: editor, export, viewer extras, slideshow.
 - [x] Edit tab in properties, crop overlay, view original. Untested.
 - [ ] Viewer face-box overlay (phase 4).
 Phase 4: faces and characters.
+- [x] People and Characters views, 3x3 group mosaic, sidebar sections,
+      face grid sources, dialogs, group sort (part 1, tested)
+- [ ] Grid menu face actions, quick assign, Recent, un-ignore (part 2)
+- [ ] Face boxes in grid and viewer, scan badges (part 2)
+- [ ] Scans, model downloads, regroup (part 3)
+- [ ] Sidebar menus and drag for person and character groups
+- [ ] Alt-hover preview on face tiles
+- [ ] Face crops load for all tiles in an open section, not only visible ones
 Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,
 virtual album rules, mosaic, path tooltip.
 Phase 6: remove GTK and prepare CI for the merge.
