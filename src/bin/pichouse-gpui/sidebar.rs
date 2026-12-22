@@ -82,6 +82,7 @@ impl Sidebar {
         let lib = &self.shared.lib;
         let mut d = TreeData::default();
         d.albums = lib.albums().unwrap_or_default();
+        d.albums.sort_by_key(|a| a.name.to_lowercase());
         for a in &d.albums {
             d.album_kids.entry(a.parent_id).or_default().push(a.id);
         }
@@ -98,6 +99,7 @@ impl Sidebar {
         d.unassigned.sort_by(|a, b| a.path.cmp(&b.path));
         d.folder_counts = lib.folder_photo_counts().unwrap_or_default();
         d.valbums = lib.virtual_albums().unwrap_or_default();
+        d.valbums.sort_by_key(|v| v.name.to_lowercase());
         for v in &d.valbums {
             d.valbum_kids.entry(v.parent_id).or_default().push(v.id);
         }
