@@ -1,27 +1,316 @@
-//! Settings pane: stub. A subagent replaces this file.
+//! Settings pane: Thumbnails.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use pichouse::prefs;
 
 use crate::settings::{self as s, SettingsEvent};
+use crate::sidebar_dialogs::confirm_dialog;
 use crate::Shared;
 
+const SIZE_LABELS: [&str; 4] = ["Smallest", "Small", "Large", "Largest"];
+
 pub struct ThumbsPane {
-    _shared: Arc<Shared>,
+    shared: Arc<Shared>,
+    sizes: Vec<Entity<InputState>>,
+    margin: Entity<InputState>,
+    step: Entity<InputState>,
+    glide: Entity<InputState>,
+    new_days: Entity<InputState>,
+    crop: bool,
+    fade: bool,
+    smooth: bool,
+    regen: bool,
+    save_all: bool,
+    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<SettingsEvent> for ThumbsPane {}
 
+/// A `check` for `bound_input`: a number in `lo..=hi`, stored with two decimals.
+fn float_range(lo: f64, hi: f64) -> impl Fn(&str) -> Option<String> {
+    move |s| s.trim().parse::<f64>().ok().map(|v| format!("{:.2}", v.clamp(lo, hi)))
+}
+
 impl ThumbsPane {
-    pub fn new(shared: Arc<Shared>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        ThumbsPane { _shared: shared }
+    pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sizes_now = prefs::Prefs::load(&shared.lib).sizes;
+        let sizes = (0..4)
+            .map(|i| {
+                let v = sizes_now.get(i).copied().unwrap_or(160);
+                cx.new(|cx| InputState::new(window, cx).default_value(v.to_string()))
+            })
+            .collect();
+        let mut subs = Vec::new();
+        let (margin, sub) = s::bound_input(
+            &shared,
+            prefs::KEY_GRID_CELL_MARGIN,
+            "2",
+            s::int_range(0, 24),
+            Some(SettingsEvent::GridChanged),
+            window,
+            cx,
+        );
+        subs.push(sub);
+        let (step, sub) = s::bound_input(
+            &shared,
+            prefs::KEY_SCROLL_STEP,
+            "1.0",
+            float_range(0.5, 3.0),
+            Some(SettingsEvent::GridChanged),
+            window,
+            cx,
+        );
+        subs.push(sub);
+        let (glide, sub) = s::bound_input(
+            &shared,
+            prefs::KEY_SCROLL_GLIDE,
+            "0.35",
+            float_range(0.1, 1.0),
+            Some(SettingsEvent::GridChanged),
+            window,
+            cx,
+        );
+        subs.push(sub);
+        let (new_days, sub) = s::bound_input(
+            &shared,
+            prefs::KEY_NEW_MAX_AGE_DAYS,
+            "14",
+            s::int_range(1, 365),
+            Some(SettingsEvent::PrefsChanged),
+            window,
+            cx,
+        );
+        subs.push(sub);
+        ThumbsPane {
+            crop: s::get_bool(&shared, prefs::KEY_GRID_CROP, true),
+            fade: s::get_bool(&shared, prefs::KEY_GRID_HOVER_FADE, true),
+            smooth: s::get_bool(&shared, prefs::KEY_SCROLL_SMOOTH, true),
+            regen: s::get_bool(&shared, prefs::KEY_REGEN_ON_MOVE, false),
+            save_all: s::get_bool(&shared, prefs::KEY_SAVE_ALL_SIZES, false),
+            shared,
+            sizes,
+            margin,
+            step,
+            glide,
+            new_days,
+            _subs: subs,
+        }
+    }
+
+    fn apply_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vals: Vec<i32> = self
+            .sizes
+            .iter()
+            .map(|e| e.read(cx).value().trim().parse::<i32>().unwrap_or(160).clamp(32, 2048))
+            .collect();
+        for (e, v) in self.sizes.iter().zip(&vals) {
+            e.update(cx, |st, cx| st.set_value(v.to_string(), window, cx));
+        }
+        s::set_str(&self.shared, prefs::KEY_THUMB_SIZES, &prefs::format_sizes(&vals));
+        cx.emit(SettingsEvent::PrefsChanged);
+    }
+
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let work = cx.background_executor().spawn(async move { shared.gen.clear_all() });
+        cx.spawn(async move |this, cx| {
+            let r = work.await;
+            let _ = this.update(cx, |_, cx| {
+                let msg = match r {
+                    Ok(()) => "Thumbnail cache cleared.".to_string(),
+                    Err(e) => format!("Could not clear the thumbnail cache: {e}"),
+                };
+                cx.emit(SettingsEvent::Status(msg));
+                cx.emit(SettingsEvent::LibraryChanged);
+            });
+        })
+        .detach();
+    }
+
+    fn cleanup_missing(&mut self, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { shared.lib.missing_photo_count().unwrap_or(0) });
+        cx.spawn(async move |this, cx| {
+            let n = work.await;
+            let _ = this.update(cx, |_, cx| {
+                if n == 0 {
+                    cx.emit(SettingsEvent::Status("No missing photos to remove.".into()));
+                    return;
+                }
+                let this = cx.entity();
+                let text = format!(
+                    "Permanently delete {n} missing photo(s) from the library? Their tags and \
+                     album memberships are also removed. This does not touch any files on disk."
+                );
+                let window = cx.active_window();
+                let Some(window) = window else { return };
+                let _ = window.update(cx, |_, window, cx| {
+                    confirm_dialog(
+                        window,
+                        cx,
+                        "Clean up missing",
+                        text,
+                        "Delete",
+                        Rc::new(move |_, cx| {
+                            this.update(cx, |this, cx| this.delete_missing(cx));
+                        }),
+                    );
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn delete_missing(&mut self, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let work = cx.background_executor().spawn(async move { shared.lib.delete_missing_photos() });
+        cx.spawn(async move |this, cx| {
+            let r = work.await;
+            let _ = this.update(cx, |_, cx| {
+                let msg = match r {
+                    Ok(n) => format!("Removed {n} missing photo(s)."),
+                    Err(e) => format!("Could not remove missing photos: {e}"),
+                };
+                cx.emit(SettingsEvent::Status(msg));
+                cx.emit(SettingsEvent::LibraryChanged);
+            });
+        })
+        .detach();
+    }
+
+    fn recount_faces(&mut self, cx: &mut Context<Self>) {
+        let shared = self.shared.clone();
+        let work = cx.background_executor().spawn(async move { shared.lib.rebuild_unassigned_faces() });
+        cx.spawn(async move |this, cx| {
+            let r = work.await;
+            let _ = this.update(cx, |_, cx| {
+                match r {
+                    Ok(()) => {
+                        cx.emit(SettingsEvent::Status("Unassigned faces counted again.".into()));
+                        cx.emit(SettingsEvent::LibraryChanged);
+                    }
+                    Err(e) => cx.emit(SettingsEvent::Status(format!("Recount failed: {e}"))),
+                }
+            });
+        })
+        .detach();
     }
 }
 
 impl Render for ThumbsPane {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        s::pane().child(s::hint("Not yet ported."))
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut p = s::pane().child(s::hint("Thumbnail slider preset sizes (pixels)."));
+        for (i, label) in SIZE_LABELS.iter().enumerate() {
+            p = p.child(s::row(*label, s::field(&self.sizes[i], 90.0)));
+        }
+        p = p
+            .child(s::button(
+                "apply-sizes",
+                "Apply Sizes",
+                cx.listener(|this, _, window, cx| this.apply_sizes(window, cx)),
+            ))
+            .child(s::checkbox(
+                "crop",
+                "Crop thumbnails to fill the square cell",
+                self.crop,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.crop = *v;
+                    s::set_bool(&this.shared, prefs::KEY_GRID_CROP, *v);
+                    cx.emit(SettingsEvent::GridChanged);
+                    cx.notify();
+                }),
+            ))
+            .child(s::checkbox(
+                "fade",
+                "Fade to the whole photo on mouseover",
+                self.fade,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.fade = *v;
+                    s::set_bool(&this.shared, prefs::KEY_GRID_HOVER_FADE, *v);
+                    cx.emit(SettingsEvent::GridChanged);
+                    cx.notify();
+                }),
+            ))
+            .child(s::row("Thumbnail margin (px)", s::field(&self.margin, 80.0)))
+            .child(s::checkbox(
+                "smooth",
+                "Smooth scrolling (mouse wheel)",
+                self.smooth,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.smooth = *v;
+                    s::set_bool(&this.shared, prefs::KEY_SCROLL_SMOOTH, *v);
+                    cx.emit(SettingsEvent::GridChanged);
+                    cx.notify();
+                }),
+            ))
+            .child(s::row("Step size (0.5 to 3.0)", s::field(&self.step, 80.0)))
+            .child(s::row("Glide in seconds (0.1 to 1.0)", s::field(&self.glide, 80.0)))
+            .child(s::section("Generation"))
+            .child(s::checkbox(
+                "regen",
+                "Regenerate thumbnails when moving the slider",
+                self.regen,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.regen = *v;
+                    s::set_bool(&this.shared, prefs::KEY_REGEN_ON_MOVE, *v);
+                    cx.emit(SettingsEvent::PrefsChanged);
+                    cx.notify();
+                }),
+            ))
+            .child(s::checkbox(
+                "save-all",
+                "Cache all sizes on generation",
+                self.save_all,
+                cx.listener(|this, v: &bool, _, cx| {
+                    this.save_all = *v;
+                    s::set_bool(&this.shared, prefs::KEY_SAVE_ALL_SIZES, *v);
+                    cx.emit(SettingsEvent::PrefsChanged);
+                    cx.notify();
+                }),
+            ))
+            .child(s::row("New Files window (days)", s::field(&self.new_days, 80.0)))
+            .child(s::section("Maintenance"));
+        let this = cx.entity();
+        p.child(s::button(
+            "clear-cache",
+            "Clear Thumbnail Cache",
+            cx.listener(move |_, _, window, cx| {
+                let this = this.clone();
+                confirm_dialog(
+                    window,
+                    cx,
+                    "Clear cache",
+                    "Delete all cached thumbnails? They will be regenerated on demand.".into(),
+                    "Clear",
+                    Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| this.clear_cache(cx));
+                    }),
+                );
+            }),
+        ))
+        .child(s::button(
+            "cleanup-missing",
+            "Clean Up Missing Photos",
+            cx.listener(|this, _, _, cx| this.cleanup_missing(cx)),
+        ))
+        .child(s::button(
+            "empty-albums",
+            "Remove Empty Albums…",
+            cx.listener(|_, _, _, cx| {
+                cx.emit(SettingsEvent::Status("Remove Empty Albums: not yet ported to GPUI".into()))
+            }),
+        ))
+        .child(s::button(
+            "recount-faces",
+            "Recount Unassigned Faces",
+            cx.listener(|this, _, _, cx| this.recount_faces(cx)),
+        ))
     }
 }

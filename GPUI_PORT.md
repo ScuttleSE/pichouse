@@ -101,6 +101,12 @@ Phase 1 open items:
       when GTK goes away.
 
 Phase 2: settings dialog and all panes.
+- [x] Settings window (`settings.rs`), toolbar button, Ctrl+,
+- [x] All panes ported. Untested on a display.
+- [ ] Long jobs show "not yet ported": model downloads, face and character
+      scans, regroup, PTR refresh and move, Immich connection test, Scan
+      Thumbnails Now, Remove Empty Albums. Port them with their phases.
+- [ ] Smooth-scroll keys (`scroll.*`) are saved, but GPUI has no smooth scroll.
 Phase 3: editor, export, viewer extras, slideshow.
 Phase 4: faces and characters.
 Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,
