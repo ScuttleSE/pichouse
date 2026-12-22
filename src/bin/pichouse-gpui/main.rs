@@ -41,6 +41,7 @@ mod settings_storage;
 mod settings_tagging;
 mod settings_thumbs;
 mod shortcuts;
+mod smoothscroll;
 mod sidebar;
 mod sidebar_albumtree;
 mod sidebar_dialogs;

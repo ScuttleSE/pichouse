@@ -70,6 +70,7 @@ struct Snapshot {
 }
 
 pub struct FacesView {
+    motion: crate::smoothscroll::MotionRef,
     alt: crate::altpreview::AltPreview,
     scroll: ScrollHandle,
     shared: Arc<crate::Shared>,
@@ -99,6 +100,7 @@ impl FacesView {
     pub fn new(shared: Arc<crate::Shared>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
         let tile_px = shared.prefs().active_size().clamp(72, 320) as f32;
         Self {
+            motion: Default::default(),
             shared,
             scroll: ScrollHandle::new(),
             alt: Default::default(),
@@ -869,7 +871,8 @@ impl Render for FacesView {
             .relative()
             .bg(rgb(0x1c1c1f))
             .child(div().id("faces-view").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(body))
-            .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll))
+            .child(crate::smoothscroll::layer(&self.motion, &self.scroll))
+                .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll))
     }
 }
 

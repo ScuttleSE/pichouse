@@ -58,6 +58,7 @@ pub struct Root {
 
 impl Root {
     pub fn new(shared: Arc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::smoothscroll::load(&shared.lib);
         let sidebar = cx.new(|cx| Sidebar::new(shared.clone(), cx));
         let grid = cx.new(|cx| {
             let mut g = Grid::new(shared.clone(), cx);
@@ -447,6 +448,7 @@ impl Root {
         log::debug!("root: settings event {ev:?}");
         match ev {
             SettingsEvent::GridChanged => {
+                crate::smoothscroll::load(&self.shared.lib);
                 self.grid.update(cx, |g, cx| g.reload_settings(cx));
             }
             SettingsEvent::PrefsChanged => {

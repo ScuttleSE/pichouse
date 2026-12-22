@@ -57,6 +57,7 @@ pub enum GridEvent {
 }
 
 pub struct Grid {
+    motion: crate::smoothscroll::MotionRef,
     pub shared: Arc<Shared>,
     pub source: Option<Source>,
     photos: Arc<Vec<Photo>>,
@@ -104,6 +105,7 @@ impl Grid {
         let cell = shared.prefs().active_size() as f32 * 0.75 + 8.0;
         let cfg = CellCfg::load(&shared.lib);
         Grid {
+            motion: Default::default(),
             shared,
             source: None,
             photos: Arc::new(Vec::new()),
@@ -767,6 +769,7 @@ impl Render for Grid {
                         .track_scroll(&self.scroll)
                         .size_full(),
                 )
+                .child(crate::smoothscroll::layer(&self.motion, &self.scroll))
                 .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll))
                 .into_any_element()
         };

@@ -66,6 +66,7 @@ struct Loaded {
 }
 
 pub struct CharactersView {
+    motion: crate::smoothscroll::MotionRef,
     alt: crate::altpreview::AltPreview,
     scroll: ScrollHandle,
     shared: Arc<Shared>,
@@ -95,6 +96,7 @@ impl EventEmitter<CharactersViewEvent> for CharactersView {}
 impl CharactersView {
     pub fn new(shared: Arc<Shared>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
         Self {
+            motion: Default::default(),
             shared,
             scroll: ScrollHandle::new(),
             alt: Default::default(),
@@ -851,7 +853,8 @@ impl Render for CharactersView {
                     .min_h_0()
                     .relative()
                     .child(div().id("chars-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(content))
-                    .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
+                    .child(crate::smoothscroll::layer(&self.motion, &self.scroll))
+                .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
             )
     }
 }

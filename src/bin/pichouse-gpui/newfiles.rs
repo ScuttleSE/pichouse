@@ -28,6 +28,7 @@ enum Item {
 }
 
 pub struct NewFilesView {
+    motion: crate::smoothscroll::MotionRef,
     shared: Arc<Shared>,
     folders: Vec<Folder>,
     /// Flat photo range of each folder.
@@ -64,6 +65,7 @@ impl NewFilesView {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let cell = shared.prefs().active_size() as f32 * 0.75 + 8.0;
         let mut this = NewFilesView {
+            motion: Default::default(),
             shared,
             folders: Vec::new(),
             ranges: Vec::new(),
@@ -318,6 +320,7 @@ impl Render for NewFilesView {
                     })
                     .size_full(),
                 )
+                .child(crate::smoothscroll::layer(&self.motion, &self.list))
                 .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.list))
                 .into_any_element()
         };

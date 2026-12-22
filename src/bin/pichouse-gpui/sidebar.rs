@@ -220,6 +220,7 @@ enum Target {
 }
 
 pub struct Sidebar {
+    motion: crate::smoothscroll::MotionRef,
     shared: Arc<Shared>,
     data: TreeData,
     expanded: HashSet<Key>,
@@ -233,6 +234,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 impl Sidebar {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let mut s = Sidebar {
+            motion: Default::default(),
             shared,
             data: TreeData::default(),
             expanded: HashSet::new(),
@@ -1454,7 +1456,8 @@ impl Render for Sidebar {
                             .track_scroll(&self.scroll)
                             .size_full(),
                     )
-                    .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
+                    .child(crate::smoothscroll::layer(&self.motion, &self.scroll))
+                .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
             )
     }
 }

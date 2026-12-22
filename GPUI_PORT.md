@@ -112,7 +112,8 @@ Phase 2: settings dialog and all panes.
 - [ ] Long jobs show "not yet ported": model downloads, face and character
       scans, regroup, PTR refresh and move, Immich connection test, Scan
       Thumbnails Now, Remove Empty Albums. Port them with their phases.
-- [ ] Smooth-scroll keys (`scroll.*`) are saved, but GPUI has no smooth scroll.
+- [x] Smooth scroll (`smoothscroll.rs`): grid, sidebar, New Files, People,
+      Characters. Mouse wheel only (line deltas). Untested.
 Phase 3: editor, export, viewer extras, slideshow.
 - [x] Slideshow (viewer, toolbar), export (grid menu, editor)
 - [x] Edit tab in properties, crop overlay, view original. Untested.
