@@ -116,6 +116,10 @@ impl Key {
             Key::VAlbum(i) => Some(DragKey::VAlbum(*i)),
             Key::NfDir(p) => Some(DragKey::NfDir(p.clone())),
             Key::NfParent(p) => Some(DragKey::NfParent(p.clone())),
+            Key::Person(i) => Some(DragKey::Owner(false, *i)),
+            Key::Character(i) => Some(DragKey::Owner(true, *i)),
+            Key::PersonGroup(i) => Some(DragKey::FaceGroup(false, *i)),
+            Key::CharGroup(i) => Some(DragKey::FaceGroup(true, *i)),
             _ => None,
         }
     }
@@ -197,6 +201,9 @@ pub enum SidebarEvent {
     EnrichFolder(i64),
     /// Make all thumbnails of a folder again.
     RescanFolder(i64),
+    /// Persons, characters, or their groups changed. The root reloads the
+    /// People and Characters views.
+    FacesChanged,
 }
 
 /// Where a drop lands.
@@ -206,6 +213,10 @@ enum Target {
     AlbumsRoot,
     VAlbum(i64),
     VRoot,
+    /// A person group (false) or a character group (true).
+    FaceGroup(bool, i64),
+    /// The People (false) or Characters (true) header.
+    FaceRoot(bool),
 }
 
 pub struct Sidebar {
@@ -776,6 +787,189 @@ impl Sidebar {
         }));
     }
 
+    /// A change to persons, characters, or their groups.
+    fn faces_changed(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        cx.emit(SidebarEvent::LibraryChanged);
+        cx.emit(SidebarEvent::FacesChanged);
+    }
+
+    fn face_groups(&self, style: bool) -> (&Vec<GroupInfo>, &HashMap<i64, Vec<i64>>, &HashMap<i64, Vec<i64>>) {
+        let d = &self.data;
+        if style {
+            (&d.char_groups, &d.char_group_kids, &d.char_group_members)
+        } else {
+            (&d.person_groups, &d.person_group_kids, &d.person_group_members)
+        }
+    }
+
+    fn face_group_name(&self, style: bool, id: i64) -> String {
+        self.face_groups(style).0.iter().find(|g| g.id == id).map(|g| g.name.clone()).unwrap_or_default()
+    }
+
+    fn owner_name(&self, style: bool, id: i64) -> String {
+        if style {
+            self.data.characters.iter().find(|(c, _)| c.id == id).map(|(c, _)| c.name.clone())
+        } else {
+            self.data.persons.iter().find(|(p, _)| p.id == id).map(|(p, _)| p.name.clone())
+        }
+        .unwrap_or_default()
+    }
+
+    /// All groups as (id, indented name), in tree order.
+    fn group_paths(&self, style: bool) -> Vec<(i64, String)> {
+        fn walk(s: &Sidebar, style: bool, parent: i64, depth: usize, out: &mut Vec<(i64, String)>) {
+            if depth > 64 {
+                return;
+            }
+            let (groups, kids, _) = s.face_groups(style);
+            for &g in kids.get(&parent).into_iter().flatten() {
+                let name = groups.iter().find(|x| x.id == g).map(|x| x.name.clone()).unwrap_or_default();
+                out.push((g, format!("{}{name}", "    ".repeat(depth))));
+                walk(s, style, g, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, style, 0, 0, &mut out);
+        out
+    }
+
+    /// The groups that hold a person or a character directly.
+    fn groups_of(&self, style: bool, owner: i64) -> Vec<(i64, String)> {
+        let (groups, _, members) = self.face_groups(style);
+        let mut out: Vec<(i64, String)> = members
+            .iter()
+            .filter(|(_, m)| m.contains(&owner))
+            .map(|(g, _)| (*g, groups.iter().find(|x| x.id == *g).map(|x| x.name.clone()).unwrap_or_default()))
+            .collect();
+        out.sort_by_key(|(_, n)| n.to_lowercase());
+        out
+    }
+
+    fn prompt_create_face_group(&mut self, style: bool, parent: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let title = if parent == 0 { "New Group" } else { "New Sub-Group" };
+        input_dialog(window, cx, title, "Create", String::new(), Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let lib = &s.shared.lib;
+                let r = if style { lib.create_character_group(&name, parent) } else { lib.create_person_group(&name, parent) };
+                if let Err(e) = r {
+                    log::warn!("sidebar: create group failed: {e}");
+                }
+                s.expand(Key::Header(if style { "Characters" } else { "People" }));
+                if parent != 0 {
+                    s.expand(if style { Key::CharGroup(parent) } else { Key::PersonGroup(parent) });
+                }
+                s.faces_changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_rename_face_group(&mut self, style: bool, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let name = self.face_group_name(style, id);
+        input_dialog(window, cx, "Rename Group", "Rename", name, Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let lib = &s.shared.lib;
+                let _ = if style { lib.rename_character_group(id, &name) } else { lib.rename_person_group(id, &name) };
+                s.faces_changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_delete_face_group(&mut self, style: bool, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let who = if style { "Characters" } else { "People" };
+        let text = format!(
+            "Delete group \"{}\"? {who} in it are not deleted. Sub-groups are also deleted.",
+            self.face_group_name(style, id)
+        );
+        confirm_dialog(window, cx, "Delete Group", text, "Delete", Rc::new(move |_, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let lib = &s.shared.lib;
+                let _ = if style { lib.delete_character_group(id) } else { lib.delete_person_group(id) };
+                s.faces_changed(cx);
+            });
+        }));
+    }
+
+    fn prompt_rename_owner(&mut self, style: bool, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let title = if style { "Rename Character" } else { "Rename Person" };
+        let name = self.owner_name(style, id);
+        input_dialog(window, cx, title, "Rename", name, Rc::new(move |name, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let lib = &s.shared.lib;
+                let _ = if style { lib.rename_character(id, &name) } else { lib.rename_person(id, &name) };
+                s.faces_changed(cx);
+            });
+        }));
+    }
+
+    /// Delete a person or a character. With `ban`, the faces also record a
+    /// rejection, so a regroup never gives them the same name again.
+    fn prompt_delete_owner(&mut self, style: bool, id: i64, ban: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sb = cx.entity().downgrade();
+        let noun = if style { "character" } else { "person" };
+        let name = self.owner_name(style, id);
+        let text = if ban {
+            format!("Delete {noun} \"{name}\" and ban its faces from it? The faces stay but lose the name. Photos on disk are not affected.")
+        } else {
+            format!("Delete {noun} \"{name}\"? The faces stay but lose the name. Photos on disk are not affected.")
+        };
+        let title = match (style, ban) {
+            (false, false) => "Delete Person",
+            (false, true) => "Delete and Ban Person",
+            (true, false) => "Delete Character",
+            (true, true) => "Delete and Ban Character",
+        };
+        confirm_dialog(window, cx, title, text, "Delete", Rc::new(move |_, cx| {
+            let _ = sb.update(cx, |s, cx| {
+                let lib = &s.shared.lib;
+                let r = match (style, ban) {
+                    (false, false) => lib.delete_person(id),
+                    (false, true) => lib.delete_person_and_ban(id),
+                    (true, false) => lib.delete_character(id),
+                    (true, true) => lib.delete_character_and_ban(id),
+                };
+                if let Err(e) = r {
+                    log::warn!("sidebar: delete failed: {e}");
+                }
+                s.faces_changed(cx);
+            });
+        }));
+    }
+
+    fn add_owner_to_group(&mut self, style: bool, owner: i64, group: i64, cx: &mut Context<Self>) {
+        log::debug!("sidebar: add owner {owner} to group {group}, style = {style}");
+        let lib = &self.shared.lib;
+        let _ = if style { lib.add_character_to_group(owner, group) } else { lib.add_person_to_group(owner, group) };
+        self.expand(if style { Key::CharGroup(group) } else { Key::PersonGroup(group) });
+        self.faces_changed(cx);
+    }
+
+    fn remove_owner_from_group(&mut self, style: bool, owner: i64, group: i64, cx: &mut Context<Self>) {
+        let lib = &self.shared.lib;
+        let _ = if style { lib.remove_character_from_group(owner, group) } else { lib.remove_person_from_group(owner, group) };
+        self.faces_changed(cx);
+    }
+
+    /// Move a group under `target`. Zero means the top level.
+    fn reparent_face_group(&mut self, style: bool, src: i64, target: i64, cx: &mut Context<Self>) {
+        if src == target {
+            return;
+        }
+        let lib = &self.shared.lib;
+        let r = if style { lib.set_character_group_parent(src, target) } else { lib.set_person_group_parent(src, target) };
+        if let Err(e) = r {
+            log::warn!("sidebar: move group failed: {e}");
+        }
+        if target != 0 {
+            self.expand(if style { Key::CharGroup(target) } else { Key::PersonGroup(target) });
+        }
+        self.faces_changed(cx);
+    }
+
     fn prompt_rename_valbum(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let sb = cx.entity().downgrade();
         let name = self.valbum_name(id);
@@ -911,6 +1105,9 @@ impl Sidebar {
                 let _ = self.shared.lib.set_virtual_album_parent(s, 0);
                 self.changed(cx);
             }
+            (Target::FaceGroup(ts, g), DragKey::Owner(s, id)) if ts == s => self.add_owner_to_group(s, id, g, cx),
+            (Target::FaceGroup(ts, g), DragKey::FaceGroup(s, src)) if ts == s => self.reparent_face_group(s, src, g, cx),
+            (Target::FaceRoot(ts), DragKey::FaceGroup(s, src)) if ts == s => self.reparent_face_group(s, src, 0, cx),
             _ => {}
         }
     }
@@ -1008,8 +1205,54 @@ impl Sidebar {
             Key::Header("Albums") | Key::Header("New folders") => {
                 menu = menu.item(mi(&sb, "New Album…", |s, w, cx| s.prompt_create_album(0, w, cx)));
             }
-            Key::Header("People") | Key::Header("Characters") | Key::Header("Ignored") => {}
-            Key::Person(_) | Key::PersonGroup(_) | Key::Character(_) | Key::CharGroup(_) => {}
+            Key::Header("People") | Key::Header("Characters") => {
+                let style = key == Key::Header("Characters");
+                menu = menu.item(mi(&sb, "New Group…", move |s, w, cx| s.prompt_create_face_group(style, 0, w, cx)));
+            }
+            Key::Header("Ignored") => {}
+            Key::PersonGroup(id) | Key::CharGroup(id) => {
+                let style = matches!(key, Key::CharGroup(_));
+                menu = menu
+                    .item(mi(&sb, "New Sub-Group…", move |s, w, cx| s.prompt_create_face_group(style, id, w, cx)))
+                    .item(mi(&sb, "Rename Group…", move |s, w, cx| s.prompt_rename_face_group(style, id, w, cx)))
+                    .item(mi(&sb, "Delete Group", move |s, w, cx| s.prompt_delete_face_group(style, id, w, cx)));
+            }
+            Key::Person(id) | Key::Character(id) => {
+                let style = matches!(key, Key::Character(_));
+                let noun = if style { "Character" } else { "Person" };
+                menu = menu
+                    .item(mi(&sb, format!("Rename {noun}…"), move |s, w, cx| s.prompt_rename_owner(style, id, w, cx)))
+                    .item(mi(&sb, format!("Delete {noun}"), move |s, w, cx| s.prompt_delete_owner(style, id, false, w, cx)))
+                    .item(mi(&sb, format!("Delete and Ban {noun}"), move |s, w, cx| {
+                        s.prompt_delete_owner(style, id, true, w, cx)
+                    }));
+                let (all, member) = {
+                    let s = this.read(cx);
+                    (s.group_paths(style), s.groups_of(style, id))
+                };
+                if !all.is_empty() {
+                    let sb2 = sb.clone();
+                    menu = menu.submenu("Add to Group", window, cx, move |mut sub, _, _| {
+                        for (gid, name) in &all {
+                            let gid = *gid;
+                            sub = sub.item(mi(&sb2, name.clone(), move |s, _, cx| s.add_owner_to_group(style, id, gid, cx)));
+                        }
+                        sub
+                    });
+                }
+                if !member.is_empty() {
+                    let sb2 = sb.clone();
+                    menu = menu.submenu("Remove from Group", window, cx, move |mut sub, _, _| {
+                        for (gid, name) in &member {
+                            let gid = *gid;
+                            sub = sub.item(mi(&sb2, name.clone(), move |s, _, cx| {
+                                s.remove_owner_from_group(style, id, gid, cx)
+                            }));
+                        }
+                        sub
+                    });
+                }
+            }
             Key::IgnoredFaces | Key::IgnoredChars => {}
             Key::Header(_) => {
                 menu = menu.item(mi(&sb, "New Virtual Album…", |s, w, cx| s.prompt_create_valbum(0, w, cx)));
@@ -1111,6 +1354,10 @@ impl Sidebar {
                     Key::Header("Albums") => Some(Target::AlbumsRoot),
                     Key::VAlbum(i) => Some(Target::VAlbum(*i)),
                     Key::Header("Virtual Albums") => Some(Target::VRoot),
+                    Key::PersonGroup(i) => Some(Target::FaceGroup(false, *i)),
+                    Key::CharGroup(i) => Some(Target::FaceGroup(true, *i)),
+                    Key::Header("People") => Some(Target::FaceRoot(false)),
+                    Key::Header("Characters") => Some(Target::FaceRoot(true)),
                     _ => None,
                 };
                 let is_valbum = matches!(target, Some(Target::VAlbum(_)));

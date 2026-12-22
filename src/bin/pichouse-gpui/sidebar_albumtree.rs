@@ -14,6 +14,10 @@ pub enum DragKey {
     NfParent(String),
     Album(i64),
     VAlbum(i64),
+    /// A person (false) or a character (true).
+    Owner(bool, i64),
+    /// A person group (false) or a character group (true).
+    FaceGroup(bool, i64),
 }
 
 /// The drag payload of a sidebar row.

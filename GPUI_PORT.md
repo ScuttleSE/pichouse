@@ -126,7 +126,8 @@ Phase 4: faces and characters.
       `faceboxes.rs`). Untested.
 - [x] Scans, model downloads, regroup (part 3, `facescan.rs`,
       `stylefacescan.rs`). Untested. No auto scan after enrichment yet.
-- [ ] Sidebar menus and drag for person and character groups
+- [x] Sidebar menus and drag for person and character groups. Untested.
+      "Add selected here" waits for sidebar multi-select.
 - [ ] Alt-hover preview on face tiles
 - [ ] Face crops load for all tiles in an open section, not only visible ones
 Phase 5: AI tagging, tag manager, duplicate finder, Immich, PTR, watcher,

@@ -166,6 +166,10 @@ impl Root {
                     }
                     cx.notify();
                 }
+                SidebarEvent::FacesChanged => {
+                    this.faces.update(cx, |v, cx| v.reload(cx));
+                    this.chars.update(cx, |v, cx| v.reload(cx));
+                }
                 SidebarEvent::LibraryChanged => {
                     this.grid.update(cx, |g, cx| g.reload(cx));
                 }
