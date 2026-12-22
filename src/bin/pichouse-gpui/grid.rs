@@ -166,7 +166,11 @@ impl Grid {
         });
         cx.spawn(async move |this, cx| {
             let (photos, edits, tag_state, focus, ms) = work.await;
-            log::debug!("grid: query done, {} photos in {ms} ms", photos.len());
+            log::debug!(
+                "grid: query done, {} photos, {} with a focus face, in {ms} ms",
+                photos.len(),
+                focus.len()
+            );
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     log::debug!("grid: stale result dropped");
