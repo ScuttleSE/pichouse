@@ -2,7 +2,7 @@
 
 ## Current task: local video support, 22 December 2026
 
-**Next: [#30 — Support videos in albums, tags and search](https://git.hemmalab.se/scuttle/pichouse/issues/30).**
+**Next: Verify [#30](https://git.hemmalab.se/scuttle/pichouse/issues/30) on the test machine. Check scrolling for #22.**
 This is the last implementation task in [Video milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41).
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files on a NAS.
 The user selected Alhazen. Do not repeat the engine evaluation.
@@ -17,14 +17,26 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 | #18 | `f779f2f` | The user confirmed MP4 and MKV discovery. |
 | #22 | `bc050c1`, `dac8e8a` | The user confirmed thumbnails after the fix for repeated cancellations in a stationary grid. |
 | #25 | `4534d79` | The user confirmed that the build with badges and media filters works. |
-| #30 | None | The next agent must verify mixed operations and correct any failures. |
+| #30 | See `git log --grep='#30'` | Local tests passed. The GUI test remains open. |
 
 All four Gitea issues remain open. The comments record progress and user results. Update the relevant issues as work progresses.
 The user did not report separate scrolling measurements. The build machine has no display. The user tests on Sway and Wayland.
-The last local binary is `target/pichouse-video-25-linux-amd64` (0.3.42). CI subsequently set `main` to 0.3.43 in `6a5ac39`.
-The latest standard release suite passed 178 tests and skipped nine. The two video database tests also passed with local clips.
+The last local binary is `target/pichouse-video-30-linux-amd64` (0.3.43). Preserve it for the user.
+The standard release suite passed 182 tests and skipped nine. Both video database tests passed with local clips.
+The thumbnail worker returned no frame for the rotated MPEG-4 Part 2 test clip. The H.264 version passed all three worker tests.
+Both clips had the same dimensions, rotation and duration. Use H.264 for the cache test. Record the other result under #22.
 
-### Scope of #30
+### Milestone 2 review
+
+- #18: The migration, discovery and metadata tests passed. The user confirmed discovery.
+- #22: The user confirmed thumbnails. Check scrolling with NAS files. The build machine has no display.
+- #25: The filter and badge tests passed. The user confirmed the build.
+- #30: Tests cover mixed albums, manual tags, search, pins, exclusions, date rules and photo-only queries.
+  A video without a capture date uses its file modification date for virtual album rules. A video without either date matches neither limit.
+  The AI command uses the first selected photo in view order. The tag dialog sends only photos with hashes to PTR.
+  Check mixed selections in the grid and New Files. Check video-only selections and photo editing. Do not start milestone 3.
+
+### Original scope of #30
 
 1. Check normal and squashed albums, manual tags, file name search and exact `tag:` search with mixed media.
    Start with `src/db/albums.rs`, `src/db/tags.rs`, `src/ui/grid.rs`, `src/ui/newfiles.rs` and `src/ui/properties.rs`.
@@ -48,8 +60,8 @@ Use these commands from the repository if the temporary installation still exist
 export PATH="/tmp/opencode/pichouse-tools/usr/bin:$PATH"
 cargo test --release --locked --offline
 cargo build --release --locked --offline --bin pichouse
-install -m 755 target/release/pichouse target/pichouse-video-30-linux-amd64
-target/pichouse-video-30-linux-amd64 --help
+install -m 755 target/release/pichouse target/pichouse-video-30b-linux-amd64
+target/pichouse-video-30b-linux-amd64 --help
 rm -rf target/debug/incremental
 ```
 

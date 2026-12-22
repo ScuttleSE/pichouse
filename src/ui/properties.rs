@@ -23,9 +23,31 @@ pub enum PropertiesEvent {
     TagsChanged,
 }
 
+fn first_image(photos: &[Photo]) -> Option<usize> {
+    photos.iter().position(|p| !p.is_video)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_image, Photo};
+
+    #[test]
+    fn selected_image_skips_videos_in_view_order() {
+        let items = [
+            Photo { id: 1, is_video: true, ..Default::default() },
+            Photo { id: 2, ..Default::default() },
+            Photo { id: 3, ..Default::default() },
+        ];
+        assert!(first_image(&items[..1]).is_none());
+        assert_eq!(first_image(&items), Some(1));
+        assert_eq!(first_image(&items[1..]), Some(0));
+    }
+}
+
 pub struct Properties {
     shared: Arc<Shared>,
     photos: Vec<Photo>,
+    image_index: Option<usize>,
     tags: Vec<GroupTag>,
     tab: Tab,
     input: Entity<TagEntry>,
@@ -48,6 +70,7 @@ impl Properties {
             editor,
             shared,
             photos: Vec::new(),
+            image_index: None,
             tags: Vec::new(),
             tab: Tab::Info,
             input,
@@ -58,7 +81,17 @@ impl Properties {
     pub fn set_photos(&mut self, photos: Vec<Photo>, window: &mut Window, cx: &mut Context<Self>) {
         let one = (photos.len() == 1 && photos[0].id != 0).then(|| photos[0].clone());
         self.editor.update(cx, |e, cx| e.set_photo(one, window, cx));
+        self.image_index = first_image(&photos);
         self.photos = photos;
+        self.reload_tags();
+        cx.notify();
+    }
+
+    pub fn selected_image(&self) -> Option<&Photo> {
+        self.image_index.map(|i| &self.photos[i])
+    }
+
+    pub fn refresh_tags(&mut self, cx: &mut Context<Self>) {
         self.reload_tags();
         cx.notify();
     }
@@ -113,7 +146,7 @@ impl Properties {
     }
 
     fn tab_button(&self, label: &'static str, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.tab == tab;
+        let active = self.active_tab() == tab;
         div()
             .id(label)
             .flex_1()
@@ -129,6 +162,18 @@ impl Properties {
                 cx.notify();
             }))
             .child(label)
+    }
+
+    fn video_only(&self) -> bool {
+        !self.photos.is_empty() && self.image_index.is_none()
+    }
+
+    fn active_tab(&self) -> Tab {
+        if self.tab == Tab::Edit && self.video_only() {
+            Tab::Info
+        } else {
+            self.tab
+        }
     }
 
     fn info_view(&self) -> Div {
@@ -165,7 +210,8 @@ impl Properties {
                     (Some(a), Some(b)) => format!("{} to {}", format_unix(*a), format_unix(*b)),
                     _ => "—".to_string(),
                 };
-                col.child(field("Selection", format!("{n} photos")))
+                let unit = if photos.iter().any(|p| p.is_video) { "files" } else { "photos" };
+                col.child(field("Selection", format!("{n} {unit}")))
                     .child(field("Total Size", human_size(total)))
                     .child(field("Date Range", range))
             }
@@ -232,7 +278,8 @@ impl Properties {
 
 impl Render for Properties {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.tab {
+        let video_only = self.video_only();
+        let body = match self.active_tab() {
             Tab::Info => self.info_view(),
             Tab::Tags => self.tags_view(cx),
             Tab::Edit => div().flex_1().min_h_0().child(self.editor.clone()),
@@ -249,7 +296,7 @@ impl Render for Properties {
                     .flex_row()
                     .child(self.tab_button("Pic Info", Tab::Info, cx))
                     .child(self.tab_button("Tags", Tab::Tags, cx))
-                    .child(self.tab_button("Edit", Tab::Edit, cx)),
+                    .when(!video_only, |d| d.child(self.tab_button("Edit", Tab::Edit, cx))),
             )
             .child(body)
     }

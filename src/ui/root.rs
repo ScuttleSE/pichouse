@@ -125,9 +125,9 @@ impl Root {
                     this.faces.update(cx, |v, cx| v.set_new_counts(c, cx));
                 }
             }),
-            cx.subscribe_in(&ai, window, |this, _, ev: &AiTagEvent, window, cx| match ev {
+            cx.subscribe(&ai, |this, _, ev: &AiTagEvent, cx| match ev {
                 AiTagEvent::Status(m) => this.set_message(m.clone(), cx),
-                AiTagEvent::Refresh | AiTagEvent::Done => this.tags_changed(window, cx),
+                AiTagEvent::Refresh | AiTagEvent::Done => this.tags_changed(cx),
             }),
             cx.subscribe(&immich, |this, im, ev: &ImmichEvent, cx| match ev {
                 ImmichEvent::Status(m) => this.set_message(m.clone(), cx),
@@ -315,7 +315,7 @@ impl Root {
                     cx.notify();
                 }
                 GridEvent::Changed => {
-                    if this.show_newfiles { return; }
+                    if this.show_newfiles || this.viewer_open { return; }
                     let sel = this.grid.read(cx).selected_photos();
                     this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
                     cx.notify();
@@ -384,7 +384,7 @@ impl Root {
                     cx.notify();
                 }
                 NewFilesEvent::SelectionChanged(sel) => {
-                    if !this.show_newfiles { return; }
+                    if !this.show_newfiles || this.viewer_open { return; }
                     let sel = sel.clone();
                     this.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
                     cx.notify();
@@ -791,10 +791,9 @@ impl Root {
 
     /// Tags changed outside the grid. Reload the tag icons and the
     /// properties panel.
-    fn tags_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn tags_changed(&mut self, cx: &mut Context<Self>) {
         self.grid.update(cx, |g, cx| g.refresh_tag_state(cx));
-        let sel = self.grid.read(cx).selected_photos();
-        self.props.update(cx, |p, cx| p.set_photos(sel, window, cx));
+        self.props.update(cx, |p, cx| p.refresh_tags(cx));
     }
 
     /// The Tools menu of the toolbar.
@@ -802,33 +801,42 @@ impl Root {
         use gpui_kit::component::button::Button;
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
         let me = cx.entity().downgrade();
-        Button::new("tools").label("Tools").dropdown_menu(move |menu, _, _| {
+        Button::new("tools").label("Tools").dropdown_menu(move |menu, _, cx| {
+            let Some(root) = me.upgrade() else { return menu };
+            let root = root.read(cx);
+            let can_tag = !root.show_dedup && root.face_view.is_none()
+                && root.props.read(cx).selected_image().is_some();
             let item = |label: &'static str, f: fn(&mut Root, &mut Window, &mut Context<Root>)| {
                 let me = me.clone();
                 PopupMenuItem::new(label).on_click(move |_, window, cx| {
                     let _ = me.update(cx, |r, cx| f(r, window, cx));
                 })
             };
-            menu.item(item("AI tag current folder", |r, _, cx| {
+            let menu = menu.item(item("AI tag current folder", |r, _, cx| {
+                if r.show_newfiles {
+                    r.set_message("Open a folder first.".into(), cx);
+                    return;
+                }
                 match r.grid.read(cx).source.clone() {
                     Some(Source::Folder(fid)) => r.ai.update(cx, |a, cx| a.tag_folder(fid, cx)),
                     _ => r.set_message("Open a folder first.".into(), cx),
                 }
             }))
-            .item(item("AI tag library", |r, _, cx| r.ai.update(cx, |a, cx| a.tag_library(cx))))
-            .item(item("AI tag selected photo", |r, _, cx| {
-                match r.grid.read(cx).selected_photos().into_iter().next() {
-                    Some(p) => r.ai.update(cx, |a, cx| a.tag_photo(p, cx)),
-                    None => r.set_message("Select a photo first.".into(), cx),
-                }
-            }))
-            .separator()
+            .item(item("AI tag library", |r, _, cx| r.ai.update(cx, |a, cx| a.tag_library(cx))));
+            let menu = if can_tag {
+                menu.item(item("AI tag selected photo", |r, _, cx| {
+                    if let Some(p) = r.props.read(cx).selected_image().cloned() {
+                        r.ai.update(cx, |a, cx| a.tag_photo(p, cx));
+                    }
+                }))
+            } else { menu };
+            menu.separator()
             .item(item("Tag Manager…", |r, window, cx| {
                 let me = cx.entity().downgrade();
                 crate::tagmanager::open_tag_manager(
                     r.shared.clone(),
-                    move |window, cx| {
-                        let _ = me.update(cx, |r, cx| r.tags_changed(window, cx));
+                    move |_, cx| {
+                        let _ = me.update(cx, |r, cx| r.tags_changed(cx));
                     },
                     window,
                     cx,

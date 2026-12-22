@@ -398,6 +398,14 @@ Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New 
 The filter keeps the current album and search text. Search accepts file names and tags. Use `tag:name` for an exact tag.
 The filter starts at **All** when Pichouse starts.
 
+Albums and virtual albums can contain photos and videos. Manual tags apply to all selected files.
+Virtual album rules use the file modification date if a video has no capture date.
+If both dates are unknown, the video does not match a date rule.
+
+Rotate and Export process only the photos in a mixed selection.
+**AI tag selected photo** uses the first selected photo in the view. It skips videos.
+The editor, face scanners and duplicate finder also skip videos.
+
 A play icon identifies videos. The duration shows minutes and seconds, with hours for longer videos.
 An unknown duration shows `–:––`. A positive duration shorter than one second shows `0:01`.
 

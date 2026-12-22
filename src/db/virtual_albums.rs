@@ -408,15 +408,19 @@ fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -
              WHERE t.name = ? COLLATE NOCASE)"
                 .to_string()
         }
-        RuleField::DateFrom => {
+        RuleField::DateFrom | RuleField::DateTo => {
             let ts: i64 = rule.value.parse().unwrap_or(0);
             params.push(Box::new(ts));
-            "taken_at >= ?".to_string()
-        }
-        RuleField::DateTo => {
-            let ts: i64 = rule.value.parse().unwrap_or(0);
-            params.push(Box::new(ts));
-            "taken_at <= ?".to_string()
+            let op = if matches!(rule.field, RuleField::DateFrom) {
+                ">="
+            } else {
+                "<="
+            };
+            // Use the file date only for videos without a capture date.
+            format!(
+                "(CASE WHEN media_type = 1 AND taken_at = 0 THEN NULLIF(mod_time, 0) \
+                     ELSE taken_at END) {op} ?"
+            )
         }
         RuleField::Filename => {
             params.push(Box::new(format!("%{}%", rule.value)));
@@ -579,6 +583,150 @@ mod tests {
         // Deleting the parent cascades the sub-album.
         lib.delete_virtual_album(a).unwrap();
         assert!(lib.virtual_albums().unwrap().is_empty());
+        cleanup(p);
+    }
+
+    #[test]
+    fn mixed_library_operations() {
+        let (lib, p) = temp_lib();
+        let fid = lib
+            .upsert_folder(&Folder {
+                path: "/tmp/vroot".into(),
+                name: "vroot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let insert = |name: &str, is_video, taken_at, mod_time| {
+            lib.upsert_photo(&Photo {
+                folder_id: fid,
+                path: format!("/tmp/vroot/{name}"),
+                filename: name.into(),
+                is_video,
+                taken_at,
+                mod_time,
+                scan_state: crate::model::PhotoScanState::Done,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let video = insert("Lake.MKV", true, 0, 200);
+        let photo = insert("Lake.jpg", false, 100, 200);
+        let both = [video, photo];
+        let parent = lib.create_album("Trips", 0).unwrap();
+        let child = lib.create_album("Lake", parent).unwrap();
+        lib.add_folder_to_album(fid, child).unwrap();
+        for items in [
+            lib.photos_in_album(child).unwrap(),
+            lib.photos_in_album_tree(parent).unwrap(),
+        ] {
+            assert_eq!(items.iter().map(|x| x.id).collect::<Vec<_>>(), both);
+            assert!(items[0].is_video && !items[1].is_video);
+        }
+        assert_eq!(lib.photos_needing_tags(fid, false).unwrap(), [photo]);
+        assert_eq!(lib.photos_needing_tags(0, true).unwrap(), [photo]);
+        assert_eq!(lib.photos_needing_face_scan(10).unwrap(), [photo]);
+        assert_eq!(lib.photos_needing_style_face_scan(10).unwrap(), [photo]);
+        assert_eq!(
+            lib.photos_needing_face_scan_in(&[fid], 10).unwrap(),
+            [photo]
+        );
+        assert_eq!(
+            lib.photos_needing_style_face_scan_in(&[fid], 10).unwrap(),
+            [photo]
+        );
+        assert_eq!(
+            lib.photos_in_folders(&[fid])
+                .unwrap()
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            [photo]
+        );
+
+        lib.add_tags_to_photos(&both, &["summer".into()]).unwrap();
+        assert_eq!(lib.tags_for_photos(&both).unwrap()[0].count, 2);
+        assert_eq!(lib.photo_ids_with_tag("SUMMER").unwrap(), both.into());
+        assert_eq!(lib.search_photo_ids_by_tag("summ").unwrap(), both.into());
+        let album = lib.create_virtual_album("Summer", 0).unwrap();
+        let members = || {
+            lib.photos_in_virtual_album(album)
+                .unwrap()
+                .into_iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>()
+        };
+        lib.add_photos_to_virtual_album(album, &both).unwrap();
+        assert_eq!(members(), both);
+        lib.remove_photos_from_virtual_album(album, &both).unwrap();
+        assert!(members().is_empty());
+        lib.set_virtual_album_rules(
+            album,
+            RuleMatch::And,
+            &[
+                rule(RuleField::Tag, RuleOp::Has, "summer"),
+                rule(RuleField::Path, RuleOp::Contains, "vroot"),
+                rule(RuleField::Filename, RuleOp::Contains, "lake"),
+                rule(RuleField::Folder, RuleOp::Eq, &fid.to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(members(), both);
+        lib.remove_photos_from_virtual_album(album, &[video])
+            .unwrap();
+        assert_eq!(members(), [photo]);
+        lib.add_photos_to_virtual_album(album, &[video]).unwrap();
+        lib.remove_tag_from_photos(&both, "summer").unwrap();
+        assert_eq!(members(), [video]);
+        assert!(lib.photo_ids_with_tag("summer").unwrap().is_empty());
+        assert!(lib.search_photo_ids_by_tag("summ").unwrap().is_empty());
+        drop(lib);
+        cleanup(p);
+    }
+
+    #[test]
+    fn video_date_rules_use_file_date_only_without_capture_date() {
+        let (lib, p) = temp_lib();
+        let fid = lib
+            .upsert_folder(&Folder {
+                path: "/tmp/vroot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let insert = |name: &str, taken_at, mod_time| {
+            lib.upsert_photo(&Photo {
+                folder_id: fid,
+                path: format!("/tmp/vroot/{name}"),
+                filename: name.into(),
+                is_video: true,
+                taken_at,
+                mod_time,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let file = insert("a.mp4", 0, 200);
+        let capture = insert("b.mkv", 100, 300);
+        insert("unknown.mp4", 0, 0);
+        let photo = mk_photo(&lib, fid, "photo.jpg", 0);
+        let album = lib.create_virtual_album("Date", 0).unwrap();
+        let matches = |r| {
+            lib.set_virtual_album_rules(album, RuleMatch::And, &[r])
+                .unwrap();
+            lib.photos_in_virtual_album(album)
+                .unwrap()
+                .into_iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            matches(rule(RuleField::DateFrom, RuleOp::Gte, "200")),
+            [file]
+        );
+        assert_eq!(
+            matches(rule(RuleField::DateTo, RuleOp::Lte, "100")),
+            [photo, capture]
+        );
+        drop(lib);
         cleanup(p);
     }
 

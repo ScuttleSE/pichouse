@@ -259,6 +259,9 @@ virtual albums when these tables are empty.
                          Only its Alhazen adapter imports alhazen_core. It owns VA-API and FFmpeg selection.
     src/db/video_thumbs.rs  One video-thumbs.db per profile. Use the library ID, size and modification time.
     src/ui/video_thumbs.rs  One worker serves the grid and New Files. Keep videos outside the photo queue.
+    src/db/virtual_albums.rs  Use the file modification date when a video has no capture date.
+                              Keep the date rules for photos unchanged.
+    src/ui/properties.rs    Keep the full selection for manual tags. Use selected_image for the single-photo AI command.
     src/ui/grid.rs          PosterViewport submits video requests. Do not submit them in render_rows.
                             Grid and New Files use the same media filter and tag search results.
     alhazen-test/        Standalone playback client. Build it with NASM and ALSA development files.

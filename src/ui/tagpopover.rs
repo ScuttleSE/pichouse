@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::db::tags::GroupTag;
 use pichouse::db::Library;
+use pichouse::model::Photo;
 
 use crate::tagentry::{TagEntry, TagEntryEvent};
 
@@ -20,10 +21,50 @@ pub enum TagPopoverEvent {
     Changed,
 }
 
+pub struct Targets {
+    ids: Vec<i64>,
+    ptr_ids: Vec<i64>,
+}
+
+impl Targets {
+    pub fn new<'a>(items: impl IntoIterator<Item = &'a Photo>) -> Self {
+        let mut ids = Vec::new();
+        let mut ptr_ids = Vec::new();
+        for p in items {
+            ids.push(p.id);
+            if !p.is_video && !p.hash.is_empty() {
+                ptr_ids.push(p.id);
+            }
+        }
+        Self { ids, ptr_ids }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Photo, Targets};
+
+    #[test]
+    fn manual_tags_include_files_without_image_hashes() {
+        let items = [
+            Photo { id: 1, is_video: true, ..Default::default() },
+            Photo { id: 2, hash: "abc".into(), ..Default::default() },
+            Photo { id: 3, ..Default::default() },
+        ];
+        let targets = Targets::new(&items);
+        assert_eq!(targets.ids, [1, 2, 3]);
+        assert_eq!(targets.ptr_ids, [2]);
+        assert!(Targets::new(&items[..1]).ptr_ids.is_empty());
+        assert_eq!(Targets::new(&items[1..2]).ptr_ids, [2]);
+    }
+}
+
 pub struct TagPopover {
     lib: Arc<Library>,
     ids: Vec<i64>,
+    ptr_ids: Vec<i64>,
     tags: Vec<GroupTag>,
+    revision: u64,
     entry: Entity<TagEntry>,
     /// PTR tag name to the target photos with it. None when the PTR is off.
     ptr: Option<Vec<(String, Vec<i64>)>>,
@@ -33,7 +74,7 @@ pub struct TagPopover {
 impl EventEmitter<TagPopoverEvent> for TagPopover {}
 
 impl TagPopover {
-    pub fn new(lib: Arc<Library>, ids: Vec<i64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(lib: Arc<Library>, targets: Targets, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let entry = cx.new(|cx| TagEntry::new(lib.clone(), "Add a tag…", window, cx));
         let sub = cx.subscribe(&entry, |this, _, ev: &TagEntryEvent, cx| {
             let TagEntryEvent::Submit(names) = ev;
@@ -42,28 +83,43 @@ impl TagPopover {
             }
             this.changed(cx);
         });
-        let mut me = TagPopover { lib, ids, tags: Vec::new(), entry, ptr: None, _sub: sub };
-        me.reload();
+        let Targets { ids, ptr_ids } = targets;
+        let mut me = TagPopover { lib, ids, ptr_ids, tags: Vec::new(), revision: 0, entry, ptr: None, _sub: sub };
+        me.reload(cx);
         me
     }
 
-    fn reload(&mut self) {
+    fn reload(&mut self, cx: &mut Context<Self>) {
         self.tags = self.lib.tags_for_photos(&self.ids).unwrap_or_default();
-        self.ptr = crate::ptrjobs::lookup(&self.lib, &self.ids).map(|map| {
+        if self.ptr_ids.is_empty() { return; }
+        self.ptr = None;
+        self.revision += 1;
+        let revision = self.revision;
+        let lib = self.lib.clone();
+        let ids = self.ptr_ids.clone();
+        let work = cx.background_executor().spawn(async move {
+            let map = crate::ptrjobs::lookup(&lib, &ids)?;
             let mut by_tag: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
-            for (id, tags) in &map {
+            for (id, tags) in map {
+                if tags.is_empty() { continue; }
+                let existing = lib.photo_tags(id).ok()?;
                 for t in tags {
-                    by_tag.entry(t.clone()).or_default().push(*id);
+                    if !existing.iter().any(|tag| tag.name == t) {
+                        by_tag.entry(t).or_default().push(id);
+                    }
                 }
             }
-            by_tag
-                .into_iter()
-                .filter(|(name, pids)| {
-                    let on = self.tags.iter().find(|g| &g.name == name).map(|g| g.count).unwrap_or(0);
-                    (on as usize) < pids.len()
-                })
-                .collect()
+            Some(by_tag.into_iter().collect::<Vec<_>>())
         });
+        cx.spawn(async move |this, cx| {
+            let Some(ptr) = work.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.revision == revision {
+                    this.ptr = Some(ptr);
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     /// Add PTR tags as user tags.
@@ -77,7 +133,7 @@ impl TagPopover {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.reload();
+        self.reload(cx);
         cx.emit(TagPopoverEvent::Changed);
         cx.notify();
     }
@@ -93,10 +149,10 @@ impl TagPopover {
     }
 }
 
-/// Open the tag dialog for `ids`. The returned entity emits `Changed`
+/// Open the tag dialog for the selection. The returned entity emits `Changed`
 /// after each change.
-pub fn show(lib: Arc<Library>, ids: Vec<i64>, window: &mut Window, cx: &mut App) -> Entity<TagPopover> {
-    let pop = cx.new(|cx| TagPopover::new(lib, ids, window, cx));
+pub fn show(lib: Arc<Library>, targets: Targets, window: &mut Window, cx: &mut App) -> Entity<TagPopover> {
+    let pop = cx.new(|cx| TagPopover::new(lib, targets, window, cx));
     let entry = pop.read(cx).entry.clone();
     let input = entry.read(cx).input.clone();
     input.focus_handle(cx).focus(window, cx);
@@ -116,7 +172,7 @@ impl Render for TagPopover {
         let mut list = div().flex().flex_col().gap_1().max_h(px(300.0)).overflow_y_hidden();
         if n > 1 {
             list = list.child(
-                div().text_xs().text_color(rgb(0x888888)).child(format!("Tags of {n} photos")),
+                div().text_xs().text_color(rgb(0x888888)).child(format!("Tags for {n} files")),
             );
         }
         if self.tags.is_empty() {
@@ -154,6 +210,7 @@ impl Render for TagPopover {
         }
         let mut out = div().flex().flex_col().gap_2().py_2().child(list).child(self.entry.clone());
         if let Some(ptr) = &self.ptr {
+            let n = self.ptr_ids.len();
             let all = ptr.clone();
             let mut sec = div().flex().flex_col().gap_1().max_h(px(200.0)).id("ptr-list").overflow_y_scroll();
             let mut head = div()

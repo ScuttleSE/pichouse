@@ -451,12 +451,13 @@ impl Grid {
     fn open_tags(&mut self, vix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(&pix) = self.visible.get(vix) else { return };
         let id = self.photos[pix].id;
-        let ids: Vec<i64> = if self.selected.contains(&id) {
-            self.selected_photos().iter().map(|p| p.id).collect()
+        let targets = if self.selected.contains(&id) {
+            crate::tagpopover::Targets::new(self.visible.iter().map(|&i| &self.photos[i])
+                .filter(|p| self.selected.contains(&p.id)))
         } else {
-            vec![id]
+            crate::tagpopover::Targets::new([&self.photos[pix]])
         };
-        let pop = crate::tagpopover::show(self.shared.lib.clone(), ids, window, cx);
+        let pop = crate::tagpopover::show(self.shared.lib.clone(), targets, window, cx);
         cx.subscribe(&pop, |this, _, _: &crate::tagpopover::TagPopoverEvent, cx| {
             this.refresh_tag_state(cx);
             cx.emit(GridEvent::TagsChanged);
