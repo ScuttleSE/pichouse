@@ -66,6 +66,7 @@ struct Loaded {
 }
 
 pub struct CharactersView {
+    scroll: ScrollHandle,
     shared: Arc<Shared>,
     scope: i64,
     groups: Vec<CharacterGroup>,
@@ -94,6 +95,7 @@ impl CharactersView {
     pub fn new(shared: Arc<Shared>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
         Self {
             shared,
+            scroll: ScrollHandle::new(),
             scope: 0,
             groups: Vec::new(),
             top: Vec::new(),
@@ -835,6 +837,13 @@ impl Render for CharactersView {
             .flex_col()
             .bg(rgb(0x1c1c1f))
             .child(bar)
-            .child(div().id("chars-scroll").flex_1().min_h_0().overflow_y_scroll().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(div().id("chars-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(content))
+                    .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll)),
+            )
     }
 }

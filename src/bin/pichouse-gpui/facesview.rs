@@ -70,6 +70,7 @@ struct Snapshot {
 }
 
 pub struct FacesView {
+    scroll: ScrollHandle,
     shared: Arc<crate::Shared>,
     scope: i64,
     parent: i64,
@@ -98,6 +99,7 @@ impl FacesView {
         let tile_px = shared.prefs().active_size().clamp(72, 320) as f32;
         Self {
             shared,
+            scroll: ScrollHandle::new(),
             scope: 0,
             parent: 0,
             title: "People".to_string(),
@@ -855,10 +857,10 @@ impl Render for FacesView {
         }
 
         div()
-            .id("faces-view")
             .size_full()
-            .overflow_y_scroll()
+            .relative()
             .bg(rgb(0x1c1c1f))
-            .child(body)
+            .child(div().id("faces-view").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(body))
+            .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll))
     }
 }
