@@ -8,6 +8,8 @@ use std::time::Instant;
 use gpui_kit::prelude::*;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::*;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt;
 use pichouse::model::{Photo, PhotoEdit};
 
 use pichouse::db::tags::TagState;
@@ -204,27 +206,41 @@ impl Grid {
                 Vec::new()
             });
             let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
-            let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
+            let (edits, edits_failed) = match lib.photo_edits_for_photos(&ids) {
+                Ok(edits) => (edits, false),
+                Err(e) => {
+                    log::warn!("grid: edit query failed: {e}");
+                    (Default::default(), true)
+                }
+            };
             let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
             let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
             let boxes = face_kind.map(|k| crate::faceboxes::load(&lib, &ids, k)).unwrap_or_default();
-            (photos, edits, tag_state, focus, scanned, boxes, t.elapsed().as_millis())
+            (photos, edits, edits_failed, tag_state, focus, scanned, boxes, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, tag_state, focus, scanned, boxes, ms) = work.await;
+            let (photos, edits, edits_failed, tag_state, focus, scanned, boxes, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
                 focus.len()
             );
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.generation != generation {
                     log::debug!("grid: stale result dropped");
                     return;
                 }
                 this.loading = false;
                 this.load_ms = ms;
+                if edits_failed {
+                    window.push_notification(
+                        Notification::warning(
+                            "Could not load saved edits. Some previews may show the original photo.",
+                        ),
+                        cx,
+                    );
+                }
                 if keep {
                     let ids: HashSet<i64> = photos.iter().map(|p| p.id).collect();
                     this.selected.retain(|id| ids.contains(id));

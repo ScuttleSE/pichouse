@@ -76,14 +76,17 @@ impl Library {
             return Ok(out);
         }
         let conn = self.read_lock();
-        let placeholders = photo_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT {EDIT_COLS} FROM photo_edits WHERE photo_id IN ({placeholders})");
-        let mut stmt = conn.prepare(&sql)?;
-        let ps: Vec<&dyn rusqlite::ToSql> = photo_ids.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(ps.as_slice(), map_edit)?;
-        for row in rows {
-            let edit = row?;
-            out.insert(edit.photo_id, edit);
+        // Keep each query below the SQLite bound-parameter limit.
+        for chunk in photo_ids.chunks(900) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT {EDIT_COLS} FROM photo_edits WHERE photo_id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let ps: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(ps.as_slice(), map_edit)?;
+            for row in rows {
+                let edit = row?;
+                out.insert(edit.photo_id, edit);
+            }
         }
         Ok(out)
     }
@@ -188,5 +191,67 @@ impl Library {
             self.set_photo_edit(&edit)?;
         }
         Ok(photos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Folder, Photo};
+
+    fn temp_lib(name: &str) -> Library {
+        let mut p = std::env::temp_dir();
+        p.push(format!("pichouse-edits-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        Library::open_at(&p).unwrap()
+    }
+
+    fn add_photo(lib: &Library, name: &str) -> i64 {
+        let fid = lib
+            .upsert_folder(&Folder {
+                path: format!("/tmp/pichouse-edits/{name}dir"),
+                name: "d".into(),
+                mtime: 0,
+                year: 2020,
+                ..Default::default()
+            })
+            .unwrap();
+        lib.upsert_photo_structure(&Photo {
+            folder_id: fid,
+            path: format!("/tmp/pichouse-edits/{name}.jpg"),
+            filename: format!("{name}.jpg"),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn bulk_edits_read_spans_batches() {
+        let lib = temp_lib("batches");
+        let first = add_photo(&lib, "first");
+        let last = add_photo(&lib, "last");
+        for id in [first, last] {
+            lib.set_photo_edit(&PhotoEdit {
+                photo_id: id,
+                flip_h: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let mut ids: Vec<i64> = (1_000_000..1_040_000).collect();
+        ids[0] = first;
+        *ids.last_mut().unwrap() = last;
+        let map = lib.photo_edits_for_photos(&ids).unwrap();
+        assert_eq!(map.len(), 2);
+        assert!(map[&first].flip_h);
+        assert!(map[&last].flip_h);
+    }
+
+    #[test]
+    fn bulk_edits_read_reports_query_error() {
+        let lib = temp_lib("error");
+        let id = add_photo(&lib, "one");
+        lib.lock().execute_batch("DROP TABLE photo_edits").unwrap();
+        assert!(lib.photo_edits_for_photos(&[id]).is_err());
     }
 }

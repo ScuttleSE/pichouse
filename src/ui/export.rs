@@ -188,7 +188,10 @@ fn run_export(
     opts: &ExportOpts,
 ) -> (usize, Vec<String>) {
     let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
-    let edits = shared.lib.photo_edits_for_photos(&ids).unwrap_or_default();
+    let edits = match shared.lib.photo_edits_for_photos(&ids) {
+        Ok(edits) => edits,
+        Err(e) => return (0, vec![format!("Could not read the saved edits: {e}")]),
+    };
     let ext = if opts.png { "png" } else { "jpg" };
     let mut ok = 0;
     let mut errors = Vec::new();

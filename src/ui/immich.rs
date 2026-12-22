@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::Write;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -808,6 +809,8 @@ fn sync_down(
     let client = Client::new(&server.base_url, &server.api_key);
     let assets = client.album_assets(&link.immich_album_id, page_size).unwrap_or_default();
     let mut downloaded = 0usize;
+    let mut failed = 0usize;
+    let mut unsupported = false;
     for a in assets {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -816,10 +819,26 @@ fn sync_down(
             continue;
         }
         let dest = unique_dest(&folder.path, &a.filename);
-        if let Ok(bytes) = client.asset_original(&a.id) {
-            if !bytes.is_empty() && std::fs::write(&dest, &bytes).is_ok() {
+        let bytes = match client.asset_original(&a.id) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => {
+                failed += 1;
+                continue;
+            }
+        };
+        match pichouse::immich::publish_new_file(&dest, |f| f.write_all(&bytes)) {
+            Ok(()) => {
                 downloaded += 1;
                 send(tx, ImmichEvent::Status(format!("Downloading from Immich… {downloaded}")));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                send(tx, ImmichEvent::Status(format!("Immich download stopped: {e}")));
+                unsupported = true;
+                break;
+            }
+            Err(e) => {
+                log::warn!("Immich download of {} failed: {e}", a.filename);
+                failed += 1;
             }
         }
     }
@@ -827,6 +846,9 @@ fn sync_down(
         pichouse::reconcile::reconcile_one_dir(lib, std::path::Path::new(&folder.path));
         send(tx, ImmichEvent::Status(format!("Downloaded {downloaded} photo(s) from Immich.")));
         send(tx, ImmichEvent::LibraryChanged);
+    }
+    if failed > 0 && !unsupported {
+        send(tx, ImmichEvent::Status(format!("{failed} photo(s) from Immich failed. Sync again to retry.")));
     }
 }
 
