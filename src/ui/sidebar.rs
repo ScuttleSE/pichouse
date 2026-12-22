@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::Button;
+use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -509,16 +510,33 @@ impl Sidebar {
             });
         }
 
-        rows.push(self.header_row("Albums", None));
-        if self.expanded.contains(&Key::Header("Albums")) {
-            self.push_albums(0, 1, &mut rows);
-        }
-
         if !d.unassigned.is_empty() {
             rows.push(self.header_row("New folders", Some(d.unassigned.len() as i64)));
             if self.expanded.contains(&Key::Header("New folders")) {
                 self.push_nf(&d.nf_tree, 1, &mut rows);
             }
+        }
+
+        if d.total_style_faces > 0 {
+            let mut r = self.header_row("Characters", Some(d.characters.len() as i64));
+            r.nav = Some(FacesNav::Characters);
+            rows.push(r);
+            if self.expanded.contains(&Key::Header("Characters")) {
+                self.push_people(true, 0, 1, &mut rows);
+            }
+        }
+        if d.total_faces > 0 {
+            let mut r = self.header_row("People", Some(d.persons.len() as i64));
+            r.nav = Some(FacesNav::People);
+            rows.push(r);
+            if self.expanded.contains(&Key::Header("People")) {
+                self.push_people(false, 0, 1, &mut rows);
+            }
+        }
+
+        rows.push(self.header_row("Albums", None));
+        if self.expanded.contains(&Key::Header("Albums")) {
+            self.push_albums(0, 1, &mut rows);
         }
 
         if !d.immich_servers.is_empty() {
@@ -570,22 +588,6 @@ impl Sidebar {
             self.push_valbums(0, 1, &mut rows);
         }
 
-        if d.total_faces > 0 {
-            let mut r = self.header_row("People", Some(d.persons.len() as i64));
-            r.nav = Some(FacesNav::People);
-            rows.push(r);
-            if self.expanded.contains(&Key::Header("People")) {
-                self.push_people(false, 0, 1, &mut rows);
-            }
-        }
-        if d.total_style_faces > 0 {
-            let mut r = self.header_row("Characters", Some(d.characters.len() as i64));
-            r.nav = Some(FacesNav::Characters);
-            rows.push(r);
-            if self.expanded.contains(&Key::Header("Characters")) {
-                self.push_people(true, 0, 1, &mut rows);
-            }
-        }
         if d.show_ignored {
             rows.push(self.header_row("Ignored", None));
             if self.expanded.contains(&Key::Header("Ignored")) {
@@ -1580,12 +1582,20 @@ impl Sidebar {
                             .id(("arrow", ix))
                             .w(px(14.0))
                             .flex_none()
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(0x999999))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle(ix, cx);
                             }))
                             .child(arrow),
+                    )
+                    .child(
+                        Icon::new(row_icon(&row.key))
+                            .size(px(14.0))
+                            .flex_none()
+                            .mr_1()
+                            .text_color(rgb(0x999999)),
                     )
                     .child(
                         div()
@@ -1651,4 +1661,23 @@ fn side_badge(id: (&'static str, usize), color: u32, tip: &'static str) -> State
         .text_color(rgb(color))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
         .child("☺")
+}
+
+/// The icon of a sidebar row. It follows the GTK icons.
+fn row_icon(key: &Key) -> gpui_kit::assets::IconName {
+    use gpui_kit::assets::IconName as I;
+    match key {
+        Key::NewFiles => I::Inbox,
+        Key::Missing => I::CircleAlert,
+        Key::Header("Albums") | Key::Album(_) => I::Star,
+        Key::Header("New folders") | Key::NfDir(_) | Key::NfParent(_) => I::FolderOpen,
+        Key::Header("Virtual Albums") | Key::VAlbum(_) => I::GalleryVerticalEnd,
+        Key::Header("People") | Key::Person(_) => I::User,
+        Key::Header("Characters") | Key::Character(_) => I::CircleUser,
+        Key::Header("Immich") | Key::ImmichServer(_) => I::HardDrive,
+        Key::ImmichAlbum(..) => I::Network,
+        Key::ImmichTimeline(_) => I::Calendar,
+        Key::Header("Ignored") | Key::IgnoredFaces | Key::IgnoredChars => I::EyeOff,
+        _ => I::Folder,
+    }
 }
