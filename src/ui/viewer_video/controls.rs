@@ -34,12 +34,12 @@ pub(super) struct Progress {
 #[derive(Default)]
 pub(super) struct Pending {
     pub playing: Option<bool>,
-    pub seek: Option<(u64, Duration)>,
+    pub seek: Option<(u64, Duration, Instant)>,
     pub sound: Option<Sound>,
 }
 
 impl Pending {
-    pub fn apply(self, player: &dyn Playback) -> Option<(u64, Duration)> {
+    pub fn apply(self, player: &dyn Playback) -> Option<(u64, Duration, Instant)> {
         if let Some(s) = self.sound {
             player.command(Command::Volume(s.volume));
             player.command(Command::Mute(s.muted));
@@ -47,7 +47,7 @@ impl Pending {
         if self.playing == Some(false) {
             player.command(Command::Pause);
         }
-        if let Some((_, target)) = self.seek {
+        if let Some((_, target, _)) = self.seek {
             player.command(Command::Seek(target));
         }
         if self.playing == Some(true) {
@@ -187,7 +187,7 @@ impl Controls {
         self.generation += 1;
         self.progress.position = target;
         let mut commands = self.pending.lock().unwrap();
-        commands.seek = Some((self.generation, target));
+        commands.seek = Some((self.generation, target, Instant::now()));
         if self.progress.state == State::Ended {
             commands.playing = Some(true);
             self.progress.state = State::Buffering;

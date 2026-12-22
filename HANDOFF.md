@@ -10,7 +10,50 @@ The user selected Alhazen. Do not repeat the engine evaluation.
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
 
-### Milestone 3 work order
+### Milestone 3 status
+
+Issues #21, #26 and #29 need user verification. Keep them open until the user confirms the results.
+Use `target/pichouse-video-29-linux-amd64` for all three issues. It includes audio, controls and measurements.
+Keep `target/pichouse-video-21-linux-amd64` and `target/pichouse-video-26-linux-amd64` for comparison.
+The default build uses Alhazen. Only `playback/` imports the engine. The scanner and database still use the metadata interface and system `ffprobe`.
+The default engine can use VA-API or an external FFmpeg process. Linux audio uses the default device through the engine.
+The viewer still copies BGRA pixels into GPUI images. A blocked NAS open can delay the next open on the worker.
+
+- #21: Commit `9f8fd95` enables audio. The simulated test below passed with 4,174 samples and a change in mean offset of 0.00 ms.
+  A faster test consumed 10 ms of samples every 2 ms. It failed with a peak offset of 1.11 s. The normal callback interval passed.
+  A silent MKV and playback without an ALSA device passed. Check physical audio synchronization on the target machine.
+- #26: Commit `0c720a9` adds the controls. The worker passed three paused seeks, resume, playback end and replay.
+  Verify clicks, timeline drag, idle controls, keyboard focus, mute, full screen and photo navigation on Wayland. See README.md for keys.
+- #29: Use `-v` and collect `video-stats` lines for a large MP4 and MKV on the target NAS. Include several seeks.
+  Compare audio and video on a long clip. Check memory during repeated navigation. The build machine has no display.
+
+### Local measurements for #29
+
+The worker test used the same 15 s H.264 stream in both containers. The source was 1280 × 720 at 30 fps.
+The output limit was 640 × 360. The engine used `ffmpeg-cli` without audio. The test did not display frames.
+CPU use and resident memory refer to the test process at the end of uninterrupted playback. They exclude the external decoder.
+Seek times cover four requests in a separate test. They end when the worker prepares a frame.
+
+| File | Frames | Engine drops | Pending replacements | CPU | RSS | Seek range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MP4 | 450 | 0 | 0 | 19.2% | 52.5 MiB | 235.0–283.4 ms |
+| MKV | 450 | 0 | 0 | 18.8% | 50.9 MiB | 205.2–228.7 ms |
+
+### Repeat the backend tests
+
+Use a short seekable H.264 clip of at least four seconds. Set `PICHOUSE_VIEWER_CLIP` and `PICHOUSE_POSTER_CLIP` to its absolute path.
+The tests copy the clip to temporary folders. Use a local fixture. Set `RUST_LOG=pichouse::viewer_video=info` for measurements.
+
+```sh
+cargo test --release --locked --bin pichouse video -- --include-ignored --nocapture --test-threads=1
+cargo test --release --locked --no-default-features --features pichouse-playback/test-backend --bin pichouse video -- --include-ignored --nocapture --test-threads=1
+```
+
+All 10 tests passed with each real container and with the substitute. The substitute emits 40 small synthetic frames per file.
+Cargo excluded `alhazen-core` from the substitute build. The same viewer and poster workers ran without source changes.
+The metadata tests still need `ffprobe`. Do not distribute the substitute build.
+
+### Original milestone 3 work order
 
 1. [#17](https://git.hemmalab.se/scuttle/pichouse/issues/17): Open local videos in the existing GPUI viewer. Test silent clips first.
    Decode on a worker. Limit buffered frames. Respect timestamps, display rotation and aspect ratio.
@@ -91,8 +134,8 @@ Use these commands from the repository if the temporary installation still exist
 export PATH="/tmp/opencode/pichouse-tools/usr/bin:$PATH"
 cargo test --release --locked --offline
 cargo build --release --locked --offline --bin pichouse
-install -m 755 target/release/pichouse target/pichouse-video-17-linux-amd64
-target/pichouse-video-17-linux-amd64 --help
+install -m 755 target/release/pichouse target/pichouse-video-29-rev2-linux-amd64
+target/pichouse-video-29-rev2-linux-amd64 --help
 rm -rf target/debug/incremental
 ```
 

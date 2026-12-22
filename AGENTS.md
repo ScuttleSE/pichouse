@@ -261,6 +261,9 @@ virtual albums when these tables are empty.
     src/ui/video_thumbs.rs  One worker serves the grid and New Files. Keep videos outside the photo queue.
     src/ui/viewer_video.rs  One worker owns playback. Each video has a separate GPUI entity and one pending frame.
                             Close the frame channel on navigation. Release replaced images with cx.drop_image.
+    src/ui/viewer_video/controls.rs  Keep only the latest pending seek. Check the seek generation before display.
+    src/ui/viewer_video/stats.rs     Use -v for process and playback measurements. See HANDOFF.md for the limits.
+    playback/src/substitute.rs       Test backend only. Use the command in HANDOFF.md. Keep the default engine for releases.
     src/ui/viewer.rs        Keep videos outside photo preloading, edits, face overlays and slideshows.
     src/db/virtual_albums.rs  Use the file modification date when a video has no capture date.
                               Keep the date rules for photos unchanged.

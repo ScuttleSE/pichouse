@@ -8,9 +8,13 @@ use std::{sync::Arc, time::Duration};
 mod alhazen;
 #[cfg(feature = "alhazen")]
 pub use alhazen::{open, ENGINE, LICENSES};
-#[cfg(feature = "alhazen")]
+#[cfg(all(feature = "test-backend", not(feature = "alhazen")))]
+mod substitute;
+#[cfg(all(feature = "test-backend", not(feature = "alhazen")))]
+pub use substitute::{open, ENGINE, LICENSES};
+#[cfg(any(feature = "alhazen", feature = "test-backend"))]
 mod poster;
-#[cfg(feature = "alhazen")]
+#[cfg(any(feature = "alhazen", feature = "test-backend"))]
 pub use poster::poster;
 
 #[derive(Default, Clone, Copy)]
@@ -80,7 +84,7 @@ pub struct Update {
     pub warnings: Vec<String>,
 }
 
-/// Open the player on a worker thread. Transfer ownership to the UI thread.
+/// Open and release the player on a worker thread.
 /// Playback, buffering and audio synchronization belong to the implementation.
 pub trait Playback: Send {
     fn command(&self, command: Command);

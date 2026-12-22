@@ -445,6 +445,12 @@ Full screen continues between videos. Selecting a photo restores the library lay
 The slideshow skips videos. The viewer keeps the last frame on the screen when playback ends.
 Run `pichouse --playback-licenses` to read the playback notices and license.
 
+For performance measurements, start Pichouse with `-v`. The `video-stats` lines identify the video by library ID.
+`dropped` counts frames that the engine skipped. `replaced` counts pending images that a newer frame replaced before the UI received them.
+`seek_ms` measures the time from the seek request until the worker prepares a frame. It excludes GPU upload and display time.
+`cpu` shows the average CPU use of the Pichouse process since playback started. One fully used CPU core equals 100%.
+`rss` shows current resident memory. These process measurements exclude separate processes such as FFmpeg.
+
 ## Alhazen playback test
 
 We selected Alhazen 0.9.1 for playback, audio, seeking and synchronization. The standalone `alhazen-test` program uses the `pichouse-playback` library in `playback/`.

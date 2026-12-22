@@ -7,6 +7,7 @@ publish = false
 [features]
 default = ["alhazen"]
 alhazen = ["dep:alhazen-core"]
+test-backend = []
 
 [dependencies]
 anyhow = "1"

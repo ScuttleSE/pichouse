@@ -14,6 +14,7 @@ use std::{
 };
 
 mod controls;
+mod stats;
 use controls::{Controls, Pending, Progress};
 pub use controls::{Fullscreen, Sound};
 
@@ -105,11 +106,15 @@ impl Request {
         let mut last_state = State::Loading;
         let mut last_update = Instant::now();
         let mut last_audio = false;
+        let mut stats = stats::Stats::new(self.key.id);
         while !self.frames.is_closed() {
             let commands = std::mem::take(&mut *self.pending.lock().unwrap());
-            if let Some((id, _)) = commands.apply(player) {
+            if let Some((id, target, at)) = commands.apply(player) {
                 generation = id;
                 image = None;
+                if let Some(s) = &mut stats {
+                    s.seek = Some((target, at));
+                }
             }
             let current = self.size(rotation);
             if size != current {
@@ -126,6 +131,9 @@ impl Request {
                     break;
                 }
                 image = Some(prepare(&frame, rotation)?);
+                if let Some(s) = &mut stats {
+                    s.ready(frame.pts);
+                }
             }
             let status = player.status();
             if status.state == State::Failed
@@ -158,8 +166,17 @@ impl Request {
                     image: image.clone(),
                     progress,
                 };
-                if self.frames.force_send(Ok(message)).is_err() {
-                    break;
+                match self.frames.force_send(Ok(message)) {
+                    Err(_) => break,
+                    Ok(Some(Ok(old))) if new_frame && old.image.is_some() => {
+                        if let Some(s) = &mut stats {
+                            s.replaced += 1;
+                        }
+                    }
+                    _ => (),
+                }
+                if let Some(s) = &mut stats {
+                    s.sample(&status);
                 }
             }
             // Retain the player at the end so that replay needs no new file open.
@@ -415,6 +432,7 @@ mod tests {
     fn repeated_seeks_and_replay() {
         use super::{Pending, State};
         use std::{thread, time::Instant};
+        let _ = env_logger::try_init();
         let path = std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap();
         let (job, rx) = request(Key {
             id: 1,
@@ -459,14 +477,14 @@ mod tests {
             let target = Duration::from_secs(seconds);
             *pending.lock().unwrap() = Pending {
                 playing: Some(false),
-                seek: Some((generation, target)),
+                seek: Some((generation, target, Instant::now())),
                 sound: None,
             };
             assert_eq!(wait(generation, State::Paused).position, target);
         }
         *pending.lock().unwrap() = Pending {
             playing: Some(true),
-            seek: Some((4, duration - Duration::from_millis(500))),
+            seek: Some((4, duration - Duration::from_millis(500), Instant::now())),
             sound: None,
         };
         assert_eq!(wait(4, State::Ended).position, duration);
@@ -480,6 +498,7 @@ mod tests {
     #[ignore = "Set PICHOUSE_VIEWER_CLIP to a local video"]
     fn play_local_clip() {
         use std::{fs, path::PathBuf, time::Instant};
+        let _ = env_logger::try_init();
         let source = PathBuf::from(std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap());
         let dir = std::env::temp_dir().join(format!("pichouse-viewer-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
