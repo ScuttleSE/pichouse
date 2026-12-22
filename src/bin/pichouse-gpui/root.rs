@@ -9,6 +9,7 @@ use gpui_kit::*;
 use crate::bg::{Background, BgEvent};
 use crate::grid::{Grid, GridEvent};
 use crate::newfiles::{NewFilesEvent, NewFilesView};
+use crate::settings::SettingsEvent;
 use crate::properties::{Properties, PropertiesEvent};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::viewer::{Viewer, ViewerEvent};
@@ -36,6 +37,7 @@ pub struct Root {
     viewer_open: bool,
     title: String,
     active: usize,
+    settings_win: Option<AnyWindowHandle>,
     _subs: Vec<Subscription>,
 }
 
@@ -44,7 +46,7 @@ impl Root {
         let sidebar = cx.new(|cx| Sidebar::new(shared.clone(), cx));
         let grid = cx.new(|cx| {
             let mut g = Grid::new(shared.clone(), cx);
-            g.cell = cell_for(shared.prefs.active_size());
+            g.cell = cell_for(shared.prefs().active_size());
             g
         });
         let viewer = cx.new(|cx| Viewer::new(shared.clone(), cx));
@@ -53,7 +55,7 @@ impl Root {
         let props = cx.new(|cx| Properties::new(shared.clone(), window, cx));
         let newfiles = cx.new(|cx| {
             let mut v = NewFilesView::new(shared.clone(), cx);
-            v.cell = cell_for(shared.prefs.active_size());
+            v.cell = cell_for(shared.prefs().active_size());
             v
         });
         bg.update(cx, |b, cx| b.reconcile(false, false, cx));
@@ -183,8 +185,8 @@ impl Root {
                 }
             }),
         ];
-        let active = shared.prefs.active;
-        let shared_props_visible = shared.prefs.props_visible;
+        let active = shared.prefs().active;
+        let shared_props_visible = shared.prefs().props_visible;
         Root {
             shared,
             sidebar,
@@ -200,6 +202,7 @@ impl Root {
             viewer_open: false,
             title: String::new(),
             active,
+            settings_win: None,
             _subs: subs,
         }
     }
@@ -216,7 +219,7 @@ impl Root {
     }
 
     fn set_size(&mut self, active: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(&size) = self.shared.prefs.sizes.get(active) else { return };
+        let Some(&size) = self.shared.prefs().sizes.get(active) else { return };
         if active == self.active {
             return;
         }
@@ -234,9 +237,76 @@ impl Root {
         cx.notify();
     }
 
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = self.settings_win {
+            if h.update(cx, |_, w, _| w.activate_window()).is_ok() {
+                return;
+            }
+        }
+        let main = window.window_handle();
+        let task = crate::settings::open(self.shared.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let (handle, view) = match task.await {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("root: cannot open settings: {e}");
+                    return;
+                }
+            };
+            let _ = main.update(cx, |_, window, app| {
+                this.update(app, |root, cx| {
+                    root.settings_win = Some(handle);
+                    cx.subscribe_in(&view, window, |root, _, ev: &SettingsEvent, window, cx| {
+                        root.on_settings(ev, window, cx)
+                    })
+                    .detach();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn on_settings(&mut self, ev: &SettingsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("root: settings event {ev:?}");
+        match ev {
+            SettingsEvent::GridChanged => {
+                self.grid.update(cx, |g, cx| g.reload_settings(cx));
+            }
+            SettingsEvent::PrefsChanged => {
+                self.shared.reload_prefs();
+                let (active, size, save_all, sizes) = {
+                    let p = self.shared.prefs();
+                    (p.active, p.active_size(), p.save_all_sizes, p.sizes.clone())
+                };
+                self.active = active;
+                self.shared.gen.set_size(size);
+                if save_all {
+                    self.shared.gen.set_all_sizes(&sizes);
+                }
+                self.grid.update(cx, |g, cx| g.set_cell(cell_for(size), window, cx));
+                self.newfiles.update(cx, |v, cx| {
+                    v.cell = cell_for(size);
+                    cx.notify();
+                });
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                cx.notify();
+            }
+            SettingsEvent::LibraryChanged => {
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.grid.update(cx, |g, cx| g.reload(cx));
+                self.bg.update(cx, |b, cx| b.reconcile(true, false, cx));
+            }
+            SettingsEvent::Status(m) => {
+                self.message = m.clone();
+                cx.notify();
+            }
+        }
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut sizes = div().flex().flex_row().gap_1().items_center();
-        for (i, s) in self.shared.prefs.sizes.iter().enumerate() {
+        let all_sizes = self.shared.prefs().sizes.clone();
+        for (i, s) in all_sizes.iter().enumerate() {
             let on = i == self.active;
             sizes = sizes.child(
                 div()
@@ -278,6 +348,9 @@ impl Root {
                 let v = if this.props_visible { "1" } else { "0" };
                 let _ = this.shared.lib.set_setting(pichouse::prefs::KEY_PROPS_VISIBLE, v);
                 cx.notify();
+            })))
+            .child(tool_button("settings", "Settings", cx.listener(|this, _, window, cx| {
+                this.open_settings(window, cx);
             })))
             .child(div().text_xs().text_color(rgb(0x888888)).child("Size"))
             .child(sizes)
@@ -326,6 +399,13 @@ impl Render for Root {
             .flex_col()
             .bg(rgb(0x1c1c1f))
             .text_color(rgb(0xdddddd))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let k = &e.keystroke;
+                if k.modifiers.control && k.key == "," {
+                    this.open_settings(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.toolbar(cx))
             .child(
                 div()

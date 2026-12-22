@@ -62,7 +62,7 @@ impl HasThumbs for NewFilesView {
 
 impl NewFilesView {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
-        let cell = shared.prefs.active_size() as f32 * 0.75 + 8.0;
+        let cell = shared.prefs().active_size() as f32 * 0.75 + 8.0;
         let mut this = NewFilesView {
             shared,
             folders: Vec::new(),
@@ -97,7 +97,7 @@ impl NewFilesView {
         self.generation += 1;
         let generation = self.generation;
         let lib = self.shared.lib.clone();
-        let max_age = self.shared.prefs.new_max_age_secs();
+        let max_age = self.shared.prefs().new_max_age_secs();
         let work = cx.background_executor().spawn(async move {
             let groups = lib.new_photos_grouped(max_age).unwrap_or_else(|e| {
                 log::warn!("new files query failed: {e}");

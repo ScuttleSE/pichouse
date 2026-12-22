@@ -12,6 +12,19 @@ mod tagpopover;
 mod gridmenu;
 mod properties;
 mod root;
+#[allow(dead_code)]
+mod settings;
+mod settings_appearance;
+mod settings_characters;
+mod settings_faces;
+mod settings_folders;
+mod settings_immich;
+mod settings_ptr;
+mod settings_shortcuts;
+mod settings_slideshow;
+mod settings_storage;
+mod settings_tagging;
+mod settings_thumbs;
 mod shortcuts;
 mod sidebar;
 mod sidebar_albumtree;
@@ -29,7 +42,19 @@ use pichouse::db::{self, Library};
 pub struct Shared {
     pub lib: Arc<Library>,
     pub gen: Arc<pichouse::thumb::Generator>,
-    pub prefs: pichouse::prefs::Prefs,
+    prefs: std::sync::RwLock<pichouse::prefs::Prefs>,
+}
+
+impl Shared {
+    pub fn prefs(&self) -> std::sync::RwLockReadGuard<'_, pichouse::prefs::Prefs> {
+        self.prefs.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read the prefs from the DB again after a settings change.
+    pub fn reload_prefs(&self) {
+        let p = pichouse::prefs::Prefs::load(&self.lib);
+        *self.prefs.write().unwrap_or_else(|e| e.into_inner()) = p;
+    }
 }
 
 fn main() {
@@ -54,7 +79,7 @@ fn main() {
     if prefs.save_all_sizes {
         gen.set_all_sizes(&prefs.sizes);
     }
-    let shared = Arc::new(Shared { lib, gen, prefs });
+    let shared = Arc::new(Shared { lib, gen, prefs: std::sync::RwLock::new(prefs) });
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

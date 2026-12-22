@@ -233,7 +233,7 @@ impl Sidebar {
             d.valbum_kids.entry(v.parent_id).or_default().push(v.id);
         }
         d.new_count = lib
-            .new_photos_count(self.shared.prefs.new_max_age_secs())
+            .new_photos_count(self.shared.prefs().new_max_age_secs())
             .unwrap_or(0);
         d.missing_count = lib.missing_photo_count().unwrap_or(0);
         self.data = d;

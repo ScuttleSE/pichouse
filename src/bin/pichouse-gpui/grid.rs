@@ -76,7 +76,7 @@ impl HasThumbs for Grid {
 
 impl Grid {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
-        let cell = shared.prefs.active_size() as f32 * 0.75 + 8.0;
+        let cell = shared.prefs().active_size() as f32 * 0.75 + 8.0;
         let cfg = CellCfg::load(&shared.lib);
         Grid {
             shared,
@@ -142,7 +142,7 @@ impl Grid {
         self.loading = true;
         cx.notify();
         let lib = self.shared.lib.clone();
-        let max_age = self.shared.prefs.new_max_age_secs();
+        let max_age = self.shared.prefs().new_max_age_secs();
         let work = cx.background_executor().spawn(async move {
             let t = Instant::now();
             let photos = match source {
