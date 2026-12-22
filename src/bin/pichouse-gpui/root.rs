@@ -237,6 +237,26 @@ impl Root {
         cx.notify();
     }
 
+    /// Play the selection (two or more photos) or the whole view.
+    fn play_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let g = self.grid.read(cx);
+        let sel = g.selected_photos();
+        let list = if sel.len() > 1 { sel } else { g.visible_photos() };
+        if list.is_empty() {
+            self.message = "Nothing to play. Open a folder or album first.".into();
+            cx.notify();
+            return;
+        }
+        self.viewer.update(cx, |v, cx| {
+            v.open(list, 0, window, cx);
+            v.start_slideshow(window, cx);
+        });
+        self.viewer_open = true;
+        let f = self.viewer.read(cx).focus.clone();
+        f.focus(window, cx);
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(h) = self.settings_win {
             if h.update(cx, |_, w, _| w.activate_window()).is_ok() {
@@ -348,6 +368,9 @@ impl Root {
                 let v = if this.props_visible { "1" } else { "0" };
                 let _ = this.shared.lib.set_setting(pichouse::prefs::KEY_PROPS_VISIBLE, v);
                 cx.notify();
+            })))
+            .child(tool_button("slideshow", "Slideshow", cx.listener(|this, _, window, cx| {
+                this.play_slideshow(window, cx);
             })))
             .child(tool_button("settings", "Settings", cx.listener(|this, _, window, cx| {
                 this.open_settings(window, cx);

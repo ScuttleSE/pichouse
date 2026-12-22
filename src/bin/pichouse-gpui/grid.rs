@@ -365,6 +365,11 @@ impl Grid {
         }
     }
 
+    /// The photos in view order.
+    pub fn visible_photos(&self) -> Vec<Photo> {
+        self.visible.iter().map(|i| self.photos[*i].clone()).collect()
+    }
+
     pub fn selected_photos(&self) -> Vec<Photo> {
         self.visible
             .iter()

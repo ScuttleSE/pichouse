@@ -29,6 +29,18 @@ pub struct Viewer {
     failed: HashMap<i64, ()>,
     pub focus: FocusHandle,
     wheel: f32,
+    show: Option<Slideshow>,
+}
+
+/// A running slideshow. The timer task stops when `gen` changes.
+struct Slideshow {
+    order: Vec<usize>,
+    pos: usize,
+    secs: u64,
+    looped: bool,
+    paused: bool,
+    gen: u64,
+    was_fullscreen: bool,
 }
 
 impl EventEmitter<ViewerEvent> for Viewer {}
@@ -44,6 +56,7 @@ impl Viewer {
             failed: HashMap::new(),
             focus: cx.focus_handle(),
             wheel: 0.0,
+            show: None,
         }
     }
 
@@ -57,6 +70,7 @@ impl Viewer {
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_slideshow(window, cx);
         for (_, img) in self.images.drain() {
             cx.drop_image(img, Some(window));
         }
@@ -160,14 +174,109 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Start a slideshow from the current photo. The options come from the
+    /// Slideshow settings.
+    pub fn start_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use pichouse::prefs;
+        let len = self.photos.len();
+        if len == 0 {
+            return;
+        }
+        let lib = &self.shared.lib;
+        let get = |k: &str, d: &str| lib.get_setting(k, d).unwrap_or_else(|_| d.to_string());
+        let secs = get(prefs::KEY_SLIDESHOW_SECS, &prefs::DEFAULT_SLIDESHOW_SECS.to_string())
+            .parse::<u64>()
+            .unwrap_or(prefs::DEFAULT_SLIDESHOW_SECS as u64)
+            .clamp(1, 120);
+        let shuffle = get(prefs::KEY_SLIDESHOW_SHUFFLE, "0") == "1";
+        let looped = get(prefs::KEY_SLIDESHOW_LOOP, "1") == "1";
+        let mut order: Vec<usize> = (0..len).collect();
+        if shuffle {
+            shuffle_indices(&mut order);
+        }
+        if let Some(p) = order.iter().position(|&i| i == self.index) {
+            order.swap(0, p);
+        }
+        let gen = self.show.as_ref().map_or(0, |s| s.gen) + 1;
+        let was_fullscreen = window.is_fullscreen();
+        if !was_fullscreen {
+            window.toggle_fullscreen();
+        }
+        self.show = Some(Slideshow { order, pos: 0, secs, looped, paused: false, gen, was_fullscreen });
+        self.arm_timer(gen, secs, window, cx);
+        cx.notify();
+    }
+
+    fn arm_timer(&mut self, gen: u64, secs: u64, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(secs)).await;
+            let go = this.update_in(cx, |v, window, cx| {
+                if v.show.as_ref().map(|s| s.gen) != Some(gen) {
+                    return false;
+                }
+                if v.advance(window, cx) {
+                    return true;
+                }
+                v.stop_slideshow(window, cx);
+                false
+            });
+            if !matches!(go, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn stop_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.show.take() else { return };
+        if !s.was_fullscreen && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
+    }
+
+    fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.show.as_mut() else { return false };
+        if s.paused {
+            return true;
+        }
+        let mut pos = s.pos + 1;
+        if pos >= s.order.len() {
+            if !s.looped {
+                return false;
+            }
+            pos = 0;
+        }
+        s.pos = pos;
+        self.index = s.order[pos];
+        self.prune(window, cx);
+        self.ensure(cx);
+        cx.notify();
+        true
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+        if let Some(s) = self.show.as_mut() {
+            match key {
+                "space" => {
+                    s.paused = !s.paused;
+                    cx.notify();
+                    return;
+                }
+                "escape" => return self.stop_slideshow(window, cx),
+                _ => {}
+            }
+        }
         let sc = crate::shortcuts::Shortcuts::load(&self.shared.lib);
         match sc.action(key) {
             Some(Action::Prev) => return self.step(-1, window, cx),
             Some(Action::Next) => return self.step(1, window, cx),
             Some(Action::Rotate) => return self.rotate(window, cx),
-            Some(Action::Close) => return cx.emit(ViewerEvent::Close),
+            Some(Action::Close) => {
+                self.stop_slideshow(window, cx);
+                return cx.emit(ViewerEvent::Close);
+            }
             None => {}
         }
         match key {
@@ -200,7 +309,7 @@ impl Render for Viewer {
             .key_context("Viewer")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 this.wheel += f32::from(ev.delta.pixel_delta(px(20.0)).y);
                 if this.wheel >= 60.0 {
                     this.wheel = 0.0;
@@ -215,7 +324,7 @@ impl Render for Viewer {
             .bg(rgb(0x0e0e10))
             .flex()
             .flex_col()
-            .child(
+            .when(self.show.is_none(), |d| d.child(
                 div()
                     .flex()
                     .flex_row()
@@ -234,8 +343,34 @@ impl Render for Viewer {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ViewerEvent::Close)))
                             .child("← Back"),
                     )
-                    .child(title),
-            )
+                    .child(title)
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("viewer-slideshow")
+                            .px_2()
+                            .rounded_sm()
+                            .bg(rgb(0x333338))
+                            .hover(|d| d.bg(rgb(0x3a3a44)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.start_slideshow(window, cx)))
+                            .child("Slideshow"),
+                    ),
+            ))
+            .when(self.show.as_ref().is_some_and(|s| s.paused), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .right_4()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(0x202024))
+                        .text_color(rgb(0xdddddd))
+                        .child("Paused"),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -246,5 +381,19 @@ impl Render for Viewer {
                     .text_color(rgb(0x888888))
                     .child(body),
             )
+    }
+}
+
+fn shuffle_indices(v: &mut [usize]) {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        | 1;
+    for i in (1..v.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        v.swap(i, (seed % (i as u64 + 1)) as usize);
     }
 }
