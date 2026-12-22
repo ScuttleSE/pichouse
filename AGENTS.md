@@ -246,6 +246,9 @@ virtual albums when these tables are empty.
                          lookup.rs (read-only tag lookup), place.rs
                          (filesystem checks, move of ptr.db). See PTR_PLAN.md.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
+    video-test/          Separate OxideAV test app. Keep decoder dependencies in this package.
+                         Use cargo test --release --locked --manifest-path video-test/Cargo.toml.
+                         The Gitea rolling release includes video-test-linux-amd64.
     src/immich/          Immich server integration (blocking HTTP client)
     src/ui/              GPUI UI. main.rs is the entry point. root.rs owns the
                          layout. See GPUI_PORT.md for the file list.

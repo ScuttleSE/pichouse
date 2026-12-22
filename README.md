@@ -389,6 +389,26 @@ driver and a Wayland or X11 session.
     cargo build
     cargo run
 
+## Video test (experimental)
+
+The separate `video-test` program uses OxideAV. It does not change the photo library.
+Download `video-test-linux-amd64` from the Gitea rolling release. Alternatively, use this command:
+
+    cargo run --release --locked --manifest-path video-test/Cargo.toml
+
+Drag an MP4 or MKV file into the window. Press Space to play or pause.
+Drag the timeline to seek. The arrow keys move five seconds in either direction.
+**Save PNG** writes the current frame beside the video. It does not replace existing files.
+The program tests H.264 and HEVC video. It decodes AAC without sound.
+The preview assumes limited-range BT.709 color. It does not apply HDR tone mapping or rotation metadata.
+
+Select **Benchmark** to decode up to 30 seconds or 3,600 frames and test five seeks.
+Select **Copy report** to copy the results. Check error messages for private paths before you share them.
+CPU use includes all process threads. Peak memory covers the full process lifetime.
+For separate measurements, start a new process for each clip:
+
+    video-test/target/release/video-test --bench FILE [SAMPLE.png]
+
 ## Logging / troubleshooting
 
 pichouse logs to the console (stderr). Verbosity is set by command-line flags on
