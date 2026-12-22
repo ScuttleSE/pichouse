@@ -10,9 +10,13 @@
 //! quality ranking. Every other photo in the group is a delete candidate.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::db::Library;
 use crate::model::Photo;
+
+const HASH_BATCH: usize = 256;
 
 /// Normalise a photo-id pair to `(low, high)` so a banned pair is order
 /// independent. Used as the key in the banned-pair set.
@@ -22,6 +26,89 @@ pub fn norm_pair(a: i64, b: i64) -> (i64, i64) {
     } else {
         (b, a)
     }
+}
+
+/// Compute and store the hashes that the photos do not have yet. A `threshold`
+/// of `0` needs only content hashes, so no image is decoded. `progress` gets
+/// `(done, total)`. Returns the number of files that could not be read. Stops
+/// early if `cancel` is set.
+pub fn fill_hashes(
+    lib: &Library,
+    photos: &mut [Photo],
+    threshold: u32,
+    cancel: &AtomicBool,
+    progress: impl FnMut(usize, usize),
+) -> usize {
+    fill_hashes_with(
+        lib,
+        photos,
+        threshold,
+        cancel,
+        progress,
+        crate::scan::hash_file,
+        crate::phash::dhash_file,
+    )
+}
+
+fn fill_hashes_with(
+    lib: &Library,
+    photos: &mut [Photo],
+    threshold: u32,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize, usize),
+    mut content_hash: impl FnMut(&Path) -> std::io::Result<String>,
+    mut perceptual_hash: impl FnMut(&Path, i32) -> u64,
+) -> usize {
+    let need: Vec<usize> = photos
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.hash.is_empty() || (threshold > 0 && p.phash == 0))
+        .map(|(i, _)| i)
+        .collect();
+    let mut unreadable = 0;
+    let mut hashes: Vec<(i64, String)> = Vec::new();
+    let mut phashes: Vec<(i64, u64)> = Vec::new();
+    for (done, &i) in need.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if done % 16 == 0 {
+            progress(done + 1, need.len());
+        }
+        let p = &mut photos[i];
+        let path = Path::new(&p.path);
+        if p.hash.is_empty() {
+            match content_hash(path) {
+                Ok(h) => {
+                    hashes.push((p.id, h.clone()));
+                    p.hash = h;
+                }
+                Err(e) => {
+                    log::warn!("hash {}: {e}", p.path);
+                    unreadable += 1;
+                    continue;
+                }
+            }
+        }
+        if threshold > 0 && p.phash == 0 {
+            let ph = perceptual_hash(path, p.orientation);
+            if ph != 0 {
+                phashes.push((p.id, ph));
+                p.phash = ph;
+            }
+        }
+        if hashes.len() >= HASH_BATCH {
+            let _ = lib.set_photo_hashes(&hashes);
+            hashes.clear();
+        }
+        if phashes.len() >= HASH_BATCH {
+            let _ = lib.set_photo_phashes(&phashes);
+            phashes.clear();
+        }
+    }
+    let _ = lib.set_photo_hashes(&hashes);
+    let _ = lib.set_photo_phashes(&phashes);
+    unreadable
 }
 
 /// A group of photos that are the same picture. `keep_id` is the id of the best
@@ -212,6 +299,114 @@ mod tests {
             height: h,
             filename: name.to_string(),
             ..Default::default()
+        }
+    }
+
+    /// A library with one folder that holds `files`, not indexed yet.
+    fn unindexed(files: &[(&str, &[u8])]) -> (tempfile_dir::Dir, Library, Vec<Photo>) {
+        let dir = tempfile_dir::Dir::new();
+        let lib = Library::open_at(dir.0.join("library.db")).unwrap();
+        let fid = lib
+            .upsert_folder(&crate::model::Folder {
+                path: dir.0.to_string_lossy().into_owned(),
+                name: "f".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        for (name, bytes) in files {
+            let path = dir.0.join(name);
+            if !bytes.is_empty() {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            lib.upsert_photo_structure(&Photo {
+                folder_id: fid,
+                path: path.to_string_lossy().into_owned(),
+                filename: name.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let photos = lib.photos_in_folders(&[fid]).unwrap();
+        (dir, lib, photos)
+    }
+
+    #[test]
+    fn exact_search_hashes_bytes_without_decoding() {
+        // "missing.jpg" has no file on disk, so it is unreadable.
+        let (_dir, lib, mut photos) = unindexed(&[
+            ("a.jpg", b"same"),
+            ("b.jpg", b"same"),
+            ("c.jpg", b"other"),
+            ("missing.jpg", b""),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut decodes = 0;
+        let unreadable = fill_hashes_with(
+            &lib,
+            &mut photos,
+            0,
+            &cancel,
+            |_, _| {},
+            crate::scan::hash_file,
+            |_, _| {
+                decodes += 1;
+                1
+            },
+        );
+        assert_eq!(unreadable, 1);
+        assert_eq!(decodes, 0);
+        let g = find_duplicates(&photos, 0, &HashSet::new(), &cancel);
+        assert_eq!(g.len(), 1);
+        let names: Vec<&str> = g[0].photos.iter().map(|p| p.filename.as_str()).collect();
+        assert_eq!(names, ["a.jpg", "b.jpg"]);
+
+        // The stored hashes need no more file reads.
+        let fid = photos[0].folder_id;
+        let mut cached = lib.photos_in_folders(&[fid]).unwrap();
+        cached.retain(|p| p.filename != "missing.jpg");
+        let mut reads = 0;
+        fill_hashes_with(
+            &lib,
+            &mut cached,
+            0,
+            &cancel,
+            |_, _| {},
+            |p| {
+                reads += 1;
+                crate::scan::hash_file(p)
+            },
+            |_, _| 0,
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(find_duplicates(&cached, 0, &HashSet::new(), &cancel).len(), 1);
+    }
+
+    #[test]
+    fn cancel_stops_hashing() {
+        let (_dir, lib, mut photos) = unindexed(&[("a.jpg", b"same"), ("b.jpg", b"same")]);
+        fill_hashes(&lib, &mut photos, 0, &AtomicBool::new(true), |_, _| {});
+        assert!(photos.iter().all(|p| p.hash.is_empty()));
+    }
+
+    mod tempfile_dir {
+        pub struct Dir(pub std::path::PathBuf);
+
+        impl Dir {
+            pub fn new() -> Dir {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p = std::env::temp_dir()
+                    .join(format!("pichouse-dedup-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&p);
+                std::fs::create_dir_all(&p).unwrap();
+                Dir(p)
+            }
+        }
+
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
     }
 

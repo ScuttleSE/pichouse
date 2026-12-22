@@ -22,7 +22,6 @@ use crate::Shared;
 const CELL: f32 = 150.0;
 const MAX_THRESHOLD: f32 = 16.0;
 const DEFAULT_THRESHOLD: f32 = 6.0;
-const PHASH_BATCH: usize = 256;
 
 pub enum DedupEvent {
     /// Text for the main status bar.
@@ -37,7 +36,8 @@ pub enum DedupEvent {
 
 enum Msg {
     Status(String),
-    Done(Vec<DupGroup>, HashMap<i64, PhotoEdit>),
+    /// Groups, their edits, and the number of unreadable files.
+    Done(Vec<DupGroup>, HashMap<i64, PhotoEdit>, usize),
     Failed(String),
 }
 
@@ -139,12 +139,17 @@ impl DedupView {
                 self.running = false;
                 cx.emit(DedupEvent::Status(e));
             }
-            Msg::Done(groups, edits) => {
+            Msg::Done(groups, edits, unreadable) => {
                 self.running = false;
+                let note = if unreadable > 0 {
+                    format!(" {unreadable} files could not be read.")
+                } else {
+                    String::new()
+                };
                 if self.cancel.load(Ordering::Relaxed) {
                     cx.emit(DedupEvent::Status("Duplicate scan cancelled.".into()));
                 } else if groups.is_empty() {
-                    cx.emit(DedupEvent::Status("No duplicates found.".into()));
+                    cx.emit(DedupEvent::Status(format!("No duplicates found.{note}")));
                 } else {
                     self.marked = groups
                         .iter()
@@ -159,7 +164,7 @@ impl DedupView {
                     self.groups = groups;
                     self.edits = edits;
                     self.list.reset(self.groups.len());
-                    cx.emit(DedupEvent::Status(self.title.clone()));
+                    cx.emit(DedupEvent::Status(format!("{}.{note}", self.title)));
                     cx.emit(DedupEvent::Show);
                 }
                 cx.notify();
@@ -198,40 +203,24 @@ impl DedupView {
                 return;
             }
             let banned = lib.banned_dup_pairs().unwrap_or_default();
-            let need: Vec<usize> = photos
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p.phash == 0)
-                .map(|(i, _)| i)
-                .collect();
-            let total = need.len();
-            let mut pending: Vec<(i64, u64)> = Vec::with_capacity(PHASH_BATCH);
-            for (done, &i) in need.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = lib.set_photo_phashes(&pending);
-                    let _ = tx.send_blocking(Msg::Done(Vec::new(), HashMap::new()));
-                    return;
-                }
-                let p = &photos[i];
-                let ph = pichouse::phash::dhash_file(std::path::Path::new(&p.path), p.orientation);
-                if ph != 0 {
-                    pending.push((p.id, ph));
-                    photos[i].phash = ph;
-                    if pending.len() >= PHASH_BATCH {
-                        let _ = lib.set_photo_phashes(&pending);
-                        pending.clear();
-                    }
-                }
-                if done % 16 == 0 {
-                    let _ = tx.send_blocking(Msg::Status(format!("Hashing {}/{}…", done + 1, total)));
-                }
+            let unreadable = pichouse::dedup::fill_hashes(
+                &lib,
+                &mut photos,
+                threshold,
+                &cancel,
+                |done, total| {
+                    let _ = tx.send_blocking(Msg::Status(format!("Hashing {done}/{total}…")));
+                },
+            );
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send_blocking(Msg::Done(Vec::new(), HashMap::new(), unreadable));
+                return;
             }
-            let _ = lib.set_photo_phashes(&pending);
             let _ = tx.send_blocking(Msg::Status("Comparing…".into()));
             let groups = pichouse::dedup::find_duplicates(&photos, threshold, &banned, &cancel);
             let ids: Vec<i64> = groups.iter().flat_map(|g| g.photos.iter().map(|p| p.id)).collect();
             let edits = lib.photo_edits_for_photos(&ids).unwrap_or_default();
-            let _ = tx.send_blocking(Msg::Done(groups, edits));
+            let _ = tx.send_blocking(Msg::Done(groups, edits, unreadable));
         });
         cx.notify();
     }

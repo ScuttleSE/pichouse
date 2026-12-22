@@ -139,6 +139,21 @@ impl Library {
         Ok(())
     }
 
+    /// Store computed content hashes as (photo id, hash) pairs, in one
+    /// transaction (backfill path).
+    pub fn set_photo_hashes(&self, rows: &[(i64, String)]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE photos SET hash = ?1 WHERE id = ?2")?;
+            for (id, hash) in rows {
+                stmt.execute(params![hash, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Hard delete a photo: remove its row (cascading to tags/edits/faces/album
     /// membership) and then remove the file from disk. The row is removed first
     /// so a failed file delete still leaves the library consistent. A
