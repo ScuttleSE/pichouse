@@ -193,6 +193,7 @@ fn run_export(
         Ok(edits) => edits,
         Err(e) => return (0, vec![format!("Could not read the saved edits: {e}")]),
     };
+    let ext = if opts.png { "png" } else { "jpg" };
     let mut ok = 0;
     let mut errors = Vec::new();
     for photo in photos {
@@ -200,7 +201,7 @@ fn run_export(
             photo_id: photo.id,
             ..Default::default()
         });
-        match bake_and_write(shared, photo, &edit, dir, opts) {
+        match bake_and_write(shared, photo, &edit, dir, ext, opts) {
             Ok(()) => ok += 1,
             Err(e) => errors.push(e),
         }
@@ -213,13 +214,14 @@ fn bake_and_write(
     photo: &Photo,
     edit: &PhotoEdit,
     dir: &Path,
+    ext: &str,
     opts: &ExportOpts,
 ) -> Result<(), String> {
     let img = load_image(shared, photo)
         .ok_or_else(|| format!("Could not read the source image for {}", photo.filename))?;
     let img = rotate_full(img, photo.orientation);
     let out = pichouse::edit::apply_edits(img, edit);
-    write_new(&out, dir, &stem(&photo.filename), opts).map(|_| ())
+    write_new(&out, dir, &stem(&photo.filename), ext, opts).map(|_| ())
 }
 
 /// Load the original: a local file or an Immich asset.
@@ -245,9 +247,9 @@ fn write_new(
     img: &image::RgbaImage,
     dir: &Path,
     stem: &str,
+    ext: &str,
     opts: &ExportOpts,
 ) -> Result<PathBuf, String> {
-    let ext = if opts.png { "png" } else { "jpg" };
     let mut path = dir.join(format!("{stem}-edited.{ext}"));
     let mut n = 2;
     let file = loop {
@@ -316,7 +318,7 @@ mod tests {
             let second = dir.join(format!("a-edited-2.{ext}"));
             std::fs::write(&first, b"one").unwrap();
             std::fs::write(&second, b"two").unwrap();
-            let out = write_new(&img, &dir, "a", &ExportOpts { png, quality: 90 }).unwrap();
+            let out = write_new(&img, &dir, "a", ext, &ExportOpts { png, quality: 90 }).unwrap();
             assert_eq!(out, dir.join(format!("a-edited-3.{ext}")));
             assert_eq!(std::fs::read(&first).unwrap(), b"one");
             assert_eq!(std::fs::read(&second).unwrap(), b"two");
