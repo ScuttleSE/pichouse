@@ -545,11 +545,12 @@ fn plan_dir(
         }
     }
 
-    // If this directory holds no images on disk and has no image-containing
-    // subfolders, remove the folder row outright (cascading its now-missing
-    // photos). A pure container (subfolders that hold images) is NEVER removed —
-    // it stays as an album in the Library tree.
-    if files.is_empty() && !dir_has_images(dir) {
+    // If this directory holds no images on disk, has no photo rows and has no
+    // image-containing subfolders, remove the folder row. Missing photos keep
+    // the row; only an explicit cleanup removes them. A pure container
+    // (subfolders that hold images) is NEVER removed — it stays as an album in
+    // the Library tree.
+    if files.is_empty() && index.is_empty() && !dir_has_images(dir) {
         if let Some(id) = snap.folder_id_by_path.get(&dir_str) {
             plan.folder_deletes.push(*id);
             report.removed += 1;
@@ -731,10 +732,14 @@ mod tests {
         let r = reconcile_all(&lib, &cancel);
         assert!(!r.changed());
 
-        // Remove the only image: the leaf folder is now empty on disk and has no
-        // image subfolders, so its folder row (and photo) is removed outright.
+        // Remove the only image: the photo goes missing. The folder row stays
+        // until the user clears the missing photo.
         std::fs::remove_file(sub.join("a.png")).unwrap();
         let r = reconcile_all(&lib, &cancel);
+        assert_eq!((r.missing, r.removed), (1, 0));
+        assert_eq!(lib.folders().unwrap().len(), 1);
+        lib.delete_missing_photos().unwrap();
+        let r = reconcile_all_with(&lib, &cancel, true);
         assert_eq!(r.removed, 1);
         assert!(lib.folders().unwrap().is_empty());
 
@@ -775,6 +780,60 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn emptied_folder_keeps_tags_and_edits() {
+        let tmp = TempDir::new("emptied");
+        let lib_dir = tmp.0.join("lib");
+        let leaf = lib_dir.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let photo = leaf.join("a.png");
+        let outside = tmp.0.join("a.png");
+        std::fs::write(&photo, tiny_png()).unwrap();
+
+        let lib = Library::open_at(tmp.0.join("library.db")).unwrap();
+        lib.add_library_folder(&lib_dir.to_string_lossy()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = reconcile_all(&lib, &cancel).added[0];
+        lib.add_photo_tags(id, &["keep".to_string()], crate::model::TagSource::User).unwrap();
+        lib.set_photo_edit(&crate::model::PhotoEdit {
+            photo_id: id,
+            brightness: 7,
+            ..Default::default()
+        })
+        .unwrap();
+
+        std::fs::rename(&photo, &outside).unwrap();
+        reconcile_all_with(&lib, &cancel, true);
+        reconcile_all_with(&lib, &cancel, true);
+        assert_eq!(lib.photos_missing().unwrap()[0].id, id);
+
+        std::fs::rename(&outside, &photo).unwrap();
+        assert_eq!(reconcile_all_with(&lib, &cancel, true).reappeared, 1);
+        let p = lib.photo_by_id(id).unwrap().unwrap();
+        assert!(!p.missing);
+        assert_eq!(lib.photo_tags(id).unwrap().len(), 1);
+        assert_eq!(lib.photo_edit(id).unwrap().brightness, 7);
+    }
+
+    /// A temporary folder that is removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("pichouse-recon-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// Set the mtime of `p` to one hour ago, so the walk trusts it.

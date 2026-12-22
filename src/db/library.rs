@@ -1070,9 +1070,14 @@ impl Library {
             }
 
             // 6. Delete folder rows that hold no images and have no image
-            //    subfolders (cascades their now-missing photos).
+            //    subfolders. A folder with photo rows stays: the cascade would
+            //    delete the tags and edits of missing photos.
             for id in &plan.folder_deletes {
-                tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+                tx.execute(
+                    "DELETE FROM folders WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM photos WHERE folder_id = ?1)",
+                    params![id],
+                )?;
             }
 
             // 7. Replace the walked-directory table, when the plan has one.
