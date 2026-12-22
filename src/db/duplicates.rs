@@ -6,15 +6,14 @@
 //! row from `photos`. The schema's `ON DELETE CASCADE` foreign keys clean up
 //! tags, edits, faces, and album membership.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-
 use rusqlite::params;
 
 use super::library::map_photo;
 use super::Result;
 use crate::db::Library;
 use crate::model::Photo;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 const PHOTO_COLS: &str = "id, folder_id, path, filename, size, mod_time, taken_at, \
      width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan";
