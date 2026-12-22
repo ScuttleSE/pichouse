@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::model::{Folder, LibraryFolder, Photo, PhotoScanState, ScanStatus};
+use crate::model::{IndexRow, Folder, LibraryFolder, Photo, PhotoScanState, ScanStatus};
 
 use super::Result;
 
@@ -334,6 +334,17 @@ fn migrate(conn: &Connection) -> Result<()> {
          DROP INDEX IF EXISTS idx_faces_cluster;
          DROP INDEX IF EXISTS idx_style_faces_character;
          DROP INDEX IF EXISTS idx_style_faces_cluster;",
+    )?;
+    // New content at a known path makes the derived data stale. The trigger
+    // covers every writer of size and mod_time.
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS photos_content_changed
+         AFTER UPDATE OF size, mod_time ON photos
+         WHEN (NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time) AND NEW.hash = OLD.hash
+         BEGIN
+             UPDATE photos SET hash = '', phash = 0, thumb_ready = 0, scan_state = 0
+             WHERE id = NEW.id;
+         END;",
     )?;
     migrate_face_stats(conn)?;
     migrate_unassigned_faces(conn)?;
@@ -1029,6 +1040,15 @@ impl Library {
                 )?;
             }
 
+            // Changed files: the photos_content_changed trigger resets the
+            // hashes and the enrichment state.
+            for c in &plan.changed {
+                tx.execute(
+                    "UPDATE photos SET size = ?1, mod_time = ?2 WHERE id = ?3",
+                    params![c.size, c.mod_time, c.id],
+                )?;
+            }
+
             // 3. Moves: re-point a missing row at a new path (keeps tags/edits).
             for m in &plan.moves {
                 let Some(fid) = folder_ids.get(&m.new_dir) else {
@@ -1527,25 +1547,32 @@ impl Library {
     }
 
     /// The photo index of the given folders only: folder id -> (file path ->
-    /// (photo id, size, missing)). Reconciliation reads the changed folders.
+    /// row). Reconciliation reads the changed folders.
     #[allow(clippy::type_complexity)]
     pub fn photo_index_for_folders(
         &self,
         folder_ids: &[i64],
-    ) -> Result<std::collections::HashMap<i64, std::collections::HashMap<String, (i64, i64, bool)>>> {
-        let mut out: std::collections::HashMap<i64, std::collections::HashMap<String, (i64, i64, bool)>> =
+    ) -> Result<std::collections::HashMap<i64, std::collections::HashMap<String, IndexRow>>> {
+        let mut out: std::collections::HashMap<i64, std::collections::HashMap<String, IndexRow>> =
             std::collections::HashMap::new();
         if folder_ids.is_empty() {
             return Ok(out);
         }
         let conn = self.read_lock();
-        let mut stmt =
-            conn.prepare_cached("SELECT path, id, size, missing FROM photos WHERE folder_id = ?1")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, id, size, mod_time, missing FROM photos WHERE folder_id = ?1",
+        )?;
         for fid in folder_ids {
             let map = out.entry(*fid).or_default();
             let mut rows = stmt.query(params![fid])?;
             while let Some(r) = rows.next()? {
-                map.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0));
+                let row = IndexRow {
+                    id: r.get(1)?,
+                    size: r.get(2)?,
+                    mod_time: r.get(3)?,
+                    missing: r.get::<_, i64>(4)? != 0,
+                };
+                map.insert(r.get(0)?, row);
             }
         }
         Ok(out)

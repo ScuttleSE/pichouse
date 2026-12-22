@@ -727,3 +727,12 @@ mod tests {
         assert_eq!(ScanStatus::from_str("bogus"), ScanStatus::Pending);
     }
 }
+
+/// One photo row of the reconcile snapshot.
+#[derive(Debug, Clone)]
+pub struct IndexRow {
+    pub id: i64,
+    pub size: i64,
+    pub mod_time: i64,
+    pub missing: bool,
+}
