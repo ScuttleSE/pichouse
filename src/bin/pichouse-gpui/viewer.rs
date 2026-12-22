@@ -453,7 +453,8 @@ impl Render for Viewer {
                         .id("viewer-area")
                         .relative()
                         .size_full()
-                        .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
+                        .overflow_hidden()
+                        .child(img(image.clone()).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
                         .child(
                             canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
                                 .absolute()
