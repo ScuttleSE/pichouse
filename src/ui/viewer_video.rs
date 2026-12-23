@@ -13,11 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod actions;
 mod controls;
 mod preview;
 mod stats;
 use controls::{Controls, Pending, Progress};
-pub use controls::{Fullscreen, Sound};
+pub use controls::{Sound, VideoEvent};
 
 type Size = (u32, u32);
 type Viewport = Arc<Mutex<Option<Size>>>;
@@ -88,7 +89,7 @@ impl Request {
             ..Default::default()
         };
         let mut player = pichouse_playback::open(path.into(), config).map_err(|e| e.to_string())?;
-        let result = self.play(&mut *player, rotation, config.max_output_size);
+        let result = self.play(&mut *player, rotation, config.max_output_size, Some(lib));
         // Silence the output before the decoder threads finish.
         player.command(Command::Mute(true));
         result
@@ -99,11 +100,17 @@ impl Request {
         player: &mut dyn Playback,
         rotation: i32,
         mut size: Option<Size>,
+        lib: Option<&Library>,
     ) -> Result<(), String> {
         if self.frames.is_closed() {
             return Ok(());
         }
         let mut generation = 0;
+        if let Some(lib) = lib {
+            self.offer_resume(lib, player)?;
+        }
+        let mut history = actions::History::new(lib, self.key);
+        let mut pts = None;
         let mut image = None;
         let mut last_state = State::Loading;
         let mut last_update = Instant::now();
@@ -114,6 +121,7 @@ impl Request {
             if let Some((id, target, at)) = commands.apply(player) {
                 generation = id;
                 image = None;
+                pts = None;
                 if let Some(s) = &mut stats {
                     s.seek = Some((target, at));
                 }
@@ -133,11 +141,13 @@ impl Request {
                     break;
                 }
                 image = Some(prepare(&frame, rotation)?);
+                pts = Some(frame.pts);
                 if let Some(s) = &mut stats {
                     s.ready(frame.pts);
                 }
             }
             let status = player.status();
+            history.update(&status, pts);
             if status.state == State::Failed
                 || (status.state == State::Ended && image.is_none() && generation == 0)
             {
@@ -153,6 +163,8 @@ impl Request {
                 last_audio = status.audio_active;
                 last_update = Instant::now();
                 let progress = Progress {
+                    pts,
+                    resume: None,
                     state: status.state,
                     position: if status.state == State::Ended {
                         status.duration.unwrap_or(status.position)
@@ -211,6 +223,11 @@ fn prepare(frame: &Frame, rotation: i32) -> Result<Image, String> {
 }
 
 pub struct Video {
+    shared: Arc<crate::Shared>,
+    key: Key,
+    folder_id: i64,
+    busy: bool,
+    notice: Option<String>,
     previews: preview::Previews,
     controls: Controls,
     focus: FocusHandle,
@@ -220,11 +237,13 @@ pub struct Video {
     image: Option<Image>,
     failed: bool,
     _task: Task<()>,
+    _quit: Subscription,
 }
 
 impl Video {
     pub fn new(
         worker: &Worker,
+        shared: Arc<crate::Shared>,
         photo: &Photo,
         sound: Sound,
         focus: FocusHandle,
@@ -281,6 +300,26 @@ impl Video {
             }
         });
         Self {
+            _quit: cx.on_app_quit(|video, cx| {
+                let lib = video.shared.lib.clone();
+                let key = video.key;
+                let p = video.controls.progress;
+                video.frames.close();
+                cx.background_executor().spawn(async move {
+                    if let Some(pts) = p.pts.filter(|_| p.seekable && p.duration.is_some()) {
+                        let ms = (p.state != State::Ended && pts >= Duration::from_secs(1))
+                            .then_some(pts.as_millis() as i64);
+                        if let Err(e) = lib.set_video_resume(key, ms) {
+                            log::warn!("Cannot save the video position: {e}");
+                        }
+                    }
+                })
+            }),
+            shared,
+            key,
+            folder_id: photo.folder_id,
+            busy: false,
+            notice: None,
             previews: preview::Previews::new(worker.1.clone(), key, window, cx),
             controls,
             focus,
@@ -328,6 +367,9 @@ impl Render for Video {
                         .object_fit(ObjectFit::Contain),
                 ),
                 None if self.failed => d.child("Cannot play this video"),
+                None if self.controls.progress.resume.is_some() => {
+                    d.child("Select Resume or Start from beginning")
+                }
                 None => d.child("Loading…"),
             })
             .child(
@@ -455,7 +497,7 @@ mod tests {
                 },
             )
             .unwrap();
-            job.play(&mut *player, 0, size).unwrap();
+            job.play(&mut *player, 0, size, None).unwrap();
         });
         let wait = |generation, state| {
             let start = Instant::now();
@@ -497,6 +539,74 @@ mod tests {
         assert!(wait(4, State::Playing).position < Duration::from_secs(1));
         rx.close();
         thread.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "Set PICHOUSE_VIEWER_CLIP to a seekable video of at least four seconds"]
+    fn resume_or_restart() {
+        use super::{Pending, State};
+        use std::{fs, time::Instant};
+        let dir = std::env::temp_dir().join(format!("pichouse-resume-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(
+            std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap(),
+            dir.join("resume.mp4"),
+        )
+        .unwrap();
+        let lib = Arc::new(Library::open_at(dir.join("library.db")).unwrap());
+        let id = pichouse::reconcile::reconcile_one_dir(&lib, &dir).added[0];
+        let video = lib.photo_by_id(id).unwrap().unwrap();
+        let key = Key {
+            id,
+            size: video.size,
+            mtime: video.mod_time,
+        };
+        let worker = Worker::new(lib.clone());
+        let target = Duration::from_secs(2);
+        lib.set_video_resume(key, Some(2000)).unwrap();
+        for resume in [true, false] {
+            let (job, rx) = request(key);
+            let pending = job.pending.clone();
+            assert!(worker.0.force_send(job).is_ok());
+            let prompt = rx.recv_blocking().unwrap().unwrap().progress;
+            assert_eq!(prompt.state, State::Paused);
+            let time = prompt.resume.unwrap();
+            assert!(time.abs_diff(target) < Duration::from_millis(300));
+            *pending.lock().unwrap() = Pending {
+                playing: Some(true),
+                seek: resume.then_some((1, time, Instant::now())),
+                sound: None,
+            };
+            let start = Instant::now();
+            loop {
+                if let Ok(msg) = rx.try_recv() {
+                    let progress = msg.unwrap().progress;
+                    if let Some(pts) = progress.pts.filter(|_| progress.state == State::Playing) {
+                        let expected = if resume { target } else { Duration::ZERO };
+                        assert!(
+                            pts.abs_diff(expected) < Duration::from_millis(300),
+                            "Expected {expected:?}, got {pts:?}"
+                        );
+                        break;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            rx.close();
+        }
+        let (job, rx) = request(key);
+        assert!(worker.0.force_send(job).is_ok());
+        assert!(rx
+            .recv_blocking()
+            .unwrap()
+            .unwrap()
+            .progress
+            .resume
+            .is_none());
+        rx.close();
+        drop(worker);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

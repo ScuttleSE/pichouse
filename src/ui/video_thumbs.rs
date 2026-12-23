@@ -34,6 +34,7 @@ pub fn placeholder() -> gpui_kit::Div {
 }
 
 enum Job {
+    Choose(Key, Option<i64>, Sender<Result<(), String>>),
     Load(Key, Arc<AtomicBool>, Sender<Option<Image>>),
     Maintenance(bool, Sender<Stats>),
 }
@@ -67,6 +68,20 @@ impl Worker {
                     }
                     let db = open(&mut cache, &directory);
                     match job {
+                        Job::Choose(key, choice, reply) => {
+                            let result = db.map_err(|e| e.to_string()).and_then(|db| {
+                                from_library(&lib, db, key, choice, || false)?;
+                                if !lib
+                                    .set_video_poster(key, choice)
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    return Err("Video changed".into());
+                                }
+                                generation.fetch_add(1, Ordering::Release);
+                                Ok(())
+                            });
+                            let _ = reply.try_send(result);
+                        }
                         Job::Maintenance(clear, reply) => {
                             let result = db.and_then(|db| {
                                 if clear {
@@ -81,7 +96,8 @@ impl Worker {
                             let result = db.map_err(|e| e.to_string()).and_then(|db| {
                                 let cancelled =
                                     || stop.load(Ordering::Relaxed) || reply.is_closed();
-                                from_library(&lib, db, key, cancelled)
+                                let choice = lib.video_positions(key).map_err(|e| e.to_string())?.0;
+                                from_library(&lib, db, key, choice, cancelled)
                             });
                             if let Err(e) = &result {
                                 log::debug!("Video poster {}: {e}", key.id);
@@ -100,12 +116,19 @@ impl Worker {
         let _ = self.jobs.try_send(Job::Maintenance(clear, tx));
         rx
     }
+
+    pub fn choose(&self, key: Key, choice: Option<i64>) -> Receiver<Result<(), String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.jobs.try_send(Job::Choose(key, choice, tx));
+        rx
+    }
 }
 
 fn from_library(
     lib: &Library,
     db: &VideoThumbs,
     key: Key,
+    choice: Option<i64>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Image, String> {
     let source = lib
@@ -117,10 +140,17 @@ fn from_library(
         db,
         key,
         *rotation,
+        choice,
         || {
             log::debug!("Extract video poster {}", key.id);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pichouse_playback::poster(path.as_ref(), &cancelled)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match choice {
+                Some(us) => pichouse_playback::selected_frame(
+                    path.as_ref(),
+                    std::time::Duration::from_micros(us.max(0) as u64),
+                    Some((640, 640)),
+                    &cancelled,
+                ),
+                None => pichouse_playback::poster(path.as_ref(), &cancelled),
             }))
             .map_err(|_| "The video decoder stopped")?
             .map_err(|e| e.to_string())
@@ -143,10 +173,11 @@ fn load(
     db: &VideoThumbs,
     key: Key,
     rotation: i32,
+    choice: Option<i64>,
     extract: impl FnOnce() -> Result<pichouse_playback::Frame, String>,
     current: impl Fn() -> bool,
 ) -> Result<Image, String> {
-    if let Some(bytes) = db.get(key, rotation).map_err(|e| e.to_string())? {
+    if let Some(bytes) = db.get(key, rotation, choice).map_err(|e| e.to_string())? {
         if let Ok(img) = image::load_from_memory(&bytes) {
             return Ok(to_render_image(img.into_rgba8()));
         }
@@ -180,7 +211,7 @@ fn load(
     if !current() {
         return Err("Stale video poster".into());
     }
-    db.put(key, rotation, pts_ms, &jpeg)
+    db.put(key, rotation, choice, pts_ms, &jpeg)
         .map_err(|e| e.to_string())?;
     Ok(to_render_image(img.into_rgba8()))
 }
@@ -296,7 +327,17 @@ mod tests {
     #[test]
     fn stationary_viewport_keeps_both_jobs_until_scroll() {
         let mut posters = Posters::default();
-        let version = |id| Version(Key { id, size: 1, mtime: 1 }, true, 0);
+        let version = |id| {
+            Version(
+                Key {
+                    id,
+                    size: 1,
+                    mtime: 1,
+                },
+                true,
+                0,
+            )
+        };
         let (a, b) = (version(1), version(2));
         let first = Arc::new(AtomicBool::new(false));
         let second = Arc::new(AtomicBool::new(false));
@@ -355,6 +396,20 @@ mod tests {
         };
         let first = request(key).unwrap();
         assert!(first.size(0).width.0 <= 640 && first.size(0).height.0 <= 640);
+        let choose = |choice| worker.choose(key, choice).recv_blocking().unwrap().unwrap();
+        choose(Some(2_000_000));
+        assert_eq!(lib.video_positions(key).unwrap().0, Some(2_000_000));
+        let db = VideoThumbs::open_at(&dir).unwrap();
+        let rotation = lib.poster_source(key).unwrap().unwrap().1;
+        assert!(db.get(key, rotation, None).unwrap().is_none());
+        assert!(db.get(key, rotation, Some(2_000_000)).unwrap().is_some());
+        worker.maintenance(true).recv_blocking().unwrap().unwrap();
+        assert!(request(key).is_some());
+        assert!(db.get(key, rotation, Some(2_000_000)).unwrap().is_some());
+        choose(None);
+        assert_eq!(lib.video_positions(key).unwrap().0, None);
+        assert!(db.get(key, rotation, None).unwrap().is_some());
+        drop(db);
         fs::remove_file(&path).unwrap();
         assert_eq!(request(key).unwrap().size(0), first.size(0));
         assert!(request(Key {
@@ -401,7 +456,7 @@ mod tests {
                 bgra: [10u8, 20, 230, 255].repeat(1280 * 720).into(),
             })
         };
-        assert!(load(&db, key, 90, frame, || false).is_err());
+        assert!(load(&db, key, 90, None, frame, || false).is_err());
         assert_eq!(db.stats().unwrap(), (0, 0));
         let mut opens = 0;
         for _size in [100, 200, 300, 100] {
@@ -409,6 +464,7 @@ mod tests {
                 &db,
                 key,
                 90,
+                None,
                 || {
                     opens += 1;
                     frame()
@@ -420,7 +476,7 @@ mod tests {
             assert_eq!((size.width.0, size.height.0), (360, 640));
         }
         assert_eq!(opens, 1);
-        let bytes = db.get(key, 90).unwrap().unwrap();
+        let bytes = db.get(key, 90, None).unwrap().unwrap();
         let img = image::load_from_memory(&bytes).unwrap().into_rgb8();
         assert!(img.get_pixel(0, 0)[0] > 220);
         drop(db);

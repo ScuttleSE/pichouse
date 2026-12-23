@@ -190,8 +190,8 @@ are constants in that file.
 
 ## Build / run / test
 
-For video work, read `HANDOFF.md` before implementation. It contains the milestone 4 issues and the local NASM path.
-Milestones 1 to 3 are complete. Confirm the next issue with the user. Keep preview requests separate from active playback seeks.
+For video work, read `HANDOFF.md` before implementation. It contains the milestone 4 tests and the local NASM path.
+Milestones 1 to 3 are complete. Milestone 4 needs user tests. Keep preview requests separate from active playback seeks.
 The user tests local release binaries while CI runs. Keep each test build under a separate name in `target/`.
 Give the user the absolute path. Preserve the unfinished OxideAV experiment in `video-test/`. Never stage those local changes.
 Keep the playback engine inside `playback/`. Use `Photo.is_video` for photo-only actions. Videos can have an empty hash after metadata extraction.
@@ -266,6 +266,11 @@ virtual albums when these tables are empty.
     src/ui/viewer_video/preview.rs   One worker owns a separate silent player. Keep one pending request and 32 images per video.
                                     Close the reply channel on navigation. Release images on eviction and exit.
     playback/src/extract.rs         Use frame_at for approximate previews. Never pass the active player to frame_at.
+                                    Use selected_frame for PNG files and custom thumbnails. It opens a separate silent player.
+    src/ui/viewer_video/actions.rs   Use the displayed frame timestamp for PNG files and thumbnails. Save history on the playback worker.
+    src/db/video_thumbs.rs           Keep the selected position in microseconds and the resume position in milliseconds in library.db.
+                                    The JPEG cache checks requested_us separately from the actual frame time.
+    src/ui/vrules.rs                 Enter seconds in the editor. Store duration limits in milliseconds. Match resolution after rotation.
     src/ui/viewer_video/stats.rs     Use -v for process and playback measurements. See HANDOFF.md for the limits.
     playback/src/substitute.rs       Test backend only. Use the command in HANDOFF.md. Keep the default engine for releases.
     src/ui/viewer.rs        Keep videos outside photo preloading, edits, face overlays and slideshows.

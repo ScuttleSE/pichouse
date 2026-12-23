@@ -23,6 +23,8 @@ impl Default for Sound {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Progress {
+    pub pts: Option<Duration>,
+    pub resume: Option<Duration>,
     pub state: State,
     pub position: Duration,
     pub duration: Option<Duration>,
@@ -76,11 +78,11 @@ pub(super) struct Controls {
     pub pending: Arc<Mutex<Pending>>,
     pub generation: u64,
     pub sound: Sound,
-    progress: Progress,
+    pub progress: Progress,
     timeline: Entity<SliderState>,
     volume: Entity<SliderState>,
     preview: Option<Duration>,
-    last_input: Instant,
+    pub last_input: Instant,
     hover: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -197,6 +199,7 @@ impl Controls {
             return;
         }
         let target = clamp_seek(target, self.progress.duration);
+        self.progress.pts = None;
         self.generation += 1;
         self.progress.position = target;
         let mut commands = self.pending.lock().unwrap();
@@ -214,13 +217,31 @@ impl Controls {
     }
 }
 
-pub struct Fullscreen;
-impl EventEmitter<Fullscreen> for Video {}
+pub enum VideoEvent {
+    Fullscreen,
+    SavedFrame(i64),
+}
+impl EventEmitter<VideoEvent> for Video {}
 
 impl Video {
     pub fn key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(key, "save-frame" | "choose-poster" | "auto-poster") {
+            self.frame_action(key, cx);
+            self.focus.focus(window, cx);
+            return true;
+        }
         let c = &mut self.controls;
         match key {
+            "j" | "l" if c.progress.resume.is_some() => return true,
+            "resume" | "start" | "space" | "k" if c.progress.resume.is_some() => {
+                let target = c.progress.resume.take().unwrap();
+                if key != "start" {
+                    c.seek(target);
+                }
+                c.pending.lock().unwrap().playing = Some(true);
+                c.progress.state = State::Buffering;
+                self.focus.focus(window, cx);
+            }
             "space" | "k" => {
                 let mut p = c.pending.lock().unwrap();
                 let playing = p
@@ -244,7 +265,7 @@ impl Video {
                 c.volume
                     .update(cx, |st, cx| st.set_value(c.sound.volume * 100., window, cx));
             }
-            "f" | "f11" => cx.emit(Fullscreen),
+            "f" | "f11" => cx.emit(VideoEvent::Fullscreen),
             _ => return false,
         }
         c.last_input = Instant::now();
@@ -335,7 +356,7 @@ impl Video {
             return None;
         }
         let p = c.progress;
-        let button = |key: &'static str, label: &'static str| {
+        let button = |key: &'static str, label: &str| {
             div()
                 .id(key)
                 .px_2()
@@ -347,7 +368,7 @@ impl Video {
                 .on_click(cx.listener(move |v, _, window, cx| {
                     v.key(key, window, cx);
                 }))
-                .child(label)
+                .child(label.to_owned())
         };
         let label = match p.state {
             State::Paused => "Play",
@@ -381,7 +402,8 @@ impl Video {
                             cx.notify();
                         }))
                         .when_some(
-                            p.duration.filter(|d| p.seekable && !d.is_zero()),
+                            p.duration
+                                .filter(|d| p.resume.is_none() && p.seekable && !d.is_zero()),
                             |d, duration| d.child(self.timeline(duration, cx)),
                         )
                         .child(
@@ -390,8 +412,18 @@ impl Video {
                                 .items_center()
                                 .gap_2()
                                 .flex_wrap()
-                                .child(button("space", label))
+                                .map(|d| match p.resume {
+                                    Some(t) => d
+                                        .child(button("resume", &format!("Resume at {}", clock(t))))
+                                        .child(button("start", "Start from beginning")),
+                                    None => d.child(button("space", label)),
+                                })
                                 .child(time)
+                                .when(p.pts.is_some() && !self.busy, |d| {
+                                    d.child(button("save-frame", "Save frame"))
+                                        .child(button("choose-poster", "Set thumbnail"))
+                                        .child(button("auto-poster", "Auto thumbnail"))
+                                })
                                 .when(p.state == State::Buffering, |d| d.child("Buffering…"))
                                 .child(div().flex_1())
                                 .when(p.audio, |d| {
@@ -413,7 +445,10 @@ impl Video {
                                         "Full screen"
                                     },
                                 )),
-                        ),
+                        )
+                        .when_some(self.notice.clone(), |d, text| {
+                            d.child(div().truncate().child(text))
+                        }),
                 ),
         )
     }

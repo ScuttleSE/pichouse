@@ -402,6 +402,15 @@ Albums and virtual albums can contain photos and videos. Manual tags apply to al
 Virtual album rules use the file modification date if a video has no capture date.
 If both dates are unknown, the video does not match a date rule.
 
+Use **Edit Rules** on a virtual album to combine these conditions with tags and other rules:
+
+- **Media type is**: Select **Photo** or **Video**. This rule works without video metadata.
+- **Duration at least** and **Duration at most**: Enter seconds with up to three decimal places. Both limits include the specified time.
+- **Video resolution is**: Enter the display width and height after rotation, for example `1920x1080`.
+- **Video codec is**: Enter the codec name from `ffprobe`, for example `hevc`, `h264` or `av1`. Letter case makes no difference.
+
+If a video lacks a value, it cannot match a rule for that value.
+
 Rotate and Export process only the photos in a mixed selection.
 **AI tag selected photo** uses the first selected photo in the view. It skips videos.
 The editor, face scanners and duplicate finder also skip videos.
@@ -413,13 +422,14 @@ Install `ffprobe` from the Debian `ffmpeg` package for video metadata. A backgro
 If `ffprobe` is unavailable, Pichouse still lists the files. Restart Pichouse after you install `ffprobe`.
 
 The grid and New Files request video thumbnails on demand. One worker extracts each frame with audio disabled.
-The worker requests a frame at 10% of the duration, up to 30 seconds. For clips shorter than one second, it uses the first frame.
+For automatic thumbnails, the worker requests a frame at 10% of the duration, up to 30 seconds. For clips shorter than one second, it uses the first frame.
 It uses the display rotation from the metadata and preserves the aspect ratio. The maximum dimensions are 640 × 640 pixels.
 If extraction fails, the cell shows **Video**.
 
 Each profile has a separate `video-thumbs.db`. All grid sizes use the same JPEG for a video.
-The cache checks the library ID, file size, modification time and display rotation. A cache hit requires no video file access.
-If you replace a video with a file of the same size and modification time, clear the video cache.
+The cache checks the library ID, file size, modification time, display rotation and selected position. A cache hit requires no video file access.
+The library clears the saved positions when it detects a change in size or modification time.
+It cannot detect a replacement with the same size and modification time. Use **Auto thumbnail** and **Start from beginning** in this case.
 Use **Settings → Thumbnails → Show Video Cache Size** to see the count and JPEG data size.
 **Clear Video Thumbnail Cache** preserves the photo caches and library metadata. Visible videos can generate new thumbnails immediately.
 
@@ -433,6 +443,18 @@ The time appears first. A separate decoder reads the preview without audio. A sl
 The viewer keeps up to 32 previews in memory for the current video. It saves no previews to disk.
 The controls hide after three seconds of playback without input. Move the pointer to show them again.
 The viewer keeps the volume and mute settings between videos until you exit Pichouse.
+
+After one second of playback, Pichouse can save the position in the current profile.
+It saves the position every five seconds, when you pause and when you close the video.
+When you open the video again, select **Resume at** or **Start from beginning**. Space and K select **Resume at**.
+Pichouse clears the position when playback reaches the end.
+
+Pause the video to select a frame. The following controls use the frame in the viewer. The timeline preview has a separate position.
+
+- **Save frame** writes a PNG beside the video. It uses the source resolution and applies display rotation.
+  Pichouse adds the frame time to the file name. If the file exists, Pichouse adds a number. The library indexes each new PNG.
+- **Set thumbnail** uses the frame in the grid and New Files. Each profile keeps its selection when you clear the thumbnail cache.
+- **Auto thumbnail** restores the automatic selection.
 
 | Key | Action in a video |
 | --- | --- |

@@ -2,6 +2,8 @@
 use anyhow::Result;
 mod extract;
 pub use extract::frame_at;
+#[cfg(any(feature = "alhazen", feature = "test-backend"))]
+pub use extract::selected_frame;
 mod metadata;
 pub use metadata::{probe, VideoMetadata};
 use std::{sync::Arc, time::Duration};

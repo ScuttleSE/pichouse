@@ -349,6 +349,11 @@ impl Root {
             }),
             cx.subscribe_in(&viewer, window, |this, _, ev: &ViewerEvent, window, cx| match ev {
                 ViewerEvent::Layout => cx.notify(),
+                ViewerEvent::SavedFrame(id) => {
+                    this.bg.update(cx, |b, _| b.enqueue_visible(vec![*id]));
+                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                    this.grid.update(cx, |g, cx| g.reload(cx));
+                }
                 ViewerEvent::Close => this.close_viewer(window, cx),
                 ViewerEvent::Rotate(id) => {
                     let id = *id;

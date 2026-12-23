@@ -68,6 +68,18 @@ CREATE TABLE IF NOT EXISTS video_metadata (
     failed INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS video_positions (
+    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    poster_us INTEGER,
+    resume_ms INTEGER
+);
+
+CREATE TRIGGER IF NOT EXISTS reset_video_positions AFTER UPDATE OF size, mod_time ON photos
+WHEN NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time
+BEGIN
+    DELETE FROM video_positions WHERE photo_id = NEW.id;
+END;
+
 -- Folder lookups. scan_state lets the "folder needs enrichment" check
 -- read the index only.
 CREATE INDEX IF NOT EXISTS idx_photos_folder_state ON photos(folder_id, scan_state);

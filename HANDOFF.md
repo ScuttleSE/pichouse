@@ -11,10 +11,11 @@ The user selected Alhazen. Do not repeat the engine evaluation.
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
 
-### Next session
+### Video milestone 4
 
-[Video milestone 4](https://git.hemmalab.se/scuttle/pichouse/milestone/40) has five open issues. The user has not selected the first issue.
-No milestone 4 implementation has started. I recommend a design review for #15 first.
+The user confirmed #15 in `b107fa7`. Gitea closed #15. The user requested the complete milestone and one test procedure.
+The combined build uses version `0.3.55` from CI commit `e981a46`. Keep `target/pichouse-video-15-1-linux-amd64` for comparison.
+Wait for the user to confirm the remaining four issues before you close them or [the milestone](https://git.hemmalab.se/scuttle/pichouse/milestone/40).
 
 | Issue | Requirements |
 | --- | --- |
@@ -24,26 +25,24 @@ No milestone 4 implementation has started. I recommend a design review for #15 f
 | [#28](https://git.hemmalab.se/scuttle/pichouse/issues/28) | Offer resume per profile. Clear completed positions. Handle file replacement and invalid times. |
 | [#31](https://git.hemmalab.se/scuttle/pichouse/issues/31) | Add virtual album rules for media type, duration, resolution and codec. Preserve existing albums. Test missing metadata and tag combinations. |
 
-For #15, review `src/ui/viewer_video/controls.rs` and `src/ui/viewer_video.rs` first.
-The timeline uses `SliderState`. A drag changes the displayed time. Release sends the seek to the active player.
-Preserve that distinction. Hover must never seek the active player. Review `playback/src/poster.rs` and `src/ui/video_thumbs.rs` for extraction and cancellation.
-Discuss NAS reads, decoder limits, request cancellation and image release before implementation. The viewer can scale frames to the window size.
-For #20, the displayed buffer can therefore have a lower resolution than the source.
+### Combined test procedure
 
-### Prompt for the next agent
+Use a writable test folder with an MP4, an MKV, a rotated video and a photo. Use a separate profile for replacement tests.
+The user also tests large videos on a NAS with Sway, Wayland and a Radeon RX 7900 XTX.
 
-```text
-Continue Pichouse development in /home/scuttle/pichouse. Read AGENTS.md, HANDOFF.md and GPUI_PORT.md first.
-Follow the repository rules. Use ASD-STE100 Strict. Check git status and the CI version commit on origin/main.
-Video milestones 1 to 3 are complete. Review https://git.hemmalab.se/scuttle/pichouse/milestone/40.
-Suggest a first issue. Consider #15 for timeline previews. The user has not selected the next issue yet.
-Keep Alhazen inside playback/. Use Playback. Preserve hardware decoding, fallback, audio, photo behavior and the existing caches.
-The user tests large MP4 and MKV files on a NAS with Sway, Wayland and a Radeon RX 7900 XTX.
-Preserve all local video-test/ changes. Never stage them. Keep existing test binaries.
-Give a short design proposal and the files that need changes. Wait for approval before edits.
-After approval, build a uniquely named release binary in target/. Give the user its absolute path.
-Commit and push completed work. Update Gitea. Wait for user confirmation before closing issues.
-```
+1. Move the pointer along the timeline during playback. Check that audio continues. Drag the slider. Check that playback seeks when you release it.
+2. Pause a rotated video. Select **Save frame** twice. Check both PNG files beside the video. Check orientation, source dimensions and one library row per file.
+3. Select **Set thumbnail**. Check the grid and New Files. Restart the app. Clear the video cache. Check the same thumbnail. Select **Auto thumbnail**.
+4. Close a video after several seconds. Open it again. Test **Resume at** and **Start from beginning**. Play to the end. Check that the prompt disappears.
+5. Check a second profile. Replace a test video with a different size. Run **Full Library Check**. Check that the old positions do not apply.
+6. Combine video rules with a tag in **Edit Rules**. Check inclusive limits, rotated resolution, missing metadata and an existing album.
+
+`src/ui/viewer_video/preview.rs` owns the silent preview worker. Only slider release sends a seek during a drag.
+`src/ui/viewer_video/actions.rs` uses the displayed timestamp. The viewer can reduce the frame size. `playback/src/extract.rs` decodes the selected frame again.
+The profile stores both choices in `video_positions`. The poster worker checks the selected timestamp before it reuses a JPEG.
+The tests compare decoded pixels at three positions. Set `PICHOUSE_VIEWER_CLIP` to an eight-second H.264 clip with changing frames.
+Use `cargo test --release --locked --manifest-path playback/Cargo.toml selected_source_frame -- --ignored --nocapture`.
+Use the two viewer test commands below with an eight-second clip at 25 fps. Both commands also test the poster worker.
 
 ### Milestone 3 results
 

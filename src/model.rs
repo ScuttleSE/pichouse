@@ -391,6 +391,11 @@ impl RuleMatch {
 /// The attribute a virtual-album rule matches on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleField {
+    MediaType,
+    DurationMin,
+    DurationMax,
+    Resolution,
+    VideoCodec,
     /// A tag the photo carries. `value` is the tag name.
     Tag,
     /// Earliest taken date (inclusive). `value` is a Unix timestamp (seconds).
@@ -413,6 +418,11 @@ impl RuleField {
     pub fn as_str(self) -> &'static str {
         match self {
             RuleField::Tag => "tag",
+            RuleField::MediaType => "media_type",
+            RuleField::DurationMin => "duration_min_ms",
+            RuleField::DurationMax => "duration_max_ms",
+            RuleField::Resolution => "video_resolution",
+            RuleField::VideoCodec => "video_codec",
             RuleField::DateFrom => "date_from",
             RuleField::DateTo => "date_to",
             RuleField::Filename => "filename",
@@ -427,6 +437,11 @@ impl RuleField {
     pub fn from_str(s: &str) -> Self {
         match s {
             "date_from" => RuleField::DateFrom,
+            "media_type" => RuleField::MediaType,
+            "duration_min_ms" => RuleField::DurationMin,
+            "duration_max_ms" => RuleField::DurationMax,
+            "video_resolution" => RuleField::Resolution,
+            "video_codec" => RuleField::VideoCodec,
             "date_to" => RuleField::DateTo,
             "filename" => RuleField::Filename,
             "path" => RuleField::Path,

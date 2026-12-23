@@ -402,6 +402,39 @@ fn map_rule(r: &rusqlite::Row) -> rusqlite::Result<VirtualRule> {
 /// Build one rule's SQL predicate over the `photos` table, pushing bound values.
 fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -> String {
     match rule.field {
+        RuleField::MediaType => match rule.value.as_str() {
+            "Video" => "media_type = 1".into(),
+            "Photo" => "media_type = 0".into(),
+            _ => "0".into(),
+        },
+        RuleField::DurationMin
+        | RuleField::DurationMax
+        | RuleField::Resolution
+        | RuleField::VideoCodec => {
+            let condition = match rule.field {
+                RuleField::DurationMin | RuleField::DurationMax => {
+                    let Some(ms) = rule.value.parse::<i64>().ok().filter(|ms| *ms >= 0) else {
+                        return "0".into();
+                    };
+                    params.push(Box::new(ms));
+                    if rule.field == RuleField::DurationMin {
+                        "duration_ms >= ?"
+                    } else {
+                        "duration_ms >= 0 AND duration_ms <= ?"
+                    }
+                }
+                RuleField::Resolution => {
+                    params.push(Box::new(rule.value.clone()));
+                    "width > 0 AND height > 0 AND (CASE WHEN rotation_cw IN (90,270) THEN height || 'x' || width ELSE width || 'x' || height END) = ?"
+                }
+                RuleField::VideoCodec => {
+                    params.push(Box::new(rule.value.clone()));
+                    "video_codec = ? COLLATE NOCASE"
+                }
+                _ => unreachable!(),
+            };
+            format!("(media_type=1 AND id IN (SELECT photo_id FROM video_metadata WHERE failed=0 AND {condition}))")
+        }
         RuleField::Tag => {
             params.push(Box::new(rule.value.clone()));
             "id IN (SELECT pt.photo_id FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id \
@@ -679,6 +712,71 @@ mod tests {
         assert_eq!(members(), [video]);
         assert!(lib.photo_ids_with_tag("summer").unwrap().is_empty());
         assert!(lib.search_photo_ids_by_tag("summ").unwrap().is_empty());
+        drop(lib);
+        cleanup(p);
+    }
+
+    #[test]
+    fn video_rules_with_missing_metadata_rotation_and_tags() {
+        let (lib, p) = temp_lib();
+        let fid = lib
+            .upsert_folder(&Folder {
+                path: "/tmp/vroot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let photo = mk_photo(&lib, fid, "a.png", 0);
+        let insert = |name: &str| {
+            lib.upsert_photo(&Photo {
+                folder_id: fid,
+                path: format!("/tmp/vroot/{name}"),
+                filename: name.into(),
+                is_video: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let video = insert("b.mp4");
+        let missing = insert("c.mkv");
+        lib.lock().execute("INSERT INTO video_metadata(photo_id,width,height,rotation_cw,duration_ms,video_codec) VALUES(?1,1920,1080,90,90500,'hevc')", [video]).unwrap();
+        lib.add_tags_to_photos(&[photo, video, missing], &["trip".into()])
+            .unwrap();
+        let album = lib.create_virtual_album("Clips", 0).unwrap();
+        let matches = |rules: &[VirtualRule]| {
+            lib.set_virtual_album_rules(album, RuleMatch::And, rules)
+                .unwrap();
+            let mut ids = lib
+                .photos_in_virtual_album(album)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(
+            matches(&[rule(RuleField::MediaType, RuleOp::Eq, "Photo")]),
+            [photo]
+        );
+        assert_eq!(
+            matches(&[rule(RuleField::MediaType, RuleOp::Eq, "Video")]),
+            [video, missing]
+        );
+        let rules = [
+            rule(RuleField::DurationMin, RuleOp::Gte, "90500"),
+            rule(RuleField::DurationMax, RuleOp::Lte, "90500"),
+            rule(RuleField::Resolution, RuleOp::Eq, "1080x1920"),
+            rule(RuleField::VideoCodec, RuleOp::Eq, "HEVC"),
+            rule(RuleField::Tag, RuleOp::Has, "trip"),
+        ];
+        for r in &rules[..4] {
+            assert_eq!(matches(std::slice::from_ref(r)), [video]);
+        }
+        assert_eq!(matches(&rules), [video]);
+        lib.remove_tag_from_photos(&[video], "trip").unwrap();
+        assert!(matches(&rules).is_empty());
+        assert!(matches(&[rule(RuleField::DurationMin, RuleOp::Gte, "90501")]).is_empty());
+        assert!(matches(&[rule(RuleField::DurationMax, RuleOp::Lte, "90499")]).is_empty());
         drop(lib);
         cleanup(p);
     }

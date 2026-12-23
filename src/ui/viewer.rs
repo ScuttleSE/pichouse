@@ -10,7 +10,7 @@ use pichouse::model::{Photo, PhotoEdit};
 
 use crate::shortcuts::Action;
 use crate::thumbs::to_render_image;
-use crate::viewer_video::{Fullscreen, Sound, Video, Worker};
+use crate::viewer_video::{VideoEvent, Sound, Video, Worker};
 use crate::Shared;
 
 const MAX_SIDE: u32 = 3000;
@@ -49,6 +49,7 @@ mod tests {
 }
 
 pub enum ViewerEvent {
+    SavedFrame(i64),
     Layout,
     Close,
     Rotate(i64),
@@ -169,9 +170,12 @@ impl Viewer {
         if let Some(p) = self.photos.get(self.index).filter(|p| p.is_video) {
             let full = self.video_fullscreen();
             let worker = self.worker.get_or_insert_with(|| Worker::new(self.shared.lib.clone()));
-            let video = cx.new(|cx| Video::new(worker, p, self.sound, self.focus.clone(), full, window, cx));
-            self.video_events = Some(cx.subscribe_in(&video, window, |v, _, _: &Fullscreen, window, cx| {
-                v.set_video_fullscreen(!v.video_fullscreen(), window, cx);
+            let video = cx.new(|cx| Video::new(worker, self.shared.clone(), p, self.sound, self.focus.clone(), full, window, cx));
+            self.video_events = Some(cx.subscribe_in(&video, window, |v, _, event: &VideoEvent, window, cx| {
+                match event {
+                    VideoEvent::Fullscreen => v.set_video_fullscreen(!v.video_fullscreen(), window, cx),
+                    VideoEvent::SavedFrame(id) => cx.emit(ViewerEvent::SavedFrame(*id)),
+                }
             }));
             self.video = Some(video);
         } else {

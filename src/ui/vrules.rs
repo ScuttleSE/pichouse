@@ -29,6 +29,11 @@ const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::Folder, "Folder id is"),
     (RuleField::Person, "Contains person"),
     (RuleField::Character, "Contains character"),
+    (RuleField::MediaType, "Media type is"),
+    (RuleField::DurationMin, "Duration at least (seconds)"),
+    (RuleField::DurationMax, "Duration at most (seconds)"),
+    (RuleField::Resolution, "Video resolution is"),
+    (RuleField::VideoCodec, "Video codec is"),
 ];
 
 /// Everything the editor needs, read in the background.
@@ -57,6 +62,7 @@ struct GroupState {
 type Loc = Option<usize>;
 
 struct RulesEditor {
+    media_types: Vec<String>,
     album_name: String,
     mode: RuleMatch,
     rows: Vec<RowState>,
@@ -84,6 +90,9 @@ fn placeholder(f: RuleField) -> &'static str {
         RuleField::Tag => "Tag name",
         RuleField::DateFrom | RuleField::DateTo => "YYYY-MM-DD",
         RuleField::Folder => "Folder id",
+        RuleField::DurationMin | RuleField::DurationMax => "Seconds, e.g. 90.5",
+        RuleField::Resolution => "1920x1080",
+        RuleField::VideoCodec => "h264, hevc or av1",
         _ => "",
     }
 }
@@ -91,6 +100,7 @@ fn placeholder(f: RuleField) -> &'static str {
 impl RulesEditor {
     fn new(data: Loaded, album_name: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut me = RulesEditor {
+            media_types: vec!["Photo".into(), "Video".into()],
             album_name: album_name.to_string(),
             mode: data.mode,
             rows: Vec::new(),
@@ -124,6 +134,7 @@ impl RulesEditor {
     fn names_for(&self, f: RuleField) -> Option<&Vec<String>> {
         match f {
             RuleField::Person => Some(&self.persons),
+            RuleField::MediaType => Some(&self.media_types),
             RuleField::Character => Some(&self.characters),
             _ => None,
         }
@@ -207,6 +218,17 @@ impl RulesEditor {
             RuleField::Folder => (RuleOp::Eq, raw.parse::<i64>().ok()?.to_string()),
             RuleField::Person => (RuleOp::Has, raw.clone()),
             RuleField::Character => (RuleOp::Has, raw.clone()),
+            RuleField::MediaType | RuleField::VideoCodec => (RuleOp::Eq, raw),
+            RuleField::Resolution => {
+                let (w,h) = raw.split_once(['x','X','×'])?;
+                let (w,h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+                if w == 0 || h == 0 { return None; }
+                (RuleOp::Eq, format!("{w}x{h}"))
+            }
+            RuleField::DurationMin | RuleField::DurationMax => {
+                let ms = seconds_to_ms(&raw)?;
+                (if field == RuleField::DurationMin { RuleOp::Gte } else { RuleOp::Lte }, ms.to_string())
+            }
         };
         Some(VirtualRule { id: 0, album_id, field, op, value })
     }
@@ -253,6 +275,7 @@ impl RulesEditor {
         let field_btn =
             Button::new(SharedString::from(format!("{key}-field"))).label(field_label(row.field)).dropdown_menu(
                 move |mut menu, _, _| {
+                    menu = menu.max_h(px(380.)).scrollable(true);
                     for (f, l) in FIELDS {
                         let ed = ed.clone();
                         let f = *f;
@@ -431,7 +454,18 @@ pub fn open_rules_editor(
                         let lib = lib.clone();
                         let on_saved = on_saved.clone();
                         Button::new("save").primary().label("Save").on_click(move |_, window, cx| {
-                            let (mode, rules, groups) = ed.read(cx).collect(album_id, cx);
+                            let editor = ed.read(cx);
+                            let invalid = editor.rows.iter().chain(editor.groups.iter().flat_map(|g| &g.rows))
+                                .any(|row| matches!(row.field, RuleField::DurationMin | RuleField::DurationMax | RuleField::Resolution | RuleField::VideoCodec)
+                                     && editor.collect_rule(album_id, row, cx).is_none());
+                            if invalid {
+                                ed.update(cx, |this, cx| {
+                                    this.error = Some("Check the video rules. Use seconds, a resolution such as 1920x1080, or a codec name.".into());
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            let (mode, rules, groups) = editor.collect(album_id, cx);
                             match lib.set_virtual_album_rules_grouped(album_id, mode, &rules, &groups) {
                                 Ok(_) => {
                                     window.close_dialog(cx);
@@ -461,12 +495,22 @@ pub fn open_rules_editor(
 /// The human-facing value for a rule (dates shown as YYYY-MM-DD).
 fn display_value(rule: &VirtualRule) -> String {
     match rule.field {
+        RuleField::DurationMin | RuleField::DurationMax => rule.value.parse::<u64>()
+            .map(|ms| format!("{}.{:03}", ms / 1000, ms % 1000).trim_end_matches('0').trim_end_matches('.').to_string()).unwrap_or_default(),
         RuleField::DateFrom | RuleField::DateTo => {
             let ts: i64 = rule.value.parse().unwrap_or(0);
             unix_to_date(ts)
         }
         _ => rule.value.clone(),
     }
+}
+
+fn seconds_to_ms(raw: &str) -> Option<i64> {
+    let (s, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let seconds = s.parse::<u64>().ok()?;
+    let ms = format!("{fraction:0<3}").parse::<u64>().ok()?;
+    seconds.checked_mul(1000)?.checked_add(ms)?.try_into().ok()
 }
 
 /// Parse a `YYYY-MM-DD` date into a Unix timestamp (UTC midnight). Returns
@@ -518,6 +562,16 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn video_seconds() {
+        assert_eq!(seconds_to_ms("90.5"), Some(90500));
+        assert_eq!(seconds_to_ms("0.001"), Some(1));
+        assert_eq!(seconds_to_ms("120"), Some(120000));
+        for raw in ["-1", "1.2324", "", "NaN", "999999999999999999"] {
+            assert_eq!(seconds_to_ms(raw), None);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn date_roundtrip() {
