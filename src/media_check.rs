@@ -155,8 +155,9 @@ mod tests {
             .unwrap();
         let db = base.join("library.db");
         let lib = Library::open_at(&db).unwrap();
+        lib.add_library_folder(folder.to_str().unwrap()).unwrap();
         assert_eq!(reconcile_one_dir(&lib, &folder).added.len(), 2);
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         assert_eq!(
             run(&lib, Mode::Quick, &cancel, |_, _, _| cancel
                 .store(true, Ordering::Relaxed))
@@ -184,7 +185,8 @@ mod tests {
         assert_eq!(run(&lib, Mode::Full, &cancel, |_, _, _| {}).unwrap(), 1);
         assert_eq!(fs::read(&damaged).unwrap(), b"broken JPEG");
         image::RgbImage::new(32, 32).save(&damaged).unwrap();
-        assert_eq!(reconcile_one_dir(&lib, &folder).updated.len(), 1);
+        let full = crate::reconcile::reconcile_all_with(&lib, &cancel, true);
+        assert_eq!(full.updated, vec![key.id]);
         lib.record_problem(key, Problem::Image, Some("Late error"));
         assert_eq!(lib.problem_counts().unwrap()[0], 0);
         assert_eq!(run(&lib, Mode::Quick, &cancel, |_, _, _| {}).unwrap(), 1);
