@@ -408,7 +408,7 @@ fn field(caption: &'static str, value: String) -> Div {
             .text_color(if problems { rgb(0xffbf80) } else { rgb(0xdddddd) }))
 }
 
-fn human_size(n: i64) -> String {
+pub(crate) fn human_size(n: i64) -> String {
     const UNIT: i64 = 1024;
     if n < UNIT {
         return format!("{n} B");

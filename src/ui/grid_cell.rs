@@ -73,7 +73,7 @@ fn style(state: Option<TagState>) -> (Rgba, &'static str) {
 /// The group name of a grid cell, for hover styles.
 pub const CELL_GROUP: &str = "thumb-cell";
 
-fn duration_label(ms: Option<i64>) -> String {
+pub(crate) fn duration_label(ms: Option<i64>) -> String {
     let Some(ms) = ms.filter(|v| *v >= 0) else { return "–:––".into() };
     let seconds = (ms / 1000).max(i64::from(ms > 0));
     if seconds >= 3600 {

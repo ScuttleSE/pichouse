@@ -545,7 +545,10 @@ Pichouse clears the result when the file size or modification time changes. Loca
 6. Repeat the import. The count of new matches should be zero if the library did not change.
 7. Right-click the test folder. Select **Identify via StashDB…**. Enter the API key in the application.
 8. Check the hashing and matching counts. Open **Tools → Review Stash Matches…**.
-9. Check the titles and distances before you accept or reject each match.
+9. Compare the local poster and file details with the proposed scene. Use **Previous** and **Next** to browse without a decision.
+10. Select **Load preview** to request the scene duration and cover from StashDB. Some scenes have no cover.
+11. Use **Play local video** for the system player. Use **Open scene** for the StashDB page in your browser.
+12. Check the title, duration and fingerprint distance. Select **Accept** or **Reject** to continue to the next match.
 
 The local import reads the Stash database without network access. Different files can share a scene ID.
 The online action sends perceptual hashes for eligible unmatched videos to stashdb.org.

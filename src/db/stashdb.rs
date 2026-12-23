@@ -15,22 +15,19 @@ const PHOTO_COLS: &str = "p.id, p.folder_id, p.path, p.filename, p.size, p.mod_t
      p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, \
      p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type";
 
-const STASH_MATCH_COLS: &str = "SELECT stash_scene_id, title, studio, release_date, performers, \
-     tags, source, distance, confirmed";
-
 fn map_stash_match(r: &rusqlite::Row) -> rusqlite::Result<StashMatch> {
-    let performers: String = r.get(4)?;
-    let tags: String = r.get(5)?;
+    let performers: String = r.get("performers")?;
+    let tags: String = r.get("tags")?;
     Ok(StashMatch {
-        stash_scene_id: r.get(0)?,
-        title: r.get(1)?,
-        studio: r.get(2)?,
-        release_date: r.get(3)?,
+        stash_scene_id: r.get("stash_scene_id")?,
+        title: r.get("title")?,
+        studio: r.get("studio")?,
+        release_date: r.get("release_date")?,
         performers: serde_json::from_str(&performers).unwrap_or_default(),
         tags: serde_json::from_str(&tags).unwrap_or_default(),
-        source: r.get(6)?,
-        distance: r.get::<_, Option<i64>>(7)?.map(|d| d as u32),
-        confirmed: r.get::<_, i64>(8)? != 0,
+        source: r.get("source")?,
+        distance: r.get::<_, Option<i64>>("distance")?.map(|d| d as u32),
+        confirmed: r.get("confirmed")?,
     })
 }
 
@@ -116,6 +113,7 @@ pub struct StashMatch {
 pub struct PendingMatch {
     pub photo: Photo,
     pub stash_match: StashMatch,
+    pub duration_ms: Option<i64>,
 }
 
 impl Library {
@@ -216,7 +214,7 @@ impl Library {
     pub fn stash_match(&self, photo_id: i64) -> Result<Option<StashMatch>> {
         let conn = self.read_lock();
         conn.query_row(
-            &format!("{STASH_MATCH_COLS} FROM stash_matches WHERE photo_id = ?1"),
+            "SELECT * FROM stash_matches WHERE photo_id = ?1",
             params![photo_id],
             map_stash_match,
         )
@@ -229,48 +227,31 @@ impl Library {
     pub fn unconfirmed_stashdb_api_matches(&self) -> Result<Vec<PendingMatch>> {
         let conn = self.read_lock();
         let sql = format!(
-            "SELECT {PHOTO_COLS} FROM photos p \
+            "SELECT {PHOTO_COLS}, m.*, v.duration_ms FROM photos p \
              JOIN stash_matches m ON m.photo_id = p.id \
+             LEFT JOIN video_metadata v ON v.photo_id = p.id \
              WHERE m.source = 'stashdb_api' AND m.confirmed = 0 \
-             ORDER BY m.matched_at DESC"
+             ORDER BY m.matched_at DESC, p.id"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let photos: Vec<Photo> = stmt.query_map([], map_photo)?.collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
-        let mut out = Vec::with_capacity(photos.len());
-        for photo in photos {
-            let m = conn
-                .query_row(
-                    &format!("{STASH_MATCH_COLS} FROM stash_matches WHERE photo_id = ?1"),
-                    params![photo.id],
-                    map_stash_match,
-                )
-                .optional()?;
-            if let Some(stash_match) = m {
-                out.push(PendingMatch { photo, stash_match });
-            }
-        }
-        Ok(out)
+        let rows = stmt.query_map([], |r| Ok(PendingMatch {
+            photo: map_photo(r)?, stash_match: map_stash_match(r)?, duration_ms: r.get("duration_ms")?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Accept a pending `"stashdb_api"` match.
-    pub fn confirm_stash_match(&self, photo_id: i64) -> Result<()> {
-        self.lock().execute(
-            "UPDATE stash_matches SET confirmed = 1 WHERE photo_id = ?1",
-            params![photo_id],
-        )?;
-        Ok(())
-    }
-
-    /// Keep the original lookup time when the user rejects a candidate.
-    pub fn reject_stash_match(&self, photo_id: i64) -> Result<()> {
+    /// A decision applies only to the pending scene that the user saw.
+    pub fn review_stash_match(&self, photo_id: i64, scene_id: &str, accept: bool) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        tx.execute("UPDATE stash_lookups SET result = 'Rejected' WHERE photo_id = ?1
-                    AND EXISTS (SELECT 1 FROM stash_matches WHERE photo_id = ?1 AND source = 'stashdb_api' AND confirmed = 0)", [photo_id])?;
-        tx.execute("DELETE FROM stash_matches WHERE photo_id = ?1 AND source = 'stashdb_api' AND confirmed = 0", [photo_id])?;
+        let action = if accept { "UPDATE stash_matches SET confirmed = 1" } else { "DELETE FROM stash_matches" };
+        let changed = tx.execute(&format!("{action} WHERE photo_id = ?1 AND stash_scene_id = ?2
+            AND source = 'stashdb_api' AND confirmed = 0"), params![photo_id, scene_id])? == 1;
+        if changed && !accept {
+            tx.execute("UPDATE stash_lookups SET result = 'Rejected' WHERE photo_id = ?1", [photo_id])?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
     pub fn stash_lookup(&self, photo_id: i64) -> Result<Option<(String, i64)>> {
@@ -685,7 +666,7 @@ mod tests {
         assert_eq!(status, "Matched");
         assert!(!queued(LookupMode::Normal));
         assert!(!queued(LookupMode::Retry));
-        lib.reject_stash_match(id).unwrap();
+        assert!(lib.review_stash_match(id, "s1", false).unwrap());
         assert_eq!(lib.stash_lookup(id).unwrap(), Some(("Rejected".into(), at)));
         assert!(!queued(LookupMode::Normal));
         assert!(queued(LookupMode::Retry));
@@ -710,7 +691,7 @@ mod tests {
         let lib = Library::open_at(&path).unwrap();
         assert_eq!(lib.stash_lookup(online).unwrap(), Some(("Matched".into(), 12345)));
         assert!(lib.stash_lookup(local).unwrap().is_none());
-        lib.reject_stash_match(online).unwrap();
+        assert!(lib.review_stash_match(online, "b", false).unwrap());
         drop(lib);
         let lib = Library::open_at(&path).unwrap();
         assert_eq!(lib.stash_lookup(online).unwrap(), Some(("Rejected".into(), 12345)));
@@ -1003,7 +984,10 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].photo.id, api_pid);
 
-        lib.confirm_stash_match(api_pid).unwrap();
+        assert_eq!(pending[0].duration_ms, Some(10_000));
+        assert!(!lib.review_stash_match(api_pid, "other", false).unwrap());
+        assert!(lib.review_stash_match(api_pid, "s1", true).unwrap());
+        assert!(!lib.review_stash_match(api_pid, "s1", false).unwrap());
         assert!(lib.unconfirmed_stashdb_api_matches().unwrap().is_empty());
         assert!(lib.stash_match(api_pid).unwrap().unwrap().confirmed);
     }
@@ -1014,7 +998,7 @@ mod tests {
         let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
         lib.insert_stash_match(pid, &scene("s1", "a.mp4", 1000, 10_000), "stashdb_api", Some(2))
             .unwrap();
-        lib.reject_stash_match(pid).unwrap();
+        assert!(lib.review_stash_match(pid, "s1", false).unwrap());
         assert!(lib.stash_match(pid).unwrap().is_none());
     }
 }

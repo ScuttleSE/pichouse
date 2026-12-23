@@ -5,6 +5,7 @@
 //! codegen crate.
 
 use std::sync::Mutex;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -86,6 +87,34 @@ pub struct Client {
     api_key: String,
 }
 
+#[derive(Deserialize)]
+struct ReviewResponse {
+    data: Option<ReviewData>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Deserialize)]
+struct ReviewData {
+    #[serde(rename = "findScene")]
+    scene: Option<ScenePreview>,
+}
+
+#[derive(Deserialize)]
+struct ScenePreview {
+    duration: Option<i64>,
+    images: Vec<Cover>,
+}
+
+#[derive(Deserialize)]
+struct Cover { url: String }
+
+fn cover_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https" && (host == "stashdb.org" || host.ends_with(".stashdb.org"))
+        && url.port().is_none() && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
 impl Client {
     pub fn new(api_key: &str) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
@@ -126,16 +155,26 @@ impl Client {
             .map(|h| vec![json!({"hash": format!("{h:x}"), "algorithm": "PHASH"})])
             .collect();
         let body = json!({"query": QUERY, "variables": {"fingerprints": fingerprints}});
+        let text = self.graphql(&body, cancelled)?;
+        Self::parse_response(&text, hashes.len())
+    }
 
-        let request = self.http.post(ENDPOINT).header("ApiKey", &self.api_key).json(&body);
+    fn request_slot(cancelled: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'static, Option<Instant>>> {
         // Keep the lock until the worker receives the complete response.
         let mut last = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() { return Err(Error::Cancelled); }
         let delay = request_delay(*last, Instant::now());
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
         if cancelled() { return Err(Error::Cancelled); }
         *last = Some(Instant::now());
+        Ok(last)
+    }
+
+    fn graphql(&self, body: &serde_json::Value, cancelled: &dyn Fn() -> bool) -> Result<String> {
+        let request = self.http.post(ENDPOINT).header("ApiKey", &self.api_key).json(body);
+        let last = Self::request_slot(cancelled)?;
         let resp = request.send()?;
         let status = resp.status();
         let text = resp.text()?;
@@ -143,7 +182,31 @@ impl Client {
         if !status.is_success() {
             return Err(Error::Status(status.as_u16(), text.chars().take(300).collect()));
         }
-        Self::parse_response(&text, hashes.len())
+        Ok(text)
+    }
+
+    /// Fetch only the scene that the user selected. Never send the API key to the image host.
+    pub fn review_preview(&self, id: &str, cancelled: &dyn Fn() -> bool) -> Result<(Option<i64>, Option<Vec<u8>>)> {
+        let body = json!({"query": "query Preview($id: ID!) { findScene(id: $id) { duration images { url } } }",
+                          "variables": {"id": id}});
+        let result: ReviewResponse = serde_json::from_str(&self.graphql(&body, cancelled)?)?;
+        if let Some(error) = result.errors.and_then(|v| v.into_iter().next()) {
+            return Err(Error::GraphQl(error.message));
+        }
+        let scene = result.data.and_then(|data| data.scene)
+            .ok_or_else(|| Error::GraphQl("Scene unavailable".into()))?;
+        let duration = scene.duration.and_then(|s| s.checked_mul(1000));
+        let Some(url) = scene.images.iter().find_map(|image| cover_url(&image.url)) else {
+            return Ok((duration, None));
+        };
+        let _slot = Self::request_slot(cancelled)?;
+        let response = self.http.get(url).send()?.error_for_status()?;
+        const MAX: u64 = 8 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        response.take(MAX + 1).read_to_end(&mut bytes)
+            .map_err(|_| Error::GraphQl("Cannot read the scene image".into()))?;
+        if bytes.len() as u64 > MAX { return Ok((duration, None)); }
+        Ok((duration, Some(bytes)))
     }
 
     fn parse_response(text: &str, expected: usize) -> Result<Vec<Vec<ScrapedScene>>> {
@@ -253,6 +316,16 @@ impl From<RawScene> for ScrapedScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_scene_preview_and_limits_image_hosts() {
+        let reply: ReviewResponse = serde_json::from_str(r#"{"data":{"findScene":{"duration":120,"images":[{"url":"https://cdn.stashdb.org/a.jpg"}]}}}"#).unwrap();
+        let scene = reply.data.unwrap().scene.unwrap();
+        assert_eq!(scene.duration, Some(120));
+        assert!(cover_url(&scene.images[0].url).is_some());
+        assert!(cover_url("https://otherstashdb.org/a.jpg").is_none());
+        assert!(cover_url("http://stashdb.org/a.jpg").is_none());
+    }
 
     #[test]
     fn cancelled_lookup_stops_before_the_request() {

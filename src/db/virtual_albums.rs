@@ -806,7 +806,7 @@ mod tests {
         let badges = lib.stash_badges(&ids).unwrap();
         assert_eq!(badges.matched, std::collections::HashSet::from([video]));
         assert_eq!(badges.fingerprinted, badges.matched);
-        lib.reject_stash_match(video).unwrap();
+        assert!(lib.review_stash_match(video, "s1", false).unwrap());
         assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "Rejected")]), [video]);
         assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "No lookup recorded")]), [missing]);
         let badges = lib.stash_badges(&ids).unwrap();

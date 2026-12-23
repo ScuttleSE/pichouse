@@ -641,6 +641,9 @@ Use `Library::stash_badges` for both grid badges. Refresh the grid and Pic Info 
 Keep the latest online result and UTC time in `stash_lookups`. Only online matches supply dates during migration.
 Normal identification skips misses and rejections for 30 days. API errors permit immediate retries. Manual retries exclude existing matches.
 Do not record a local fingerprint or a cancelled request as a failed lookup. Discard results for changed videos.
+`src/ui/root/stash_review.rs` displays one pending match. Keep the decision buttons in the dialog footer.
+Use the poster worker for the local video. Request the remote cover only when the user selects **Load preview**.
+Keep the API key on the GraphQL request. Check the scene ID before each decision.
 
 ## PTR tag database
 

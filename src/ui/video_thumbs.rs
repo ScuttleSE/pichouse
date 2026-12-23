@@ -117,6 +117,16 @@ impl Worker {
         rx
     }
 
+    pub fn review_poster(&self, p: &Photo, stop: Arc<AtomicBool>) -> impl std::future::Future<Output = Option<Image>> + 'static {
+        let jobs = self.jobs.clone();
+        let key = Key { id: p.id, size: p.size, mtime: p.mod_time };
+        async move {
+            let (tx, rx) = async_channel::bounded(1);
+            jobs.send(Job::Load(key, stop, tx)).await.ok()?;
+            rx.recv().await.ok().flatten()
+        }
+    }
+
     pub fn choose(&self, key: Key, choice: Option<i64>) -> Receiver<Result<(), String>> {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.jobs.try_send(Job::Choose(key, choice, tx));
