@@ -186,6 +186,7 @@ impl Root {
             cx.subscribe(&stash, |this, _, ev: &StashEvent, cx| match ev {
                 StashEvent::Status(m) => this.set_message(m.clone(), cx),
                 StashEvent::Done => {
+                    this.grid.update(cx, |g, cx| g.refresh_stash_matches(cx));
                     this.props.update(cx, |p, cx| p.refresh_stash_match(cx));
                     cx.notify();
                 }
@@ -1070,8 +1071,14 @@ impl Root {
                         ))
                         .child(Button::new(("stash-reject", photo_id as usize)).danger().label("Reject").on_click(
                             move |_, window, cx| {
-                                let _ = lib2.reject_stash_match(photo_id);
+                                if let Err(err) = lib2.reject_stash_match(photo_id) {
+                                    let _ = me2.update(cx, |r, cx| {
+                                        r.set_message(format!("Could not reject the Stash match: {err}"), cx);
+                                    });
+                                    return;
+                                }
                                 let _ = me2.update(cx, |r, cx| {
+                                    r.grid.update(cx, |g, cx| g.refresh_stash_matches(cx));
                                     r.props.update(cx, |p, cx| p.refresh_stash_match(cx));
                                 });
                                 window.refresh();

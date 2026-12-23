@@ -780,6 +780,12 @@ mod tests {
             matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]),
             [photo, missing]
         );
+        let ids = [photo, video, missing];
+        assert_eq!(lib.stash_matched_ids(&ids).unwrap(), std::collections::HashSet::from([video]));
+        lib.reject_stash_match(video).unwrap();
+        assert!(lib.stash_matched_ids(&ids).unwrap().is_empty());
+        assert!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]).is_empty());
+        assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]), ids);
         let rules = [
             rule(RuleField::DurationMin, RuleOp::Gte, "90500"),
             rule(RuleField::DurationMax, RuleOp::Lte, "90500"),

@@ -124,6 +124,7 @@ pub struct Grid {
     pub focus: FocusHandle,
     pub load_ms: u128,
     loading: bool,
+    stash_reload_pending: bool,
     generation: u64,
     enrich_asked: HashSet<i64>,
     cfg: CellCfg,
@@ -180,6 +181,7 @@ impl Grid {
             focus: cx.focus_handle(),
             load_ms: 0,
             loading: false,
+            stash_reload_pending: false,
             generation: 0,
             enrich_asked: HashSet::new(),
             cfg,
@@ -223,12 +225,21 @@ impl Grid {
         }
     }
 
+    pub fn refresh_stash_matches(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            self.stash_reload_pending = true;
+        } else {
+            self.reload(cx);
+        }
+    }
+
     fn load(&mut self, source: Source, keep: bool, cx: &mut Context<Self>) {
         log::debug!("grid: load {source:?} keep = {keep}");
         self.source = Some(source.clone());
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
+        self.stash_reload_pending = false;
         cx.notify();
         let lib = self.shared.lib.clone();
         let max_age = self.shared.prefs().new_max_age_secs();
@@ -285,6 +296,13 @@ impl Grid {
                 if this.generation != generation {
                     log::debug!("grid: stale result dropped");
                     return;
+                }
+                // Repeat the query with the original selection and scroll policy.
+                if this.stash_reload_pending {
+                    if let Some(src) = this.source.clone() {
+                        this.load(src, keep, cx);
+                        return;
+                    }
                 }
                 this.loading = false;
                 this.load_ms = ms;
