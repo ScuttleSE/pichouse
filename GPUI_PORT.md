@@ -6,7 +6,8 @@ and the list of open items.
 
 ## Build and test
 
-- Build: `cargo build --release`. The binary is `target/release/pichouse`.
+- Use Gitea Actions for builds and tests. Do not compile locally.
+- Use `pichouse-linux-amd64` from the [rolling release](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) for desktop tests.
 - The GPUI build needs Rust 1.100 or later and `libxkbcommon-x11-dev`.
 - No display is available on the build machine. The user runs the binary on
   a different machine and reports the results.
@@ -101,8 +102,9 @@ Phase 1 open items:
 - [ ] Show source folder shows an empty grid on the user machine. Get the
       `-vv` log lines `root: show folder` and `grid:` first.
 - [ ] Tag entry: keyboard navigation in the suggestion list.
-- [ ] Sidebar: multi-select, folder drop on a virtual album, unfile by a drop
-      on the New folders header.
+- [x] Sidebar: resize the sidebar and select multiple folders or albums. See `HANDOFF.md` for pending desktop checks.
+- [x] Sidebar: create one album per folder or one shared album for all selected folders.
+- [ ] Sidebar: drop a folder on a virtual album. Remove album membership with a drop on the New folders header.
 - [x] `nftree.rs` moved into `src/ui/`.
 
 Phase 2: settings dialog and all panes.
@@ -127,7 +129,7 @@ Phase 4: faces and characters.
 - [x] Scans, model downloads, regroup (part 3, `facescan.rs`,
       `stylefacescan.rs`). Untested. No auto scan after enrichment yet.
 - [x] Sidebar menus and drag for person and character groups. Untested.
-      "Add selected here" waits for sidebar multi-select.
+- [ ] Add **Add selected here** for person and character groups. Multiple selection currently covers folders and albums.
 - [x] Alt-hover preview on face tiles (`altpreview.rs`). Untested.
 - [ ] Face crops load for all tiles in an open section, not only visible ones.
       Low priority. The user sees no problem.

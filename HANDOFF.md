@@ -1,6 +1,46 @@
 # Handoff
 
-## Local video support, 23 December 2026
+## Current state, 23 December 2026
+
+**[Rolling build 0.3.59](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) is available.** Use `pichouse-linux-amd64` for desktop tests.
+Gitea [run 2649](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2649) passed for `0070619`. CI recorded version `0.3.59` in `9521219`.
+The user confirmed video milestones 1 to 4. The user has not confirmed the latest sidebar changes on the desktop.
+Gitea listed no open issues at handoff. The user did not select another task.
+
+### Next session
+
+1. Read `AGENTS.md`, this section and `GPUI_PORT.md`. Use ASD-STE100 Strict.
+2. Use Gitea Actions for builds and tests. Do not compile locally. Earlier commands below are historical references.
+3. Check `git status -sb` and `origin/main`. Preserve the unfinished OxideAV changes in `video-test/`, including untracked shader files.
+4. Ask for the sidebar test result if the user gives no new task. Wait for approval before file changes.
+5. Commit and push only the intended files. Check the CI run for the code commit. Markdown-only changes do not produce a new binary.
+
+### Sidebar changes
+
+| Commit | Gitea result | Change |
+| --- | --- | --- |
+| `21e2398` | [2647 passed](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2647) | Save sidebar width per profile. Show album paths under New folders. Hide unassigned folders with no present files. |
+| `727eb13` | [2648 passed](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2648) | Select multiple rows. Move them together. Show compatible actions. Confirm that album deletion preserves files on disk. |
+| `0070619` | [2649 passed](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2649) | Create a named album per folder or one shared album. Use CI/CD only. |
+
+`src/ui/sidebar/folder_albums.rs` selects the destination. `Library::create_albums_for_folders` in `src/db/albums.rs` checks each original membership.
+If a folder changed albums while the dialog was open, the transaction cancels all changes. The operation changes only the library database.
+The tests cover separate parents, shared parents, unassigned folders, unchanged paths and transaction rollback. CI does not operate the GUI.
+
+### Desktop checks for 0.3.59
+
+Use a test album and folders with at least one photo or video each.
+
+1. Drag the sidebar divider. Restart Pichouse. Check that the profile retains the width.
+2. Right-click **Spain** under **Travel**. Select **Create Album from Folder**. Expect `Travel → Spain (album) → Spain (folder)`.
+3. Select two folders with Ctrl-click. Select **Create One Album per Folder**. Check each name and original parent.
+4. Select a range with Shift-click. Select **Create One Album for All Folders…**. Check the destination. Cancel once. Repeat with a name.
+5. Check separate branches. The shared album uses the nearest common parent. An unassigned folder makes the destination **Top level**.
+6. Drag a selected parent and child to another album. Check that they stay together. Check that virtual albums use a separate selection.
+7. Delete a test album. Check that its files remain on disk. Check the parent labels under **New folders**.
+8. If a folder is already gone from disk, run **Tools → Full Library Check**. Check that **New folders** hides it. Missing file records remain available.
+
+## Video support history
 
 **[Video milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39) is closed. All four issues are closed.**
 The user confirmed the combined build and requested closure. CI set version `0.3.53` in `7a202d6`.
@@ -13,8 +53,8 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 
 ### Video milestone 4
 
-The user confirmed #15 in `b107fa7`. Gitea closed #15. The user requested the complete milestone and one test procedure.
-The combined build uses version `0.3.55` from CI commit `e981a46`. Keep `target/pichouse-video-15-1-linux-amd64` for comparison.
+The user confirmed #15 in `b107fa7`. Commit `7da95ee` added #20, #24, #28 and #31. Gitea runs 2645 and 2646 passed.
+The combined test binary used version `0.3.55`. CI published `0.3.56` for `7da95ee`. Preserve the earlier test binaries.
 The user confirmed the combined build. Gitea shows all five issues and [the milestone](https://git.hemmalab.se/scuttle/pichouse/milestone/40) as closed.
 
 | Issue | Requirements |
@@ -266,4 +306,4 @@ The user tests the release builds and reports bugs.
 - Tell the user the plan before you change files.
 - Get data before a fix. When a cause is not clear, ask one question.
 - Commit and push after each change.
-- Run `rm -rf target/debug/incremental` after a test cycle.
+- Use the rolling release for user tests. Do not build locally.

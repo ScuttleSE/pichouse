@@ -246,7 +246,7 @@ virtual albums when these tables are empty.
                          lookup.rs (read-only tag lookup), place.rs
                          (filesystem checks, move of ptr.db). See PTR_PLAN.md.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
-    HANDOFF.md           Milestone 3 results, milestone 4 scope, test commands and the next agent prompt.
+    HANDOFF.md           Latest verified release, sidebar tests, next session instructions and video history.
     playback/            Shared playback interface. Keep engine types and dependencies inside this crate.
                          The library uses the metadata and poster interfaces.
                          The metadata worker needs ffprobe at run time.
@@ -337,23 +337,18 @@ Use `Library::sidebar_folders` for the sidebar. Keep unassigned folders with no 
 Use the selected top-level nodes for moves. Reject the entire move if the destination is inside a selected album.
 For album creation, use every selected folder. Create the albums and change membership in one database transaction.
 
-The sidebar tree is in `src/ui/sidebar.rs`. The tree is a `TreeListModel` over
-string ids. Each id has a prefix, for example `album:<id>` or `valbum:<id>`.
-The tree persists its expansion in the DB under a settings key.
+`src/ui/sidebar/folder_albums.rs` handles the folder menu and the shared name dialog.
+`Library::create_albums_for_folders` checks each folder ID and its original album ID. Zero means unassigned.
+Separate albums use each folder name and original parent. A shared album uses the nearest common parent or the top level.
+Keep these changes in `library.db`. Album deletion also preserves files on disk.
 
-The "Virtual Albums" section is the template for a new section. Its header id
-is `VIRTUAL_HEADER_ID`. `reload` reads the DB into a `TreeData` struct and
-builds the root id list. `child_ids` maps a node id to its child ids.
-`node_label` gives a node its text and icon. `on_selection_changed` dispatches
-by id prefix.
+The GPUI sidebar is in `src/ui/sidebar.rs`. `Sidebar::reload` reads the database into `TreeData`.
+`Sidebar::rebuild` creates the visible `Row` list and removes hidden items from the selection.
+`Key::id` and `Key::parse` convert between keys and stored IDs. The `sidebar_expanded` setting stores expansion state.
 
-The "New Files" and "Missing Files" rows are leaf sections (no children). A
-leaf needs an id constant, a `TreeData` count field, a `reload` push when the
-count is over zero, a `node_label` branch, and an `on_selection_changed`
-dispatch. "Missing Files" lists photos with `missing = 1` and offers a
-right-click "Clear Missing Files…" action that calls `delete_missing_photos`.
-After a cleanup, `dialogs::remove_empty_albums` offers to remove the albums
-that the cleanup emptied. Settings has a "Remove Empty Albums…" button too.
+**New Files** and **Missing Files** have no children. `rebuild` adds each row when its count exceeds zero.
+**Missing Files** lists files with `missing = 1`. **Clear Missing Files…** calls `delete_missing_photos`.
+After cleanup, `Sidebar::offer_remove_empty` offers to remove empty albums and missing folders. Settings also has **Remove Empty Albums…**.
 `Library::empty_albums` in `src/db/albums.rs` selects "emptied" albums
 (folders but no photos) and "never filled" albums (no folders). A parent goes
 only when all of its sub-albums go.
@@ -366,36 +361,23 @@ current time to the setting `newfiles.cleared_at`
 (`Library::clear_new_files`). A photo is new only when its `added_at` is
 later than that time.
 
-The "New folders" section lists folders with no album membership. A root's
-FIRST scan auto-files every discovered folder into the disk-mirror album tree
-(`src/ui/albumtree.rs`, gated on `library_folders.first_scan_done_at` in
-`src/ui/actions.rs`). Later discoveries stay unassigned and appear here. The
-section is a tree built by `src/ui/nftree.rs`: unassigned folders nest under
-unassigned parent folder rows; parents with no folder row become synthetic
-`nfdir:<path>` nodes; a synthetic node left with one child collapses away; the
-chain stops at any ancestor of a filed folder or any library root. Each
-top-level new folder goes under a `nfparent:<path>` header for its stop point
-(the filed folder or root). A header never collapses. A drop of a header files
-each child as a separate drop. Clicking a
-synthetic node shows all photos under the directory
-(`Library::photos_under_dir`). Dragging a node onto an album files its whole
-unassigned subtree with nesting preserved (`Sidebar::move_new_folder_nodes`,
-`albumtree::file_subtree_under_album`).
+`src/ui/nftree.rs` groups unassigned folders under **New folders**. Directories without folder rows use `nfdir:<path>`.
+The chain stops at a filed folder, an ancestor of a filed folder or a library root. Each group uses a `nfparent:<path>` header.
+If filed children disagree about the album path, the header shows the location relative to the library root.
+`Sidebar::move_nodes` processes each child of a dropped header separately. `sidebar_albumtree::file_subtree_under_album` preserves nesting.
 
 To add a section, do these steps:
-1. Add id constants for the header and the item prefix.
-2. Add data fields to `TreeData` and fill them in `reload`.
-3. Push the header id to the root id list in `reload`.
-4. Handle the ids in `child_ids`, `node_label`, and `on_selection_changed`.
+1. Add the keys and their stored IDs.
+2. Add data fields to `TreeData`. Fill them in `reload`.
+3. Add visible rows in `rebuild`. Use `push_valbums` as a tree example.
+4. Check `row_icon`, `click`, `row_menu` and `render_rows`. Add selection and drag behavior where applicable.
 
 ### Squashed albums
 
 - `albums.squashed` (1 or 0) marks a squashed album. `migrate` adds the
   column. `Library::set_album_squashed` writes it.
-- `child_ids` returns no children for a squashed album.
-- A click on a squashed album calls `AppState::show_squashed_album`. The grid
-  source is `Source::SquashedAlbum`. It loads
-  `Library::photos_in_album_tree` (a recursive CTE over `parent_id`).
+- `Sidebar::push_albums` hides the children of a squashed album.
+- A click selects `Source::SquashedAlbum`. `Library::photos_in_album_tree` reads the album and its descendants.
 - A click on a normal album does not change the grid.
 
 ### Grid entry points
@@ -648,13 +630,10 @@ handoff.
 
 ## CI
 
-`.gitea/workflows/build.yaml` builds on push to `main` on the `debian-go` runner,
-reads the version from `Cargo.toml`, runs `cargo test --release` and `cargo build
---release`, and publishes a rolling pre-release with two assets
-(`pichouse-linux-amd64` and `ptr-sync-linux-amd64`) on both Gitea and GitHub
-(`ScuttleSE/pichouse`, under the `rolling` tag). Build-only — it does not launch
-the GUI. The runner host must have the system prerequisites installed (see above)
-plus a Rust toolchain (`cargo`).
+`.gitea/workflows/build.yaml` runs on the `debian-go` runner after a push to `main`. Rule three describes the Markdown exception.
+CI tests and builds the root package and `video-test`. It does not launch the GUI.
+The rolling release includes `pichouse-linux-amd64`, `ptr-sync-linux-amd64` and `video-test-linux-amd64`.
+Verify the run by its source commit. The CI version commit alone does not confirm that the build passed.
 
 `.gitea/workflows/release.yaml` is manual only (`workflow_dispatch`, run from
 the Gitea Actions UI with a version input) — see RULE THREE, Named release.
