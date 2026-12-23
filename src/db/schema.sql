@@ -68,6 +68,27 @@ CREATE TABLE IF NOT EXISTS video_metadata (
     failed INTEGER NOT NULL DEFAULT 0
 );
 
+-- One file can have several independent errors. Level 2 requires a full stream check.
+CREATE TABLE IF NOT EXISTS media_problems (
+    photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    kind INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    detail TEXT NOT NULL,
+    PRIMARY KEY (photo_id, kind, level)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS media_checks (
+    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    level INTEGER NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS reset_media_checks AFTER UPDATE OF size, mod_time, path ON photos
+WHEN NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time OR NEW.path <> OLD.path
+BEGIN
+    DELETE FROM media_problems WHERE photo_id = NEW.id;
+    DELETE FROM media_checks WHERE photo_id = NEW.id;
+END;
+
 CREATE TABLE IF NOT EXISTS video_positions (
     photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
     poster_us INTEGER,

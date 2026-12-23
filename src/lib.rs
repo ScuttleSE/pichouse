@@ -8,6 +8,7 @@ pub mod edit;
 pub mod face;
 pub mod immich;
 pub mod model;
+pub mod media_check;
 pub mod phash;
 pub mod ptr;
 pub mod reconcile;

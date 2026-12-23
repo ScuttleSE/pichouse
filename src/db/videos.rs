@@ -81,6 +81,7 @@ impl Library {
                 log::debug!("Video {id}: {e}");
             }
             let failed = result.is_err();
+            let error = result.as_ref().err().map(|e| format!("{e:#}"));
             let m: VideoMetadata = result.unwrap_or_default();
             let mut conn = self.lock();
             let tx = conn.transaction()?;
@@ -116,6 +117,8 @@ impl Library {
                 ],
             )?;
             tx.commit()?;
+            drop(conn);
+            self.record_problem(super::problems::Key { id, size, mtime }, super::problems::Problem::Metadata, error.as_deref());
             count += 1;
         }
         Ok(count)

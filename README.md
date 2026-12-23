@@ -403,6 +403,27 @@ driver and a Wayland or X11 session.
     cargo build
     cargo run
 
+## Problem Files
+
+Select **Tools → Check Media Files → Quick check** to find problems in the current profile.
+Pichouse decodes each local image. It checks video metadata and thumbnails and tries the viewer decoder.
+For seekable videos with a known duration of at least one second, it samples the start, middle and 90% position.
+Use **Full check** to also decode all video and audio streams with `ffmpeg`. This can take hours on a NAS.
+Both checks require `ffprobe` for videos. The checks do not change your media files.
+
+The status bar shows progress. Select **Cancel media check** to stop. An active file read or decoder operation can delay cancellation.
+Pichouse keeps completed results. It skips unchanged files that passed the requested check. It retries failures.
+The toolbar **Full check** checks the library against the disk. Use the **Tools** menu for media decoding.
+
+**Problem Files** appears in the sidebar when Pichouse records a problem. Select it to see all affected files.
+Expand the arrow to filter by video playback, image decoding, metadata, thumbnail or read errors.
+The total counts each file once. A file can appear in several categories. **Missing Files** remains separate.
+Use **Photos** or **Videos** to narrow the results. Select one file to see its errors in **Pic Info**.
+
+Pichouse also records errors during normal use. A missing decoder or a temporary read error can prevent playback of a valid file.
+A successful retry clears the corresponding error. Only a full check clears a stream error from a previous full check.
+If you replace a file, use the toolbar **Full check** to detect changes in size or modification time.
+
 ## Local video discovery
 
 Pichouse indexes MP4, MKV, MOV, M4V, WebM, MTS, M2TS and TS files by default.

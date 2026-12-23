@@ -136,7 +136,7 @@ fn from_library(
         .map_err(|e| e.to_string())?
         .ok_or("Video changed")?;
     let (path, rotation) = &source;
-    load(
+    let result = load(
         db,
         key,
         *rotation,
@@ -156,7 +156,11 @@ fn from_library(
             .map_err(|e| e.to_string())
         },
         || !cancelled() && lib.poster_source(key).ok().flatten().as_ref() == Some(&source),
-    )
+    );
+    if !cancelled() && !matches!(&result, Err(e) if e == "Stale video poster") {
+        lib.record_problem(key, pichouse::db::problems::Problem::Thumbnail, result.as_ref().err().map(String::as_str));
+    }
+    result
 }
 
 fn open(

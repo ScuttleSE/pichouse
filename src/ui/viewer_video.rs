@@ -50,6 +50,7 @@ impl Worker {
                 if let Err(error) = request.run(&lib) {
                     if !request.frames.is_closed() {
                         log::warn!("Video {}: {error}", request.key.id);
+                        lib.record_problem(request.key, pichouse::db::problems::Problem::Video, Some(&error));
                         let _ = request.frames.force_send(Err(error));
                     }
                 }
@@ -115,6 +116,7 @@ impl Request {
         let mut last_state = State::Loading;
         let mut last_update = Instant::now();
         let mut last_audio = false;
+        let mut first_frame = true;
         let mut stats = stats::Stats::new(self.key.id);
         while !self.frames.is_closed() {
             let commands = std::mem::take(&mut *self.pending.lock().unwrap());
@@ -141,6 +143,13 @@ impl Request {
                     break;
                 }
                 image = Some(prepare(&frame, rotation)?);
+                if first_frame {
+                    if let Some(lib) = lib {
+                        lib.record_problem(self.key, pichouse::db::problems::Problem::Video, None);
+                        lib.record_problem(self.key, pichouse::db::problems::Problem::Read, None);
+                    }
+                    first_frame = false;
+                }
                 pts = Some(frame.pts);
                 if let Some(s) = &mut stats {
                     s.ready(frame.pts);

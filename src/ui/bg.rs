@@ -327,6 +327,7 @@ impl Background {
 }
 
 fn enrich_one(lib: &Library, gen: &Generator, id: i64) -> i64 {
+    use pichouse::db::problems::Problem;
     let p = match lib.photo_by_id(id) {
         Ok(Some(p)) => p,
         _ => return 0,
@@ -337,17 +338,24 @@ fn enrich_one(lib: &Library, gen: &Generator, id: i64) -> i64 {
     let _ = lib.set_photo_scan_state(id, PhotoScanState::Enriching);
     match scan::enrich_file_with_image(std::path::Path::new(&p.path)) {
         Some((enr, decoded)) => {
+            lib.record_problem((&p).into(), Problem::Read, None);
             let _ = lib.enrich_photo(id, enr.taken_at, enr.width, enr.height, &enr.hash, enr.phash);
-            match decoded {
+            let result = match decoded {
                 Some(img) => {
-                    let _ = gen.cache_from_image(&enr.hash, img, p.orientation);
+                    lib.record_problem((&p).into(), Problem::Image, None);
+                    gen.cache_from_image(&enr.hash, img, p.orientation)
                 }
                 None => {
-                    let _ = gen.get(&enr.hash, std::path::Path::new(&p.path), p.orientation);
+                    gen.get(&enr.hash, std::path::Path::new(&p.path), p.orientation).map(|_| ())
                 }
+            };
+            match result {
+                Ok(()) => lib.record_problem((&p).into(), Problem::Thumbnail, None),
+                Err(e) => lib.record_problem((&p).into(), pichouse::media_check::image_error(&e), Some(&e.to_string())),
             }
         }
         None => {
+            lib.record_problem((&p).into(), Problem::Read, Some("Pichouse could not read the image file."));
             let _ = lib.set_photo_scan_state(id, PhotoScanState::Structured);
         }
     }

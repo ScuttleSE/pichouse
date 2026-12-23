@@ -47,6 +47,7 @@ mod tests {
 pub struct Properties {
     shared: Arc<Shared>,
     photos: Vec<Photo>,
+    problems: Vec<String>,
     image_index: Option<usize>,
     tags: Vec<GroupTag>,
     tab: Tab,
@@ -70,6 +71,7 @@ impl Properties {
             editor,
             shared,
             photos: Vec::new(),
+            problems: Vec::new(),
             image_index: None,
             tags: Vec::new(),
             tab: Tab::Info,
@@ -83,7 +85,16 @@ impl Properties {
         self.editor.update(cx, |e, cx| e.set_photo(one, window, cx));
         self.image_index = first_image(&photos);
         self.photos = photos;
+        self.refresh_problems(cx);
         self.reload_tags();
+        cx.notify();
+    }
+
+    pub fn refresh_problems(&mut self, cx: &mut Context<Self>) {
+        self.problems = match self.photos.as_slice() {
+            [p] if p.id > 0 => self.shared.lib.problem_details(p.id).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         cx.notify();
     }
 
@@ -193,6 +204,8 @@ impl Properties {
                     "—".to_string()
                 };
                 col.child(field("File Name", p.filename.clone()))
+                    .when(!self.problems.is_empty(), |d| d.child(
+                        field("Problems", self.problems.join("\n")).text_color(rgb(0xffbf80))))
                     .child(field("Location", dir))
                     .child(field("Dimensions", dims))
                     .child(field("File Size", human_size(p.size)))

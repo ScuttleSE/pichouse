@@ -456,9 +456,16 @@ impl Viewer {
                     let bytes = crate::immich_media::preview(&lib, &p.path)?;
                     return Some(to_render_image(image::load_from_memory(&bytes).ok()?.into_rgba8()));
                 }
-                pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, MAX_SIDE)
-                    .ok()
-                    .map(to_render_image)
+                use pichouse::db::problems::Problem;
+                let result = pichouse::thumb::decode_for_view(std::path::Path::new(&p.path), p.orientation, &edit, MAX_SIDE);
+                match &result {
+                    Ok(_) => {
+                        lib.record_problem((&p).into(), Problem::Read, None);
+                        lib.record_problem((&p).into(), Problem::Image, None);
+                    }
+                    Err(e) => lib.record_problem((&p).into(), pichouse::media_check::image_error(e), Some(&e.to_string())),
+                }
+                result.ok().map(to_render_image)
             });
             cx.spawn(async move |this, cx| {
                 let img = work.await;

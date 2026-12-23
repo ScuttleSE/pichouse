@@ -42,6 +42,8 @@ pub fn cell_for(size: i32) -> f32 {
 }
 
 pub struct Root {
+    media_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    media_progress: String,
     shared: Arc<Shared>,
     sidebar: Entity<Sidebar>,
     sidebar_width: f32,
@@ -111,6 +113,20 @@ impl Root {
             i.refresh_albums(cx);
             i.sync_all_down(cx);
         });
+        let problems = shared.lib.watch_problems();
+        cx.spawn(async move |this, cx| {
+            while problems.recv().await.is_ok() {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                let _ = problems.try_recv();
+                if this.update(cx, |r, cx| {
+                    r.sidebar.update(cx, |s, cx| s.refresh_problems(cx));
+                    r.props.update(cx, |p, cx| p.refresh_problems(cx));
+                    r.grid.update(cx, |g, cx| {
+                        if matches!(g.source, Some(Source::Problems(_))) { g.reload(cx); }
+                    });
+                }).is_err() { break }
+            }
+        }).detach();
         let changes = crate::watcher::start(shared.lib.clone());
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
@@ -461,6 +477,8 @@ impl Root {
         let sidebar_width = shared.lib.get_setting(pichouse::prefs::KEY_SIDEBAR_WIDTH, "")
             .ok().and_then(|s| s.parse::<u32>().ok()).map_or(DEFAULT_SIDEBAR, |w| w as f32);
         Root {
+            media_cancel: None,
+            media_progress: String::new(),
             shared,
             sidebar,
             sidebar_width,
@@ -828,12 +846,13 @@ impl Root {
         use gpui_kit::component::button::Button;
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
         let me = cx.entity().downgrade();
-        Button::new("tools").label("Tools").dropdown_menu(move |menu, _, cx| {
+        Button::new("tools").label("Tools").dropdown_menu(move |menu, window, cx| {
             let Some(root) = me.upgrade() else { return menu };
             let root = root.read(cx);
             let can_tag = !root.show_dedup && root.face_view.is_none()
                 && root.props.read(cx).selected_image().is_some();
-            let item = |label: &'static str, f: fn(&mut Root, &mut Window, &mut Context<Root>)| {
+            let me = me.clone();
+            let item = move |label: &'static str, f: fn(&mut Root, &mut Window, &mut Context<Root>)| {
                 let me = me.clone();
                 PopupMenuItem::new(label).on_click(move |_, window, cx| {
                     let _ = me.update(cx, |r, cx| f(r, window, cx));
@@ -870,7 +889,62 @@ impl Root {
                 );
             }))
             .item(item("Find Duplicates…", |r, window, cx| r.open_dedup(window, cx)))
+            .submenu("Check Media Files", window, cx, move |sub, _, _| {
+                use pichouse::media_check::Mode;
+                sub.item(item("Quick check", |r, _, cx| r.check_media(Mode::Quick, cx)))
+                    .item(item("Full check", |r, _, cx| r.check_media(Mode::Full, cx)))
+            })
         })
+    }
+
+    fn check_media(&mut self, mode: pichouse::media_check::Mode, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if self.media_cancel.is_some() { return }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.media_cancel = Some(cancel.clone());
+        self.media_progress = "Preparing the media check…".into();
+        cx.notify();
+        let lib = self.shared.lib.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let mut last = None::<std::time::Instant>;
+            let result = pichouse::media_check::run(&lib, mode, &cancel, |done, total, name| {
+                if tx.is_closed() { cancel.store(true, Ordering::Relaxed); return }
+                if last.is_none_or(|at| at.elapsed().as_millis() >= 200) {
+                    let name: String = name.chars().take(42).collect();
+                    let _ = tx.force_send((false, format!("{mode:?} check: {done}/{total}   {name}")));
+                    last = Some(std::time::Instant::now());
+                }
+            });
+            let message = match result {
+                Err(e) => format!("Media check stopped: {e}"),
+                Ok(n) if cancel.load(Ordering::Relaxed) => format!("Media check cancelled. Checked {n} files."),
+                Ok(n) => match lib.problem_counts() {
+                    Ok(counts) => format!("Checked {n} files. Problem files in the library: {}.", counts[0]),
+                    Err(e) => format!("Checked {n} files. Cannot count problems: {e}"),
+                },
+            };
+            let _ = tx.force_send((true, message));
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((done, message)) = rx.recv().await {
+                if this.update(cx, |r, cx| {
+                    if done {
+                        r.media_cancel = None;
+                        r.media_progress.clear();
+                        r.set_message(message, cx);
+                    } else {
+                        r.media_progress = message;
+                        cx.notify();
+                    }
+                }).is_err() || done { return }
+            }
+            let _ = this.update(cx, |r, cx| {
+                r.media_cancel = None;
+                r.media_progress.clear();
+                r.set_message("The media check stopped unexpectedly.".into(), cx);
+            });
+        }).detach();
     }
 
     fn immich_action(&mut self, a: ImmichAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -1051,7 +1125,16 @@ impl Root {
             .border_t_1()
             .border_color(rgb(0x303036))
             .child(div().flex_1().child(text))
-            .child(self.message.clone())
+            .child(if self.media_cancel.is_some() { self.media_progress.clone() } else { self.message.clone() })
+            .when_some(self.media_cancel.clone(), |d, cancel| {
+                d.child(div().id("cancel-media-check").ml_2().px_2().rounded_sm().cursor_pointer()
+                    .bg(rgb(0x2c2c33)).hover(|d| d.bg(rgb(0x3a3a44)))
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        r.media_progress = "Cancelling the media check…".into();
+                        cx.notify();
+                    })).child("Cancel media check"))
+            })
             .when(scanning, |d| {
                 d.child(
                     div()

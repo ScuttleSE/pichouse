@@ -354,6 +354,10 @@ The GPUI sidebar is in `src/ui/sidebar.rs`. `Sidebar::reload` reads the database
 `Key::id` and `Key::parse` convert between keys and stored IDs. The `sidebar_expanded` setting stores expansion state.
 
 **New Files** and **Missing Files** have no children. `rebuild` adds each row when its count exceeds zero.
+**Problem Files** uses `Source::Problems` and `src/db/problems.rs`. Count each present file once in the parent row.
+Keep errors separate by category and check level. Only a full check can clear a full stream error.
+`src/media_check.rs` checks files in batches. `playback/src/verify.rs` samples the viewer decoder and controls the full FFmpeg check.
+Keep media checks separate from the library check in `src/reconcile.rs`. Do not modify source files during checks.
 **Missing Files** lists files with `missing = 1`. **Clear Missing Files…** calls `delete_missing_photos`.
 After cleanup, `Sidebar::offer_remove_empty` offers to remove empty albums and missing folders. Settings also has **Remove Empty Albums…**.
 `Library::empty_albums` in `src/db/albums.rs` selects "emptied" albums

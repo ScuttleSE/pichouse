@@ -22,8 +22,8 @@ pub struct Request {
     pub path: PathBuf,
     pub rotation: i32,
     pub edit: PhotoEdit,
-    /// The library, for Immich assets. None for local photos.
-    pub lib: Option<Arc<pichouse::db::Library>>,
+    pub lib: Arc<pichouse::db::Library>,
+    pub key: pichouse::db::problems::Key,
 }
 
 #[derive(Default)]
@@ -166,8 +166,9 @@ pub fn pump<T: HasThumbs>(this: &mut T, cx: &mut Context<T>) {
 }
 
 fn load(gen: &Generator, r: &Request) -> Option<Arc<RenderImage>> {
-    if let Some(lib) = &r.lib {
-        let bytes = crate::immich_media::thumbnail(lib, &r.path.to_string_lossy())?;
+    use pichouse::db::problems::Problem;
+    if r.path.to_string_lossy().starts_with("immich://") {
+        let bytes = crate::immich_media::thumbnail(&r.lib, &r.path.to_string_lossy())?;
         let rgba = image::load_from_memory(&bytes).ok()?.into_rgba8();
         return Some(to_render_image(rgba));
     }
@@ -175,10 +176,14 @@ fn load(gen: &Generator, r: &Request) -> Option<Arc<RenderImage>> {
         Ok(b) => b,
         Err(e) => {
             log::debug!("thumbnail failed for {}: {e}", r.path.display());
+            r.lib.record_problem(r.key, pichouse::media_check::image_error(&e), Some(&e.to_string()));
             return None;
         }
     };
-    let rgba = image::load_from_memory(&jpeg).ok()?.into_rgba8();
+    let decoded = image::load_from_memory(&jpeg);
+    let error = decoded.as_ref().err().map(ToString::to_string);
+    r.lib.record_problem(r.key, Problem::Thumbnail, error.as_deref());
+    let rgba = decoded.ok()?.into_rgba8();
     Some(to_render_image(rgba))
 }
 

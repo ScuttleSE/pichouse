@@ -24,6 +24,7 @@ pub enum Source {
     VirtualAlbum(i64),
     NewFiles,
     Missing,
+    Problems(Option<pichouse::db::problems::Problem>),
     UnderDir(String, bool),
     Person(i64),
     Cluster(i64),
@@ -237,6 +238,7 @@ impl Grid {
                 Source::SquashedAlbum(id) => lib.photos_in_album_tree(id),
                 Source::VirtualAlbum(id) => lib.photos_in_virtual_album(id),
                 Source::Missing => lib.photos_missing(),
+                Source::Problems(kind) => lib.problem_files(kind),
                 Source::UnderDir(dir, unassigned) => lib.photos_under_dir(&dir, unassigned),
                 Source::NewFiles => lib
                     .new_photos_grouped(max_age)
@@ -696,7 +698,8 @@ impl Grid {
             path: p.path.clone().into(),
             rotation: p.orientation,
             edit: self.edit_of(p.id),
-            lib: p.path.starts_with("immich://").then(|| self.shared.lib.clone()),
+            lib: self.shared.lib.clone(),
+            key: p.into(),
         }
     }
 

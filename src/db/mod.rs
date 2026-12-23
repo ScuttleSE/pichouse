@@ -17,6 +17,7 @@ mod immich_thumbs;
 mod library;
 mod person_groups;
 mod presets;
+pub mod problems;
 mod style_face_thumbs;
 mod style_faces;
 pub mod tags;

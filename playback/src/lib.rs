@@ -1,6 +1,7 @@
 //! Playback interface for local video. The client owns the window and rendering.
 use anyhow::Result;
 mod extract;
+pub mod verify;
 pub use extract::frame_at;
 #[cfg(any(feature = "alhazen", feature = "test-backend"))]
 pub use extract::selected_frame;

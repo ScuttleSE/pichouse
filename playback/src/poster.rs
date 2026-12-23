@@ -15,7 +15,7 @@ pub fn poster(path: &Path, cancelled: impl Fn() -> bool) -> Result<Frame> {
     extract(player.as_mut(), cancelled)
 }
 
-fn extract(player: &mut dyn Playback, cancelled: impl Fn() -> bool) -> Result<Frame> {
+pub(crate) fn extract(player: &mut dyn Playback, cancelled: impl Fn() -> bool) -> Result<Frame> {
     let status = player.status();
     let target = status
         .duration

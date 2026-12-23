@@ -29,6 +29,7 @@ pub struct Library {
     /// Every write path that changes photo membership calls
     /// `invalidate_count_cache`.
     pub(super) count_cache: Mutex<CountCache>,
+    pub(super) problem_changes: Mutex<Option<async_channel::Sender<()>>>,
 }
 
 /// Cached sidebar aggregates with a coarse validity flag. `folder_counts` and
@@ -378,6 +379,13 @@ fn migrate(conn: &Connection) -> Result<()> {
             UPDATE photos SET width = 0, height = 0 WHERE id = NEW.id;
         END;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('media_problems.v1','1')", [])? == 1 {
+        tx.execute("INSERT OR IGNORE INTO media_problems(photo_id,kind,level,detail)
+            SELECT photo_id,?1,1,'Pichouse could not read the video metadata.' FROM video_metadata
+            WHERE failed=1 AND photo_id IN (SELECT id FROM photos)", [super::problems::Problem::Metadata as i64])?;
+    }
+    tx.commit()?;
     migrate_face_stats(conn)?;
     migrate_unassigned_faces(conn)?;
     Ok(())
@@ -674,6 +682,7 @@ impl Library {
             conn: Mutex::new(conn),
             read_conn: Mutex::new(read_conn),
             count_cache: Mutex::new(CountCache::default()),
+            problem_changes: Mutex::new(None),
         })
     }
 

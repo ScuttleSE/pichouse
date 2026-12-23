@@ -38,6 +38,7 @@ enum Key {
     NfParent(String),
     NewFiles,
     Missing,
+    Problems(Option<pichouse::db::problems::Problem>),
     Person(i64),
     PersonGroup(i64),
     Character(i64),
@@ -76,6 +77,7 @@ impl Key {
             Key::NfParent(p) => format!("{}{p}", nftree::NFPARENT_PREFIX),
             Key::NewFiles => "newfiles".into(),
             Key::Missing => "missingfiles".into(),
+            Key::Problems(kind) => format!("problems:{}", kind.map_or(0, |p| p as i64)),
         }
     }
 
@@ -84,6 +86,7 @@ impl Key {
             return Some(Key::Header("New folders"));
         }
         match id {
+            "problems:0" => return Some(Key::Problems(None)),
             "peopleheader" => return Some(Key::Header("People")),
             "charactersheader" => return Some(Key::Header("Characters")),
             "ignoredheader" => return Some(Key::Header("Ignored")),
@@ -262,6 +265,8 @@ enum Target {
 }
 
 pub struct Sidebar {
+    problems: pichouse::db::problems::Counts,
+    problem_generation: u64,
     /// The Immich albums per server. The root sets them.
     immich_albums: HashMap<i64, Vec<pichouse::model::ImmichAlbum>>,
     motion: crate::smoothscroll::MotionRef,
@@ -278,6 +283,8 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 impl Sidebar {
     pub fn new(shared: Arc<Shared>, cx: &mut Context<Self>) -> Self {
         let mut s = Sidebar {
+            problems: [0; 6],
+            problem_generation: 0,
             immich_albums: HashMap::new(),
             motion: Default::default(),
             shared,
@@ -406,8 +413,27 @@ impl Sidebar {
         d.immich_servers = lib.immich_servers().unwrap_or_default().into_iter().map(|s| (s.id, s.name)).collect();
         d.immich_linked = lib.linked_immich_folders().unwrap_or_default();
         self.data = d;
+        self.refresh_problems(cx);
         self.rebuild();
         cx.notify();
+    }
+
+    pub fn refresh_problems(&mut self, cx: &mut Context<Self>) {
+        self.problem_generation += 1;
+        let generation = self.problem_generation;
+        let lib = self.shared.lib.clone();
+        let work = cx.background_executor().spawn(async move { lib.problem_counts() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(counts) = work.await {
+                let _ = this.update(cx, |s, cx| {
+                    if generation == s.problem_generation && counts != s.problems {
+                        s.problems = counts;
+                        s.rebuild();
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     /// Reload after a DB change and tell the root.
@@ -513,6 +539,26 @@ impl Sidebar {
                 dir: None,
                 nav: None,
             });
+        }
+
+        if self.problems[0] > 0 {
+            rows.push(Row {
+                key: Key::Problems(None), depth: 0, label: "Problem Files".into(),
+                count: Some(self.problems[0]), has_children: true,
+                source: Some(Source::Problems(None)), dir: None, nav: None,
+            });
+            if self.expanded.contains(&Key::Problems(None)) {
+                for kind in pichouse::db::problems::Problem::ALL {
+                    let count = self.problems[kind as usize];
+                    if count > 0 {
+                        rows.push(Row {
+                            key: Key::Problems(Some(kind)), depth: 1, label: kind.label().into(),
+                            count: Some(count), has_children: false,
+                            source: Some(Source::Problems(Some(kind))), dir: None, nav: None,
+                        });
+                    }
+                }
+            }
         }
 
         if !d.unassigned.is_empty() {
@@ -1346,7 +1392,7 @@ impl Sidebar {
                     });
                 }
             }
-            Key::IgnoredFaces | Key::IgnoredChars => {}
+            Key::IgnoredFaces | Key::IgnoredChars | Key::Problems(_) => {}
             Key::Header(_) => {
                 menu = menu.item(mi(&sb, "New Virtual Album…", |s, w, cx| s.prompt_create_valbum(0, w, cx)));
             }
@@ -1664,7 +1710,7 @@ fn row_icon(key: &Key) -> gpui_kit::assets::IconName {
     use gpui_kit::assets::IconName as I;
     match key {
         Key::NewFiles => I::Inbox,
-        Key::Missing => I::CircleAlert,
+        Key::Missing | Key::Problems(_) => I::CircleAlert,
         Key::Header("Albums") | Key::Album(_) => I::Star,
         Key::Header("New folders") | Key::NfDir(_) | Key::NfParent(_) => I::FolderOpen,
         Key::Header("Virtual Albums") | Key::VAlbum(_) => I::GalleryVerticalEnd,
