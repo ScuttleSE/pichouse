@@ -56,6 +56,7 @@ unsafe extern "C" {
     fn ph_load() -> *const c_char;
     fn ph_open(
         path: *const c_char,
+        formats: *const c_char,
         audio: i32,
         info: *mut Info,
         cancelled: extern "C" fn(*const c_void) -> i32,
@@ -347,11 +348,13 @@ fn prepare(path: &Path, options: Config) -> anyhow::Result<(Input, Codecs, bool)
         anyhow::bail!("Missing FFmpeg library or function: {name}");
     }
     let path = CString::new(path.as_os_str().as_bytes())?;
+    let formats = CString::new(crate::metadata::LOCAL_FORMATS)?;
     let mut info = Info::default();
     let control = Arc::new(Control::default());
     let handle = unsafe {
         ph_open(
             path.as_ptr(),
+            formats.as_ptr(),
             (!options.disable_audio) as i32,
             &mut info,
             cancelled,

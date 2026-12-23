@@ -2,6 +2,9 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{path::Path, process::Command};
 
+// Use the same local container list for playback, metadata and full media checks.
+pub(crate) const LOCAL_FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,avi,asf,mpeg,flv";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,7 +63,7 @@ pub struct VideoMetadata {
 /// Call this function on a worker. Limit stream analysis and permit local files only.
 pub fn probe(path: &Path) -> Result<VideoMetadata> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,avi,asf,mpeg,flv",
+        .args(["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", LOCAL_FORMATS,
             "-probesize", "262144", "-analyzeduration", "500000", "-of", "json", "-show_entries",
             "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration:stream_disposition=attached_pic,default:stream_side_data=rotation:stream_tags=rotate", "-i"])
         .arg(path).output().context("Cannot start ffprobe")?;

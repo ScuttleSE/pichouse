@@ -46,7 +46,20 @@ pub fn open(path: PathBuf, options: Config) -> Result<Box<dyn Playback>> {
         );
         return legacy::open(&path, options);
     }
-    open_config(path, config(options))
+    match open_config(path.clone(), config(options)) {
+        Err(error) if retry_container(&error, options) => legacy::open(&path, options)
+            .map_err(|retry| anyhow::anyhow!("Alhazen: {error:#}. FFmpeg: {retry:#}")),
+        result => result,
+    }
+}
+
+// Retry only a container rejection during open. Do not reopen a NAS file after an I/O error.
+fn retry_container(error: &anyhow::Error, options: Config) -> bool {
+    !options.disable_external_decoders
+        && matches!(
+            error.downcast_ref::<alhazen_core::Error>(),
+            Some(alhazen_core::Error::Demux(_) | alhazen_core::Error::UnsupportedContainer)
+        )
 }
 
 fn open_config(path: PathBuf, mut cfg: PlayerConfig) -> Result<Box<dyn Playback>> {
@@ -84,6 +97,8 @@ impl Drop for Alhazen {
 
 #[cfg(test)]
 mod audio_tests;
+#[cfg(test)]
+mod fallback_tests;
 
 impl Playback for Alhazen {
     fn command(&self, command: Command) {

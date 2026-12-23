@@ -440,6 +440,9 @@ For AVI, WMV, MPG, MPEG and FLV, Pichouse loads the system FFmpeg libraries when
 The rolling build requires the FFmpeg 7 library versions from Debian 13. Install the `ffmpeg` package for these libraries and `ffprobe`.
 Pichouse reads the original file directly. It uses VA-API when available and supports software decoding.
 Alhazen controls playback and audio synchronization. A missing index can slow seeks on a NAS.
+For other video formats, Pichouse tries Alhazen first. If Alhazen rejects the container at open, Pichouse tries the FFmpeg libraries once.
+The viewer, thumbnails, timeline previews and frame extraction use this rule. If both readers fail, Pichouse reports both errors.
+The retry does not change the file. It cannot restore missing video data.
 For builds, install `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev` and `libswresample-dev`.
 
 Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New Files.

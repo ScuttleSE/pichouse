@@ -192,7 +192,9 @@ For video work, read `HANDOFF.md` before implementation. Video milestones 1 to 5
 For AVI, WMV, MPG, MPEG and FLV, use `playback/src/alhazen/legacy.rs` and `legacy.c`.
 FFmpeg reads the container and decodes packets. Alhazen 0.9.1 controls playback through `Player::open_with_demuxer`.
 Check that interface before an Alhazen update. Keep signed packet timestamps for frame reordering.
-Use `KEY_VIDEO_FORMATS_V3` for the migration. Keep existing formats on the original Alhazen path.
+Use `KEY_VIDEO_FORMATS_V3` for the migration. Try Alhazen first for existing formats.
+Retry only container errors at open with the FFmpeg libraries. Respect `disable_external_decoders`.
+Use `metadata::LOCAL_FORMATS` for FFmpeg playback, metadata and full checks. Keep the protocol list limited to local files.
 The build needs the FFmpeg development headers. Gitea can extract the Debian packages without sudo.
 Use `scan::video_candidate` for files on disk. Use `scan::is_video` for names in the database.
 Gitea runs `.gitea/test-video-formats.sh` with FFmpeg and ffprobe. Keep the metadata format list in `playback/src/metadata.rs` consistent with discovery.

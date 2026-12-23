@@ -68,7 +68,7 @@ void ph_close(Input *in) {
     free(in);
 }
 
-Input *ph_open(const char *path, int audio, Info *info, int (*cancelled)(const void *), const void *token) {
+Input *ph_open(const char *path, const char *formats, int audio, Info *info, int (*cancelled)(const void *), const void *token) {
     Input *in = calloc(1, sizeof(*in));
     if (!in) return NULL;
     in->fmt = api.avformat_alloc_context();
@@ -83,7 +83,7 @@ Input *ph_open(const char *path, int audio, Info *info, int (*cancelled)(const v
     in->fmt->flags |= AVFMT_FLAG_GENPTS;
     AVDictionary *opts = NULL;
     int rc = api.av_dict_set(&opts, "protocol_whitelist", "file", 0);
-    if (rc >= 0) rc = api.av_dict_set(&opts, "format_whitelist", "avi,asf,mpeg,flv", 0);
+    if (rc >= 0) rc = api.av_dict_set(&opts, "format_whitelist", formats, 0);
     if (rc >= 0) rc = api.avformat_open_input(&in->fmt, path, NULL, &opts);
     api.av_dict_free(&opts);
     if (rc < 0 || api.avformat_find_stream_info(in->fmt, NULL) < 0) goto fail;
