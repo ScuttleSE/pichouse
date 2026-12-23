@@ -190,7 +190,8 @@ are constants in that file.
 
 ## Build / run / test
 
-For video work, read `HANDOFF.md` before implementation. It contains the current issue and the local NASM path.
+For video work, read `HANDOFF.md` before implementation. It contains the milestone 4 issues and the local NASM path.
+Milestones 1 to 3 are complete. Confirm the next issue with the user. Keep preview requests separate from active playback seeks.
 The user tests local release binaries while CI runs. Keep each test build under a separate name in `target/`.
 Give the user the absolute path. Preserve the unfinished OxideAV experiment in `video-test/`. Never stage those local changes.
 Keep the playback engine inside `playback/`. Use `Photo.is_video` for photo-only actions. Videos can have an empty hash after metadata extraction.
@@ -252,7 +253,7 @@ virtual albums when these tables are empty.
                          lookup.rs (read-only tag lookup), place.rs
                          (filesystem checks, move of ptr.db). See PTR_PLAN.md.
     src/bin/ptr-sync.rs  CLI for the initial PTR sync (shares src/ptr/)
-    HANDOFF.md           Current video decisions, milestone 3 work order and tests. Read before video work.
+    HANDOFF.md           Milestone 3 results, milestone 4 scope, test commands and the next agent prompt.
     playback/            Shared playback interface. Keep engine types and dependencies inside this crate.
                          The library uses the metadata and poster interfaces.
                          The metadata worker needs ffprobe at run time.

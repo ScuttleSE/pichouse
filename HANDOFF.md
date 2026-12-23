@@ -1,31 +1,74 @@
 # Handoff
 
-## Current task: local video support, 22 December 2026
+## Local video support, 23 December 2026
 
-**[Video milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39): #17 is complete.**
-The user confirmed playback. FFmpeg showed the same unexpected frames in the source files. Commit `5b3b4a3` removes the diagnostics.
+**[Video milestone 3](https://git.hemmalab.se/scuttle/pichouse/milestone/39) is closed. All four issues are closed.**
+The user confirmed the combined build and requested closure. CI set version `0.3.53` in `7a202d6`.
+The user tested `/home/scuttle/pichouse/target/pichouse-video-29-linux-amd64` (0.3.52). Keep this binary for comparison.
 The user wants photos and videos in the same library. Most videos are MP4 or MKV files on a NAS.
 The user selected Alhazen. Do not repeat the engine evaluation.
 
 Read `AGENTS.md` and `GPUI_PORT.md` first. Check `git status -sb` before you edit files.
 Tell the user which files you plan to change and why. Wait for agreement as `AGENTS.md` requires.
 
-### Milestone 3 status
+### Next session
 
-Issues #21, #26 and #29 need user verification. Keep them open until the user confirms the results.
-Use `target/pichouse-video-29-linux-amd64` for all three issues. It includes audio, controls and measurements.
-Keep `target/pichouse-video-21-linux-amd64` and `target/pichouse-video-26-linux-amd64` for comparison.
+[Video milestone 4](https://git.hemmalab.se/scuttle/pichouse/milestone/40) has five open issues. The user has not selected the first issue.
+No milestone 4 implementation has started. I recommend a design review for #15 first.
+
+| Issue | Requirements |
+| --- | --- |
+| [#15](https://git.hemmalab.se/scuttle/pichouse/issues/15) | Show a preview and timestamp at the pointer on the timeline. Cancel obsolete requests. Limit memory. Preserve playback position and audio. |
+| [#20](https://git.hemmalab.se/scuttle/pichouse/issues/20) | Save the displayed frame at source resolution. Apply display rotation. Prevent overwrites. Verify that the library indexes the file once. |
+| [#24](https://git.hemmalab.se/scuttle/pichouse/issues/24) | Save a custom thumbnail position. Update the cache. Preserve the choice across restarts. Support the automatic thumbnail again. |
+| [#28](https://git.hemmalab.se/scuttle/pichouse/issues/28) | Offer resume per profile. Clear completed positions. Handle file replacement and invalid times. |
+| [#31](https://git.hemmalab.se/scuttle/pichouse/issues/31) | Add virtual album rules for media type, duration, resolution and codec. Preserve existing albums. Test missing metadata and tag combinations. |
+
+For #15, review `src/ui/viewer_video/controls.rs` and `src/ui/viewer_video.rs` first.
+The timeline uses `SliderState`. A drag changes the displayed time. Release sends the seek to the active player.
+Preserve that distinction. Hover must never seek the active player. Review `playback/src/poster.rs` and `src/ui/video_thumbs.rs` for extraction and cancellation.
+Discuss NAS reads, decoder limits, request cancellation and image release before implementation. The viewer can scale frames to the window size.
+For #20, the displayed buffer can therefore have a lower resolution than the source.
+
+### Prompt for the next agent
+
+```text
+Continue Pichouse development in /home/scuttle/pichouse. Read AGENTS.md, HANDOFF.md and GPUI_PORT.md first.
+Follow the repository rules. Use ASD-STE100 Strict. Check git status and the CI version commit on origin/main.
+Video milestones 1 to 3 are complete. Review https://git.hemmalab.se/scuttle/pichouse/milestone/40.
+Suggest a first issue. Consider #15 for timeline previews. The user has not selected the next issue yet.
+Keep Alhazen inside playback/. Use Playback. Preserve hardware decoding, fallback, audio, photo behavior and the existing caches.
+The user tests large MP4 and MKV files on a NAS with Sway, Wayland and a Radeon RX 7900 XTX.
+Preserve all local video-test/ changes. Never stage them. Keep existing test binaries.
+Give a short design proposal and the files that need changes. Wait for approval before edits.
+After approval, build a uniquely named release binary in target/. Give the user its absolute path.
+Commit and push completed work. Update Gitea. Wait for user confirmation before closing issues.
+```
+
+### Milestone 3 results
+
 The default build uses Alhazen. Only `playback/` imports the engine. The scanner and database still use the metadata interface and system `ffprobe`.
 The default engine can use VA-API or an external FFmpeg process. Linux audio uses the default device through the engine.
 The viewer still copies BGRA pixels into GPUI images. A blocked NAS open can delay the next open on the worker.
 
+- #17: Commit `0ac9504` added playback. FFmpeg showed the same unexpected opening frames in the source videos.
+  Commit `5b3b4a3` removed the diagnostics and restored the loading message.
 - #21: Commit `9f8fd95` enables audio. The simulated test below passed with 4,174 samples and a change in mean offset of 0.00 ms.
   A faster test consumed 10 ms of samples every 2 ms. It failed with a peak offset of 1.11 s. The normal callback interval passed.
-  A silent MKV and playback without an ALSA device passed. Check physical audio synchronization on the target machine.
+  A silent MKV and playback without an ALSA device passed. The user reported no synchronization problems.
 - #26: Commit `0c720a9` adds the controls. The worker passed three paused seeks, resume, playback end and replay.
-  Verify clicks, timeline drag, idle controls, keyboard focus, mute, full screen and photo navigation on Wayland. See README.md for keys.
-- #29: Use `-v` and collect `video-stats` lines for a large MP4 and MKV on the target NAS. Include several seeks.
-  Compare audio and video on a long clip. Check memory during repeated navigation. The build machine has no display.
+  See README.md for the controls and shortcuts.
+- #29: Commit `2cad734` added the substitute backend and `-v` measurements. The release suite passed 186 tests and skipped 11.
+  The playback suite passed four standard tests. The standalone client passed five tests.
+
+### Target measurements for #29
+
+The user tested on a Radeon RX 7900 XTX with Sway and Wayland. All nine file IDs used VA-API with audio active.
+The engine reported zero dropped frames. The viewer reported zero pending image replacements.
+The 27 seeks took 32.5 to 129.9 ms. The median was 92.3 ms. The mean was 83.3 ms.
+Most CPU samples ranged from 65.9% to 77.8% of one core. Repeated seeks used 105.1% to 106.5%. One sample reached 176.5%.
+Resident memory ranged from 403.6 to 911.4 MiB. Both samples during repeated seeks showed 424.9 MiB.
+The trace omitted container formats. It measured time to frame preparation. It did not measure compositor presentation or physical audio drift.
 
 ### Local measurements for #29
 
@@ -53,20 +96,6 @@ All 10 tests passed with each real container and with the substitute. The substi
 Cargo excluded `alhazen-core` from the substitute build. The same viewer and poster workers ran without source changes.
 The metadata tests still need `ffprobe`. Do not distribute the substitute build.
 
-### Original milestone 3 work order
-
-1. [#17](https://git.hemmalab.se/scuttle/pichouse/issues/17): Open local videos in the existing GPUI viewer. Test silent clips first.
-   Decode on a worker. Limit buffered frames. Respect timestamps, display rotation and aspect ratio.
-   Stop decoding when the viewer closes or the file changes. Reject late frames. Verify photo navigation.
-2. [#21](https://git.hemmalab.se/scuttle/pichouse/issues/21): Verify audio output and synchronization through the existing engine.
-   Check sample rates, channels, pause, resume, seeks and stale samples. Measure drift on a long clip.
-   Test silent clips and unavailable audio devices.
-3. [#26](https://git.hemmalab.se/scuttle/pichouse/issues/26): Add play, pause, timeline seeks, elapsed time, duration, volume, mute and full screen.
-   Hide idle controls. Document shortcuts. Test repeated seeks, playback end and mixed navigation.
-4. [#29](https://git.hemmalab.se/scuttle/pichouse/issues/29): Measure dropped frames, CPU use, memory use and seek latency on the target machine with MP4 and MKV files.
-   Test the viewer and thumbnails with a substitute backend. Verify that a backend change requires no viewer, scanner or database changes.
-   Record remaining dependencies and failures.
-
 ### Audio tests for #21
 
 The viewer uses the default output. The playback adapter selects the audio clock when output is available.
@@ -85,7 +114,7 @@ Set `PICHOUSE_SYNC_CLIP` to the absolute path of `sync.mp4`. Run this command in
 On a machine without an audio device, repeat the command with `unavailable_output` instead of `audio_clock`.
 Check audible synchronization separately on the target machine.
 
-### Original scope of #17
+### Viewer integration
 
 - `GridEvent::Open` and `NewFilesEvent::Open` in `src/ui/root.rs` pass the mixed list to the viewer.
   Review `play_slideshow` separately. Preserve the photo-only slideshow unless the user requests a change.
@@ -94,7 +123,7 @@ Check audible synchronization separately on the target machine.
 - Read `playback/src/lib.rs` and the existing client in `alhazen-test/`. The engine already controls timing, buffering and audio.
   Open playback on a worker. `Playback::poll` returns a due BGRA frame. Check rotation handling before you apply any transform.
   Release replaced GPUI images. Avoid waits on the UI thread when a file on the NAS opens or closes.
-- Discuss the design with the user before edits. Start with #17 only. Update Gitea after tests and user feedback.
+- Discuss the design with the user before edits. Update Gitea after tests and user feedback.
   Test rapid navigation and closure during loading. Check that stale frames cannot replace a later photo or video.
 
 ### Milestone 2 results
@@ -109,7 +138,7 @@ Check audible synchronization separately on the target machine.
 The user requested closure. Gitea shows [Milestone 2](https://git.hemmalab.se/scuttle/pichouse/milestone/41) and all four issues as closed.
 CI set `main` to 0.3.44 in `f0848b3`.
 The user did not report separate scrolling measurements. The build machine has no display. The user tests on Sway and Wayland.
-The last local binary is `target/pichouse-video-30-linux-amd64` (0.3.43). Preserve it for the user.
+The last milestone 2 binary is `target/pichouse-video-30-linux-amd64` (0.3.43). Preserve it for the user.
 The standard release suite passed 182 tests and skipped nine. Both video database tests passed with local clips.
 The thumbnail worker returned no frame for the rotated MPEG-4 Part 2 test clip. The H.264 version passed all three worker tests.
 Both clips had the same dimensions, rotation and duration. Use H.264 for the cache test. Issue #22 records both results.
@@ -134,12 +163,12 @@ Use these commands from the repository if the temporary installation still exist
 export PATH="/tmp/opencode/pichouse-tools/usr/bin:$PATH"
 cargo test --release --locked --offline
 cargo build --release --locked --offline --bin pichouse
-install -m 755 target/release/pichouse target/pichouse-video-29-rev2-linux-amd64
-target/pichouse-video-29-rev2-linux-amd64 --help
+install -m 755 target/release/pichouse "target/pichouse-video-${ISSUE:?}-${REVISION:?}-linux-amd64"
+"target/pichouse-video-${ISSUE}-${REVISION}-linux-amd64" --help
 rm -rf target/debug/incremental
 ```
 
-Use a new suffix for each revision. Give the user the absolute path and a short test procedure.
+Set `ISSUE` and `REVISION` before the build. Use a new suffix for each revision. Give the user the absolute path and a short test procedure.
 Check `origin/main` for a CI version commit before you start. Use a fast-forward merge when applicable. Do not change the version manually.
 
 ### Protect the working tree
@@ -200,7 +229,7 @@ Check `origin/main` for a CI version commit before you start. Use a fast-forward
    `Library::video_durations` reads cached durations in batches on a background thread.
    Keep video requests in `PosterViewport`. GPUI calls `render_rows` to measure row zero. Those calls can cancel valid requests.
 
-Defer custom posters, timeline previews, video AI and video duplicate detection. Do not remove either test app in this phase.
+Milestone 4 includes custom posters and timeline previews. Defer video AI and video duplicate detection. Keep both test applications.
 
 ### Additional tests
 
