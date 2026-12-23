@@ -58,8 +58,8 @@ unsafe extern "C" {
         path: *const c_char,
         audio: i32,
         info: *mut Info,
-        cancelled: extern "C" fn(*const Control) -> i32,
-        token: *const Control,
+        cancelled: extern "C" fn(*const c_void) -> i32,
+        token: *const c_void,
     ) -> Handle;
     fn ph_close(input: Handle);
     fn ph_read(input: Handle, packet: *mut Encoded) -> i32;
@@ -92,9 +92,9 @@ impl Control {
     }
 }
 
-extern "C" fn cancelled(token: *const Control) -> i32 {
+extern "C" fn cancelled(token: *const c_void) -> i32 {
     // Input holds this Arc until ph_close returns.
-    unsafe { (*token).stop.load(Relaxed) as i32 }
+    unsafe { (*token.cast::<Control>()).stop.load(Relaxed) as i32 }
 }
 
 struct Input {
@@ -355,7 +355,7 @@ fn prepare(path: &Path, options: Config) -> anyhow::Result<(Input, Codecs, bool)
             (!options.disable_audio) as i32,
             &mut info,
             cancelled,
-            Arc::as_ptr(&control),
+            Arc::as_ptr(&control).cast(),
         )
     };
     anyhow::ensure!(!handle.is_null(), "FFmpeg cannot read this video container");

@@ -108,6 +108,8 @@ fail:
 int ph_seek(Input *in, int64_t target) {
     in->deadline = api.av_gettime_relative() + 8000000;
     AVStream *v = in->fmt->streams[in->video];
+    // Program streams can start a packet between audio frames. Decode some earlier data for synchronization.
+    if (!strcmp(in->fmt->iformat->name, "mpeg")) target = target > 750000 ? target - 750000 : 0;
     int64_t ts = api.av_rescale_q(av_sat_add64(target, in->start), AV_TIME_BASE_Q, v->time_base);
     if (v->start_time != AV_NOPTS_VALUE && ts < v->start_time) ts = v->start_time;
     int rc = api.av_seek_frame(in->fmt, in->video, ts, AVSEEK_FLAG_BACKWARD);
@@ -150,7 +152,7 @@ typedef struct {
     struct SwsContext *scale;
     SwrContext *resample;
     int64_t next, step;
-    int audio, rate, format, channels;
+    int audio, rate, format, channels, resync;
 } Decoder;
 
 void ph_free(Decoder *d) {
@@ -212,6 +214,16 @@ void ph_flush(Decoder *d) {
     api.avcodec_flush_buffers(d->ctx);
     api.swr_free(&d->resample);
     d->next = 0;
+    d->resync = d->audio ? 16 : 0;
+}
+
+// Allow a limited number of incomplete packets after a seek. Report persistent errors to Alhazen.
+static int decode_result(Decoder *d, int rc) {
+    if (rc == AVERROR_INVALIDDATA && d->resync > 0) {
+        d->resync--;
+        return 0;
+    }
+    return rc;
 }
 
 int ph_send(Decoder *d, const uint8_t *data, int size, int key, int64_t pts, int64_t dts) {
@@ -224,7 +236,7 @@ int ph_send(Decoder *d, const uint8_t *data, int size, int key, int64_t pts, int
     p->pts = pts;
     p->dts = dts;
     if (key) p->flags |= AV_PKT_FLAG_KEY;
-    return api.avcodec_send_packet(d->ctx, p);
+    return decode_result(d, api.avcodec_send_packet(d->ctx, p));
 }
 
 typedef struct {
@@ -237,7 +249,8 @@ int ph_receive(Decoder *d, Picture *out) {
     api.av_frame_unref(d->cpu);
     int rc = api.avcodec_receive_frame(d->ctx, f);
     if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return 0;
-    if (rc < 0) return rc;
+    if (rc < 0) return decode_result(d, rc);
+    d->resync = 0;
     out->pts = f->best_effort_timestamp == AV_NOPTS_VALUE ? d->next : f->best_effort_timestamp;
     if (d->audio) {
         if (f->sample_rate <= 0 || f->nb_samples <= 0 || f->nb_samples > 1048576) return AVERROR_INVALIDDATA;
