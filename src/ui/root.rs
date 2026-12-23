@@ -23,6 +23,7 @@ use crate::stylefacescan::{StyleFaceScan, StyleScanEvent};
 use crate::aitag::{AiTagEvent, AiTagger};
 use crate::dedup::{DedupEvent, DedupView};
 use crate::ptrjobs::{PtrEvent, PtrJobs};
+use crate::stashjobs::{StashEvent, StashJobs};
 use crate::immich::{Immich, ImmichEvent, UploadSource, UploadTarget};
 use crate::sidebar::ImmichAction;
 use crate::Shared;
@@ -72,6 +73,7 @@ pub struct Root {
     ai: Entity<AiTagger>,
     dedup: Entity<DedupView>,
     ptr: Entity<PtrJobs>,
+    stash: Entity<StashJobs>,
     immich: Entity<Immich>,
     /// The duplicate results show in the center.
     show_dedup: bool,
@@ -108,6 +110,7 @@ impl Root {
         let ai = cx.new(|cx| AiTagger::new(shared.clone(), cx));
         let dedup = cx.new(|cx| DedupView::new(shared.clone(), cx));
         let ptr = cx.new(|cx| PtrJobs::new(shared.clone(), cx));
+        let stash = cx.new(|cx| StashJobs::new(shared.clone(), cx));
         let immich = cx.new(|cx| Immich::new(shared.clone(), cx));
         immich.update(cx, |i, cx| {
             i.refresh_albums(cx);
@@ -179,6 +182,13 @@ impl Root {
             cx.subscribe(&ptr, |this, _, ev: &PtrEvent, cx| match ev {
                 PtrEvent::Status(m) => this.set_message(m.clone(), cx),
                 PtrEvent::Done => cx.notify(),
+            }),
+            cx.subscribe(&stash, |this, _, ev: &StashEvent, cx| match ev {
+                StashEvent::Status(m) => this.set_message(m.clone(), cx),
+                StashEvent::Done => {
+                    this.props.update(cx, |p, cx| p.refresh_stash_match(cx));
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&dedup, window, |this, _, ev: &DedupEvent, window, cx| match ev {
                 DedupEvent::Status(m) => this.set_message(m.clone(), cx),
@@ -505,6 +515,7 @@ impl Root {
             ai,
             dedup,
             ptr,
+            stash,
             immich,
             show_dedup: false,
             pending_enrich: Vec::new(),
@@ -889,6 +900,14 @@ impl Root {
                 );
             }))
             .item(item("Find Duplicates…", |r, window, cx| r.open_dedup(window, cx)))
+            .separator()
+            .item(item("Import Stash metadata…", |r, window, cx| {
+                r.stash.update(cx, |s, cx| s.import_local(window, cx));
+            }))
+            .item(item("Identify remaining via stashdb.org…", |r, window, cx| {
+                r.stash.update(cx, |s, cx| s.backfill_remaining(window, cx));
+            }))
+            .item(item("Review Stash Matches…", |r, window, cx| r.open_stash_review(window, cx)))
             .submenu("Check Media Files", window, cx, move |sub, _, _| {
                 use pichouse::media_check::Mode;
                 sub.item(item("Quick check", |r, _, cx| r.check_media(Mode::Quick, cx)))
@@ -995,6 +1014,79 @@ impl Root {
             _ => None,
         };
         self.dedup.update(cx, |d, cx| d.open_dialog(folder, window, cx));
+    }
+
+    /// Review queue for probabilistic `stashdb_api` matches: Accept sets
+    /// `confirmed = 1`, Reject deletes the row. A `stash_local` match is
+    /// exact and never appears here. See issue #42 on the "Stash metadata
+    /// backfill" Gitea milestone.
+    fn open_stash_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::button::{Button, ButtonVariants};
+        use gpui_kit::component::WindowExt;
+        let lib = self.shared.lib.clone();
+        let me = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let pending = lib.unconfirmed_stashdb_api_matches().unwrap_or_default();
+            let mut body = div().flex().flex_col().gap_2().py_2().max_h(px(420.0)).overflow_y_scroll();
+            if pending.is_empty() {
+                body = body.child(
+                    div().text_color(rgb(0x888888)).child("No pending stashdb.org matches to review."),
+                );
+            }
+            for p in &pending {
+                let photo_id = p.photo.id;
+                let m = &p.stash_match;
+                let lib = lib.clone();
+                let me = me.clone();
+                let lib2 = lib.clone();
+                let me2 = me.clone();
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(0x303036))
+                        .child(
+                            div().flex_1().flex().flex_col().child(p.photo.filename.clone()).child(
+                                div().text_xs().text_color(rgb(0x888888)).child(format!(
+                                    "{} · {} · distance {}",
+                                    m.title.clone().unwrap_or_else(|| "—".into()),
+                                    m.studio.clone().unwrap_or_else(|| "—".into()),
+                                    m.distance.map(|d| d.to_string()).unwrap_or_else(|| "—".into()),
+                                )),
+                            ),
+                        )
+                        .child(Button::new(("stash-accept", photo_id)).label("Accept").on_click(
+                            move |_, window, cx| {
+                                let _ = lib.confirm_stash_match(photo_id);
+                                let _ = me.update(cx, |r, cx| {
+                                    r.props.update(cx, |p, cx| p.refresh_stash_match(cx));
+                                });
+                                window.refresh();
+                            },
+                        ))
+                        .child(Button::new(("stash-reject", photo_id)).danger().label("Reject").on_click(
+                            move |_, window, cx| {
+                                let _ = lib2.reject_stash_match(photo_id);
+                                let _ = me2.update(cx, |r, cx| {
+                                    r.props.update(cx, |p, cx| p.refresh_stash_match(cx));
+                                });
+                                window.refresh();
+                            },
+                        )),
+                );
+            }
+            dialog.title("Review Stash Matches").w(px(520.0)).child(body).footer(
+                div().flex().flex_row().justify_end().child(
+                    Button::new("close-stash-review")
+                        .label("Close")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+        });
     }
 
     fn set_message(&mut self, m: String, cx: &mut Context<Self>) {

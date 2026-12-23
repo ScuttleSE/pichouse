@@ -52,6 +52,7 @@ mod sidebar;
 mod sidebar_albumtree;
 mod sidebar_dialogs;
 mod sidebar_nftree;
+mod stashjobs;
 mod thumbs;
 mod video_thumbs;
 mod tagmanager;

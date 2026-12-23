@@ -92,7 +92,12 @@ CREATE TABLE IF NOT EXISTS stash_matches (
     tags TEXT NOT NULL DEFAULT '[]',
     source TEXT NOT NULL,
     distance INTEGER,
-    matched_at INTEGER NOT NULL
+    matched_at INTEGER NOT NULL,
+    -- A `stashdb_api` match is probabilistic: 1 once the user accepts it
+    -- in the review queue. A `stash_local` match never needs review (it
+    -- is exact on filename+size+duration, or a clean phash tie-break),
+    -- so this column is unused for it.
+    confirmed INTEGER NOT NULL DEFAULT 0
 );
 
 -- One file can have several independent errors. Level 2 requires a full stream check.

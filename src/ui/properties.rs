@@ -1,4 +1,5 @@
-//! The right-hand properties panel with "Pic Info", "Tags", and "Edit" tabs.
+//! The right-hand properties panel with "Pic Info", "Tags", "Edit", and
+//! (for a matched video) "Scene" tabs.
 
 #![allow(dead_code)]
 
@@ -8,6 +9,7 @@ use crate::tagentry::{TagEntry, TagEntryEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::db::tags::GroupTag;
+use pichouse::db::StashMatch;
 use pichouse::model::Photo;
 
 use crate::Shared;
@@ -17,6 +19,7 @@ enum Tab {
     Info,
     Tags,
     Edit,
+    Scene,
 }
 
 pub enum PropertiesEvent {
@@ -50,6 +53,7 @@ pub struct Properties {
     problems: Vec<String>,
     image_index: Option<usize>,
     tags: Vec<GroupTag>,
+    stash_match: Option<StashMatch>,
     tab: Tab,
     input: Entity<TagEntry>,
     pub editor: Entity<crate::editor::EditPanel>,
@@ -74,6 +78,7 @@ impl Properties {
             problems: Vec::new(),
             image_index: None,
             tags: Vec::new(),
+            stash_match: None,
             tab: Tab::Info,
             input,
             _subs: vec![sub],
@@ -87,7 +92,15 @@ impl Properties {
         self.photos = photos;
         self.refresh_problems(cx);
         self.reload_tags();
+        self.reload_stash_match();
         cx.notify();
+    }
+
+    fn reload_stash_match(&mut self) {
+        self.stash_match = match self.photos.as_slice() {
+            [p] if p.is_video && p.id != 0 => self.shared.lib.stash_match(p.id).ok().flatten(),
+            _ => None,
+        };
     }
 
     pub fn refresh_problems(&mut self, cx: &mut Context<Self>) {
@@ -104,6 +117,13 @@ impl Properties {
 
     pub fn refresh_tags(&mut self, cx: &mut Context<Self>) {
         self.reload_tags();
+        cx.notify();
+    }
+
+    /// Re-read the selected video's Stash match. Call after a Stash import
+    /// job finishes, so an already-open properties panel picks it up.
+    pub fn refresh_stash_match(&mut self, cx: &mut Context<Self>) {
+        self.reload_stash_match();
         cx.notify();
     }
 
@@ -181,6 +201,8 @@ impl Properties {
 
     fn active_tab(&self) -> Tab {
         if self.tab == Tab::Edit && self.video_only() {
+            Tab::Info
+        } else if self.tab == Tab::Scene && self.stash_match.is_none() {
             Tab::Info
         } else {
             self.tab
@@ -287,6 +309,29 @@ impl Properties {
             .child(self.input.clone())
             .child(list)
     }
+
+    /// The matched Stash scene's metadata, read-only. Never merged into
+    /// pichouse's own tags or People: see `src/db/stashdb.rs`.
+    fn scene_view(&self) -> Div {
+        let col = div().flex().flex_col().gap_2().p_2().text_sm();
+        let Some(m) = &self.stash_match else {
+            return col.text_color(rgb(0x888888)).child("No Stash match.");
+        };
+        let source = match m.source.as_str() {
+            "stash_local" => "Stash's local database",
+            "stashdb_api" => "stashdb.org",
+            other => other,
+        };
+        col.child(field("Title", m.title.clone().unwrap_or_else(|| "—".into())))
+            .child(field("Studio", m.studio.clone().unwrap_or_else(|| "—".into())))
+            .child(field("Date", m.release_date.clone().unwrap_or_else(|| "—".into())))
+            .child(field(
+                "Performers",
+                if m.performers.is_empty() { "—".into() } else { m.performers.join(", ") },
+            ))
+            .child(field("Tags", if m.tags.is_empty() { "—".into() } else { m.tags.join(", ") }))
+            .child(field("Source", source.to_string()))
+    }
 }
 
 impl Render for Properties {
@@ -296,7 +341,9 @@ impl Render for Properties {
             Tab::Info => self.info_view(),
             Tab::Tags => self.tags_view(cx),
             Tab::Edit => div().flex_1().min_h_0().child(self.editor.clone()),
+            Tab::Scene => self.scene_view(),
         };
+        let has_stash_match = self.stash_match.is_some();
         div()
             .size_full()
             .flex()
@@ -309,7 +356,8 @@ impl Render for Properties {
                     .flex_row()
                     .child(self.tab_button("Pic Info", Tab::Info, cx))
                     .child(self.tab_button("Tags", Tab::Tags, cx))
-                    .when(!video_only, |d| d.child(self.tab_button("Edit", Tab::Edit, cx))),
+                    .when(!video_only, |d| d.child(self.tab_button("Edit", Tab::Edit, cx)))
+                    .when(has_stash_match, |d| d.child(self.tab_button("Scene", Tab::Scene, cx))),
             )
             .child(body)
     }

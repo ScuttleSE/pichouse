@@ -12,6 +12,25 @@ use super::{library::map_photo, library::now, Library, Result};
 const PHOTO_COLS: &str = "id, folder_id, path, filename, size, mod_time, taken_at, \
      width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type";
 
+const STASH_MATCH_COLS: &str = "SELECT stash_scene_id, title, studio, release_date, performers, \
+     tags, source, distance, confirmed";
+
+fn map_stash_match(r: &rusqlite::Row) -> rusqlite::Result<StashMatch> {
+    let performers: String = r.get(4)?;
+    let tags: String = r.get(5)?;
+    Ok(StashMatch {
+        stash_scene_id: r.get(0)?,
+        title: r.get(1)?,
+        studio: r.get(2)?,
+        release_date: r.get(3)?,
+        performers: serde_json::from_str(&performers).unwrap_or_default(),
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        source: r.get(6)?,
+        distance: r.get::<_, Option<i64>>(7)?.map(|d| d as u32),
+        confirmed: r.get::<_, i64>(8)? != 0,
+    })
+}
+
 /// A video's filename and size must match exactly. Its duration may differ
 /// by this many milliseconds: Stash and pichouse probe with different
 /// tools, so exact equality is too strict for otherwise-identical files.
@@ -43,6 +62,18 @@ pub struct StashMatch {
     pub tags: Vec<String>,
     pub source: String,
     pub distance: Option<u32>,
+    /// Always `true` for a `"stash_local"` match (exact, never reviewed).
+    /// For a `"stashdb_api"` match, `true` once the user accepts it in the
+    /// review queue.
+    pub confirmed: bool,
+}
+
+/// One pending `"stashdb_api"` match, with the video it was matched to.
+/// Returned by [`Library::unconfirmed_stashdb_api_matches`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingMatch {
+    pub photo: Photo,
+    pub stash_match: StashMatch,
 }
 
 impl Library {
@@ -88,11 +119,15 @@ impl Library {
     ) -> Result<()> {
         let performers = serde_json::to_string(&scene.performers).unwrap_or_else(|_| "[]".into());
         let tags = serde_json::to_string(&scene.tags).unwrap_or_else(|_| "[]".into());
+        // A local match is exact (filename+size+duration, or a clean phash
+        // tie-break): nothing to review. Only an API match starts out
+        // unconfirmed.
+        let confirmed = source != "stashdb_api";
         let conn = self.lock();
         conn.execute(
             "INSERT OR REPLACE INTO stash_matches \
-             (photo_id, stash_scene_id, title, studio, release_date, performers, tags, source, distance, matched_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (photo_id, stash_scene_id, title, studio, release_date, performers, tags, source, distance, matched_at, confirmed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 photo_id,
                 scene.stash_id,
@@ -104,6 +139,7 @@ impl Library {
                 source,
                 distance.map(|d| d as i64),
                 now(),
+                confirmed,
             ],
         )?;
         Ok(())
@@ -113,26 +149,57 @@ impl Library {
     pub fn stash_match(&self, photo_id: i64) -> Result<Option<StashMatch>> {
         let conn = self.read_lock();
         conn.query_row(
-            "SELECT stash_scene_id, title, studio, release_date, performers, tags, source, distance \
-             FROM stash_matches WHERE photo_id = ?1",
+            &format!("{STASH_MATCH_COLS} FROM stash_matches WHERE photo_id = ?1"),
             params![photo_id],
-            |r| {
-                let performers: String = r.get(4)?;
-                let tags: String = r.get(5)?;
-                Ok(StashMatch {
-                    stash_scene_id: r.get(0)?,
-                    title: r.get(1)?,
-                    studio: r.get(2)?,
-                    release_date: r.get(3)?,
-                    performers: serde_json::from_str(&performers).unwrap_or_default(),
-                    tags: serde_json::from_str(&tags).unwrap_or_default(),
-                    source: r.get(6)?,
-                    distance: r.get::<_, Option<i64>>(7)?.map(|d| d as u32),
-                })
-            },
+            map_stash_match,
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Every `"stashdb_api"` match the user has not yet accepted or
+    /// rejected, newest first. Feeds the review queue.
+    pub fn unconfirmed_stashdb_api_matches(&self) -> Result<Vec<PendingMatch>> {
+        let conn = self.read_lock();
+        let sql = format!(
+            "SELECT {PHOTO_COLS} FROM photos p \
+             JOIN stash_matches m ON m.photo_id = p.id \
+             WHERE m.source = 'stashdb_api' AND m.confirmed = 0 \
+             ORDER BY m.matched_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let photos: Vec<Photo> = stmt.query_map([], map_photo)?.collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut out = Vec::with_capacity(photos.len());
+        for photo in photos {
+            let m = conn
+                .query_row(
+                    &format!("{STASH_MATCH_COLS} FROM stash_matches WHERE photo_id = ?1"),
+                    params![photo.id],
+                    map_stash_match,
+                )
+                .optional()?;
+            if let Some(stash_match) = m {
+                out.push(PendingMatch { photo, stash_match });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Accept a pending `"stashdb_api"` match.
+    pub fn confirm_stash_match(&self, photo_id: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE stash_matches SET confirmed = 1 WHERE photo_id = ?1",
+            params![photo_id],
+        )?;
+        Ok(())
+    }
+
+    /// Reject a pending `"stashdb_api"` match: delete the row entirely, so
+    /// the video is eligible to be matched again later.
+    pub fn reject_stash_match(&self, photo_id: i64) -> Result<()> {
+        self.lock().execute("DELETE FROM stash_matches WHERE photo_id = ?1", params![photo_id])?;
+        Ok(())
     }
 
     /// Library video rows with no `stash_matches` row yet. Feeds the
@@ -189,13 +256,18 @@ impl Library {
     /// the scene's own phash wins, if that distance is at most
     /// [`HAMMING_THRESHOLD`]. No qualifying candidate leaves the scene
     /// unmatched rather than guessing.
+    ///
+    /// `on_progress(done, total)` is called once per scene, whatever the
+    /// outcome, so the caller can show a running count.
     pub fn import_stash_scenes(
         &self,
         scenes: &[StashScene],
         stash_phash: impl Fn(&Library, &Photo) -> Option<u64>,
+        mut on_progress: impl FnMut(usize, usize),
     ) -> Result<ImportStats> {
         let mut stats = ImportStats::default();
-        for scene in scenes {
+        let total = scenes.len();
+        for (i, scene) in scenes.iter().enumerate() {
             let candidates =
                 self.videos_by_filename_size_duration(&scene.basename, scene.size, scene.duration_ms)?;
             match candidates.as_slice() {
@@ -223,6 +295,7 @@ impl Library {
                     }
                 }
             }
+            on_progress(i + 1, total);
         }
         Ok(stats)
     }
@@ -296,7 +369,7 @@ mod tests {
         let (lib, folder_id) = setup();
         let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
         let stats = lib
-            .import_stash_scenes(&[scene("s1", "a.mp4", 1000, 10_000)], |_, _| None)
+            .import_stash_scenes(&[scene("s1", "a.mp4", 1000, 10_000)], |_, _| None, |_, _| {})
             .unwrap();
         assert_eq!(stats, ImportStats { matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 });
         let m = lib.stash_match(pid).unwrap().unwrap();
@@ -310,7 +383,7 @@ mod tests {
     fn no_candidate_is_skipped() {
         let (lib, _) = setup();
         let stats = lib
-            .import_stash_scenes(&[scene("s1", "missing.mp4", 1000, 10_000)], |_, _| None)
+            .import_stash_scenes(&[scene("s1", "missing.mp4", 1000, 10_000)], |_, _| None, |_, _| {})
             .unwrap();
         assert_eq!(stats, ImportStats { matched: 0, skipped_no_candidate: 1, skipped_ambiguous: 0 });
     }
@@ -325,9 +398,11 @@ mod tests {
         let mut s = scene("s1", "a.mp4", 1000, 10_000);
         s.phash = Some(0);
         let stats = lib
-            .import_stash_scenes(&[s], move |_, p| {
-                Some(if p.id == close { 0 } else { u64::MAX })
-            })
+            .import_stash_scenes(
+                &[s],
+                move |_, p| Some(if p.id == close { 0 } else { u64::MAX }),
+                |_, _| {},
+            )
             .unwrap();
         assert_eq!(stats, ImportStats { matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 });
         assert!(lib.stash_match(close).unwrap().is_some());
@@ -343,9 +418,21 @@ mod tests {
         s.phash = Some(0);
         // Every candidate is far from the scene's phash: no winner.
         let stats = lib
-            .import_stash_scenes(&[s], |_, _| Some(u64::MAX))
+            .import_stash_scenes(&[s], |_, _| Some(u64::MAX), |_, _| {})
             .unwrap();
         assert_eq!(stats, ImportStats { matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 1 });
+    }
+
+    #[test]
+    fn progress_is_reported_once_per_scene() {
+        let (lib, folder_id) = setup();
+        mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        let scenes =
+            [scene("s1", "a.mp4", 1000, 10_000), scene("s2", "missing.mp4", 1000, 10_000)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        lib.import_stash_scenes(&scenes, |_, _| None, |done, total| seen.borrow_mut().push((done, total)))
+            .unwrap();
+        assert_eq!(seen.into_inner(), vec![(1, 2), (2, 2)]);
     }
 
     #[test]
@@ -360,5 +447,44 @@ mod tests {
         assert_eq!(m.source, "stashdb_api");
         assert_eq!(m.distance, Some(3));
         assert_eq!(m.performers, vec!["Performer One".to_string()]);
+        assert!(!m.confirmed, "an API match starts out unconfirmed");
+    }
+
+    #[test]
+    fn local_matches_start_out_confirmed() {
+        let (lib, folder_id) = setup();
+        let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        lib.insert_stash_match(pid, &scene("s1", "a.mp4", 1000, 10_000), "stash_local", None)
+            .unwrap();
+        assert!(lib.stash_match(pid).unwrap().unwrap().confirmed);
+    }
+
+    #[test]
+    fn review_queue_lists_only_unconfirmed_api_matches() {
+        let (lib, folder_id) = setup();
+        let api_pid = mk_video(&lib, folder_id, "api.mp4", 1000, 10_000);
+        let local_pid = mk_video(&lib, folder_id, "local.mp4", 1000, 10_000);
+        lib.insert_stash_match(api_pid, &scene("s1", "api.mp4", 1000, 10_000), "stashdb_api", Some(2))
+            .unwrap();
+        lib.insert_stash_match(local_pid, &scene("s2", "local.mp4", 1000, 10_000), "stash_local", None)
+            .unwrap();
+
+        let pending = lib.unconfirmed_stashdb_api_matches().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].photo.id, api_pid);
+
+        lib.confirm_stash_match(api_pid).unwrap();
+        assert!(lib.unconfirmed_stashdb_api_matches().unwrap().is_empty());
+        assert!(lib.stash_match(api_pid).unwrap().unwrap().confirmed);
+    }
+
+    #[test]
+    fn rejecting_a_match_deletes_it() {
+        let (lib, folder_id) = setup();
+        let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        lib.insert_stash_match(pid, &scene("s1", "a.mp4", 1000, 10_000), "stashdb_api", Some(2))
+            .unwrap();
+        lib.reject_stash_match(pid).unwrap();
+        assert!(lib.stash_match(pid).unwrap().is_none());
     }
 }

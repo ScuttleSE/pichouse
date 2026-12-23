@@ -1,0 +1,256 @@
+//! Blocking GraphQL client for the stashdb.org stash-box API.
+//!
+//! Hand-written request/response structs, deserialized with serde, the
+//! same style as `src/immich/client.rs` and `src/ptr/client.rs`. No GraphQL
+//! codegen crate.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::json;
+
+/// The stashdb.org stash-box endpoint. Fixed: this client talks to no
+/// other stash-box site.
+const ENDPOINT: &str = "https://stashdb.org/graphql";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A stashdb.org client error.
+#[derive(Debug)]
+pub enum Error {
+    Http(reqwest::Error),
+    /// A non-2xx HTTP status, with a short excerpt of the body.
+    Status(u16, String),
+    /// The GraphQL response's own `errors` array was non-empty.
+    GraphQl(String),
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Http(e) => write!(f, "http: {e}"),
+            Error::Status(code, body) => write!(f, "stashdb.org http {code}: {body}"),
+            Error::GraphQl(msg) => write!(f, "stashdb.org: {msg}"),
+            Error::Json(e) => write!(f, "json: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Http(e)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::Json(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// One scene stashdb.org returned as a fingerprint-match candidate.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScrapedScene {
+    pub id: String,
+    pub title: Option<String>,
+    pub release_date: Option<String>,
+    pub studio: Option<String>,
+    pub tags: Vec<String>,
+    pub performers: Vec<String>,
+    /// Every `PHASH`-algorithm fingerprint stashdb.org stored for this
+    /// scene. Other algorithms (for example `MD5`) are not returned here:
+    /// this milestone only ever compares by phash Hamming distance.
+    pub phashes: Vec<u64>,
+}
+
+pub struct Client {
+    http: reqwest::blocking::Client,
+    api_key: String,
+}
+
+impl Client {
+    pub fn new(api_key: &str) -> Result<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .user_agent(format!("pichouse/{}", crate::version::VERSION))
+            .timeout(HTTP_TIMEOUT)
+            .build()?;
+        Ok(Self { http, api_key: api_key.to_string() })
+    }
+
+    /// Batched `findScenesBySceneFingerprints`: one 64-bit phash per video
+    /// in, one candidate-scene list per video out, in the same order.
+    pub fn find_by_fingerprints(&self, hashes: &[u64]) -> Result<Vec<Vec<ScrapedScene>>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One single-element inner list per video: this milestone only
+        // ever queries by one algorithm (PHASH), one hash per video.
+        let fingerprints: Vec<_> = hashes
+            .iter()
+            .map(|h| vec![json!({"hash": format!("{h:x}"), "algorithm": "PHASH"})])
+            .collect();
+        let body = json!({"query": QUERY, "variables": {"fingerprints": fingerprints}});
+
+        let resp = self.http.post(ENDPOINT).header("ApiKey", &self.api_key).json(&body).send()?;
+        let status = resp.status();
+        let text = resp.text()?;
+        if !status.is_success() {
+            return Err(Error::Status(status.as_u16(), text.chars().take(300).collect()));
+        }
+        let parsed: GraphQlResponse = serde_json::from_str(&text)?;
+        if let Some(errors) = parsed.errors {
+            let msg = errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ");
+            return Err(Error::GraphQl(msg));
+        }
+        let data = parsed
+            .data
+            .ok_or_else(|| Error::GraphQl("no data in a successful response".into()))?;
+        Ok(data
+            .find_scenes_by_scene_fingerprints
+            .into_iter()
+            .map(|scenes| scenes.into_iter().map(ScrapedScene::from).collect())
+            .collect())
+    }
+}
+
+const QUERY: &str = "query FindByFingerprints($fingerprints: [[FingerprintQueryInput!]!]!) { \
+    findScenesBySceneFingerprints(fingerprints: $fingerprints) { \
+        id title release_date studio { name } tags { name } \
+        performers { performer { name } } \
+        fingerprints { hash algorithm } \
+    } }";
+
+#[derive(Deserialize)]
+struct GraphQlResponse {
+    data: Option<Data>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+#[derive(Deserialize)]
+struct GraphQlError {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Data {
+    #[serde(rename = "findScenesBySceneFingerprints")]
+    find_scenes_by_scene_fingerprints: Vec<Vec<RawScene>>,
+}
+
+#[derive(Deserialize)]
+struct RawScene {
+    id: String,
+    title: Option<String>,
+    release_date: Option<String>,
+    studio: Option<RawStudio>,
+    #[serde(default)]
+    tags: Vec<RawTag>,
+    #[serde(default)]
+    performers: Vec<RawPerformerCredit>,
+    #[serde(default)]
+    fingerprints: Vec<RawFingerprint>,
+}
+
+#[derive(Deserialize)]
+struct RawStudio {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RawTag {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RawPerformerCredit {
+    performer: RawPerformer,
+}
+
+#[derive(Deserialize)]
+struct RawPerformer {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RawFingerprint {
+    hash: String,
+    algorithm: String,
+}
+
+impl From<RawScene> for ScrapedScene {
+    fn from(r: RawScene) -> Self {
+        ScrapedScene {
+            id: r.id,
+            title: r.title,
+            release_date: r.release_date,
+            studio: r.studio.map(|s| s.name),
+            tags: r.tags.into_iter().map(|t| t.name).collect(),
+            performers: r.performers.into_iter().map(|p| p.performer.name).collect(),
+            phashes: r
+                .fingerprints
+                .into_iter()
+                .filter(|f| f.algorithm == "PHASH")
+                .filter_map(|f| u64::from_str_radix(&f.hash, 16).ok())
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_successful_response_with_one_candidate_per_video() {
+        let body = r#"{
+            "data": {
+                "findScenesBySceneFingerprints": [
+                    [{
+                        "id": "scene-1",
+                        "title": "A Scene",
+                        "release_date": "2020-01-01",
+                        "studio": {"name": "Acme"},
+                        "tags": [{"name": "tag-a"}],
+                        "performers": [{"performer": {"name": "Performer One"}}],
+                        "fingerprints": [
+                            {"hash": "ff", "algorithm": "PHASH"},
+                            {"hash": "deadbeef", "algorithm": "MD5"}
+                        ]
+                    }],
+                    []
+                ]
+            }
+        }"#;
+        let parsed: GraphQlResponse = serde_json::from_str(body).unwrap();
+        assert!(parsed.errors.is_none());
+        let data = parsed.data.unwrap();
+        assert_eq!(data.find_scenes_by_scene_fingerprints.len(), 2);
+        let scene = ScrapedScene::from(
+            data.find_scenes_by_scene_fingerprints.into_iter().next().unwrap().into_iter().next().unwrap(),
+        );
+        assert_eq!(scene.id, "scene-1");
+        assert_eq!(scene.studio.as_deref(), Some("Acme"));
+        assert_eq!(scene.tags, vec!["tag-a".to_string()]);
+        assert_eq!(scene.performers, vec!["Performer One".to_string()]);
+        // Only the PHASH fingerprint survives; the MD5 one is filtered out.
+        assert_eq!(scene.phashes, vec![0xffu64]);
+    }
+
+    #[test]
+    fn graphql_errors_are_reported_as_an_error_not_empty_data() {
+        let body = r#"{"data": null, "errors": [{"message": "invalid api key"}]}"#;
+        let parsed: GraphQlResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.errors.unwrap()[0].message, "invalid api key");
+    }
+
+    #[test]
+    fn hash_encodes_lowercase_hex_with_no_padding() {
+        // Matches Go's strconv.FormatUint(hash, 16): unpadded, lowercase.
+        assert_eq!(format!("{:x}", 255u64), "ff");
+        assert_eq!(format!("{:x}", 0u64), "0");
+    }
+}
