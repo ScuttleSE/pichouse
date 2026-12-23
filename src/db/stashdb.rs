@@ -46,6 +46,9 @@ const HAMMING_THRESHOLD: u32 = 8;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ImportStats {
     pub matched: usize,
+    /// Already recorded in `stash_matches` from an earlier run; not
+    /// reprocessed (see [`Library::scene_already_matched`]).
+    pub already_matched: usize,
     /// The scene's file is not present in pichouse at all.
     pub skipped_no_candidate: usize,
     /// More than one candidate, and no phash tie-break resolved it.
@@ -106,6 +109,20 @@ impl Library {
             v.push(row?);
         }
         Ok(v)
+    }
+
+    /// Whether a scene is already recorded in `stash_matches`. Lets a
+    /// re-run of the local import skip scenes it already resolved, instead
+    /// of redoing every lookup (and, for an ambiguous tie, every phash
+    /// comparison) on each run.
+    pub fn scene_already_matched(&self, stash_scene_id: &str) -> Result<bool> {
+        let conn = self.read_lock();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stash_matches WHERE stash_scene_id = ?1)",
+            params![stash_scene_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(Into::into)
     }
 
     /// Record a scene's match on one video. `source` is `"stash_local"` or
@@ -246,7 +263,9 @@ impl Library {
 
     /// Match every `scene` against the library by filename, size and
     /// duration, inserting a `stash_matches` row (`source = "stash_local"`)
-    /// for each scene that resolves to exactly one video.
+    /// for each scene that resolves to exactly one video. A scene already
+    /// recorded from an earlier run is skipped (see
+    /// [`Library::scene_already_matched`]), so a re-run only does new work.
     ///
     /// When a scene's file matches more than one video (for example
     /// duplicate copies in different folders), `stash_phash` breaks the tie:
@@ -269,6 +288,11 @@ impl Library {
         let mut stats = ImportStats::default();
         let total = scenes.len();
         for (i, scene) in scenes.iter().enumerate() {
+            if self.scene_already_matched(&scene.stash_id)? {
+                stats.already_matched += 1;
+                on_progress(i + 1, total);
+                continue;
+            }
             let candidates =
                 self.videos_by_filename_size_duration(&scene.basename, scene.size, scene.duration_ms)?;
             match candidates.as_slice() {
@@ -372,7 +396,7 @@ mod tests {
         let stats = lib
             .import_stash_scenes(&[scene("s1", "a.mp4", 1000, 10_000)], |_, _| None, |_, _| {})
             .unwrap();
-        assert_eq!(stats, ImportStats { matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 });
+        assert_eq!(stats, ImportStats { matched: 1, already_matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 0 });
         let m = lib.stash_match(pid).unwrap().unwrap();
         assert_eq!(m.stash_scene_id, "s1");
         assert_eq!(m.source, "stash_local");
@@ -381,12 +405,31 @@ mod tests {
     }
 
     #[test]
+    fn rerun_skips_a_scene_already_matched() {
+        let (lib, folder_id) = setup();
+        mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        let s = scene("s1", "a.mp4", 1000, 10_000);
+        let first = lib.import_stash_scenes(&[s.clone()], |_, _| None, |_, _| {}).unwrap();
+        assert_eq!(
+            first,
+            ImportStats { matched: 1, already_matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 0 }
+        );
+        // The second run must recognize the scene is already recorded and
+        // skip straight past it, instead of redoing the candidate lookup.
+        let second = lib.import_stash_scenes(&[s], |_, _| None, |_, _| {}).unwrap();
+        assert_eq!(
+            second,
+            ImportStats { matched: 0, already_matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 }
+        );
+    }
+
+    #[test]
     fn no_candidate_is_skipped() {
         let (lib, _) = setup();
         let stats = lib
             .import_stash_scenes(&[scene("s1", "missing.mp4", 1000, 10_000)], |_, _| None, |_, _| {})
             .unwrap();
-        assert_eq!(stats, ImportStats { matched: 0, skipped_no_candidate: 1, skipped_ambiguous: 0 });
+        assert_eq!(stats, ImportStats { matched: 0, already_matched: 0, skipped_no_candidate: 1, skipped_ambiguous: 0 });
     }
 
     #[test]
@@ -405,7 +448,7 @@ mod tests {
                 |_, _| {},
             )
             .unwrap();
-        assert_eq!(stats, ImportStats { matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 });
+        assert_eq!(stats, ImportStats { matched: 1, already_matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 0 });
         assert!(lib.stash_match(close).unwrap().is_some());
         assert!(lib.stash_match(far).unwrap().is_none());
     }
@@ -421,7 +464,7 @@ mod tests {
         let stats = lib
             .import_stash_scenes(&[s], |_, _| Some(u64::MAX), |_, _| {})
             .unwrap();
-        assert_eq!(stats, ImportStats { matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 1 });
+        assert_eq!(stats, ImportStats { matched: 0, already_matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 1 });
     }
 
     #[test]

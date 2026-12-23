@@ -100,6 +100,10 @@ CREATE TABLE IF NOT EXISTS stash_matches (
     confirmed INTEGER NOT NULL DEFAULT 0
 );
 
+-- Lets a re-run of the Stash local import skip a scene already matched
+-- (see `Library::scene_already_matched`) without a table scan.
+CREATE INDEX IF NOT EXISTS idx_stash_matches_scene_id ON stash_matches(stash_scene_id);
+
 -- One file can have several independent errors. Level 2 requires a full stream check.
 CREATE TABLE IF NOT EXISTS media_problems (
     photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
@@ -141,6 +145,10 @@ CREATE INDEX IF NOT EXISTS idx_photos_folder_state ON photos(folder_id, scan_sta
 CREATE INDEX IF NOT EXISTS idx_photos_added_at ON photos(added_at);
 -- Fast bucketing of byte-identical photos for the duplicate finder.
 CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(hash);
+-- The Stash metadata backfill looks up a candidate video by filename and
+-- size for every scene in Stash's database (tens of thousands of lookups
+-- per run); without this index each one is a full table scan.
+CREATE INDEX IF NOT EXISTS idx_photos_filename_size ON photos(filename, size);
 
 -- Per-folder count of unassigned faces for the sidebar badge. Triggers keep
 -- the rows current (see `migrate_unassigned_faces` in library.rs). `n` is the
