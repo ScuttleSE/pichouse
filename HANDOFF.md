@@ -2,7 +2,23 @@
 
 ## Current state, 23 December 2026
 
-**Gitea published [rolling build 0.3.63](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) for video milestone 6. Desktop checks remain open.**
+**Gitea published [rolling build 0.3.65](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) with Problem Files.**
+[Run 2658](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2658) passed for `57e79a7`. CI recorded `0.3.65` in `4e26b34`.
+Commit `073e60e` added the filters and media checks. `57e79a7` corrected the replacement test to use the full library check.
+CI passed 204 standard tests and the separate video checks. The desktop checks for Problem Files and milestone 6 remain open.
+
+### Problem Files desktop checks
+
+1. Select **Tools → Check Media Files → Quick check**. Check progress and cancellation on the NAS.
+2. Expand **Problem Files**. Check the categories, **Photos**, **Videos**, and the error details in **Pic Info**.
+3. Use **Tools → Check Media Files → Full check** to check all video and audio streams with FFmpeg.
+4. Check that a retry skips successful files. Use the toolbar **Full check** after you replace an image.
+
+See `AGENTS.md` for the database and worker files. A decoder error alone does not prove file damage.
+
+### Earlier builds
+
+Gitea published rolling build 0.3.63 for video milestone 6.
 [Run 2655](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2655) passed for `01bf659`. CI recorded `0.3.63` in `48aa5c9`.
 The user confirmed rolling build 0.3.61 for video milestone 5.
 Gitea [run 2652](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2652) passed for `72c0555`. CI recorded `0.3.61` in `8bb3e63`.
