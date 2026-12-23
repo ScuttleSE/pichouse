@@ -1,0 +1,364 @@
+//! Matching and storage for the "Stash metadata backfill" milestone: pairs
+//! a `crate::stashapp_db::StashScene` with a pichouse video row and records
+//! the match in `stash_matches`. See issue #40 on that Gitea milestone.
+
+use rusqlite::{params, OptionalExtension};
+
+use crate::model::Photo;
+use crate::stashapp_db::StashScene;
+
+use super::{library::map_photo, library::now, Library, Result};
+
+const PHOTO_COLS: &str = "id, folder_id, path, filename, size, mod_time, taken_at, \
+     width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type";
+
+/// A video's filename and size must match exactly. Its duration may differ
+/// by this many milliseconds: Stash and pichouse probe with different
+/// tools, so exact equality is too strict for otherwise-identical files.
+const DURATION_TOLERANCE_MS: i64 = 500;
+
+/// A tie-break phash match counts only within this Hamming distance, the
+/// same threshold stash-app's own duplicate detector uses
+/// (`pkg/utils/phash.go::FindDuplicates`).
+const HAMMING_THRESHOLD: u32 = 8;
+
+/// The result of matching a batch of `StashScene`s against the library.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImportStats {
+    pub matched: usize,
+    /// The scene's file is not present in pichouse at all.
+    pub skipped_no_candidate: usize,
+    /// More than one candidate, and no phash tie-break resolved it.
+    pub skipped_ambiguous: usize,
+}
+
+/// A matched Stash scene, as stored on one video.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StashMatch {
+    pub stash_scene_id: String,
+    pub title: Option<String>,
+    pub studio: Option<String>,
+    pub release_date: Option<String>,
+    pub performers: Vec<String>,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub distance: Option<u32>,
+}
+
+impl Library {
+    /// Candidate video rows for a Stash scene's primary file: the same
+    /// filename and size exactly, and a duration within
+    /// [`DURATION_TOLERANCE_MS`]. Matches by filename, not full path: the
+    /// two libraries' absolute paths differ, since files were reorganized
+    /// when moved into pichouse.
+    pub fn videos_by_filename_size_duration(
+        &self,
+        basename: &str,
+        size: i64,
+        duration_ms: i64,
+    ) -> Result<Vec<Photo>> {
+        let conn = self.read_lock();
+        let sql = format!(
+            "SELECT {PHOTO_COLS} FROM photos p \
+             JOIN video_metadata vm ON vm.photo_id = p.id \
+             WHERE p.media_type = 1 AND p.missing = 0 AND p.filename = ?1 AND p.size = ?2 \
+             AND ABS(vm.duration_ms - ?3) <= ?4"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![basename, size, duration_ms, DURATION_TOLERANCE_MS],
+            map_photo,
+        )?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    /// Record a scene's match on one video. `source` is `"stash_local"` or
+    /// `"stashdb_api"`. `distance` is the phash Hamming distance for a
+    /// tie-break or API match, `None` for an exact local match.
+    pub fn insert_stash_match(
+        &self,
+        photo_id: i64,
+        scene: &StashScene,
+        source: &str,
+        distance: Option<u32>,
+    ) -> Result<()> {
+        let performers = serde_json::to_string(&scene.performers).unwrap_or_else(|_| "[]".into());
+        let tags = serde_json::to_string(&scene.tags).unwrap_or_else(|_| "[]".into());
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO stash_matches \
+             (photo_id, stash_scene_id, title, studio, release_date, performers, tags, source, distance, matched_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                photo_id,
+                scene.stash_id,
+                scene.title,
+                scene.studio,
+                scene.date,
+                performers,
+                tags,
+                source,
+                distance.map(|d| d as i64),
+                now(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The matched Stash scene for one video, if any.
+    pub fn stash_match(&self, photo_id: i64) -> Result<Option<StashMatch>> {
+        let conn = self.read_lock();
+        conn.query_row(
+            "SELECT stash_scene_id, title, studio, release_date, performers, tags, source, distance \
+             FROM stash_matches WHERE photo_id = ?1",
+            params![photo_id],
+            |r| {
+                let performers: String = r.get(4)?;
+                let tags: String = r.get(5)?;
+                Ok(StashMatch {
+                    stash_scene_id: r.get(0)?,
+                    title: r.get(1)?,
+                    studio: r.get(2)?,
+                    release_date: r.get(3)?,
+                    performers: serde_json::from_str(&performers).unwrap_or_default(),
+                    tags: serde_json::from_str(&tags).unwrap_or_default(),
+                    source: r.get(6)?,
+                    distance: r.get::<_, Option<i64>>(7)?.map(|d| d as u32),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Library video rows with no `stash_matches` row yet. Feeds the
+    /// stashdb.org API fallback.
+    pub fn videos_without_stash_match(&self) -> Result<Vec<Photo>> {
+        let conn = self.read_lock();
+        let sql = format!(
+            "SELECT {PHOTO_COLS} FROM photos p \
+             WHERE p.media_type = 1 AND p.missing = 0 \
+             AND NOT EXISTS (SELECT 1 FROM stash_matches m WHERE m.photo_id = p.id)"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_photo)?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    /// The cached stash-box phash for one video, or `None` if never computed.
+    pub fn cached_stash_phash(&self, photo_id: i64) -> Result<Option<u64>> {
+        let conn = self.read_lock();
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT stash_phash FROM video_metadata WHERE photo_id = ?1",
+                params![photo_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.filter(|&v| v != 0).map(|v| v as u64))
+    }
+
+    /// Cache a computed stash-box phash for one video.
+    pub fn set_stash_phash(&self, photo_id: i64, hash: u64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE video_metadata SET stash_phash = ?1 WHERE photo_id = ?2",
+            params![hash as i64, photo_id],
+        )?;
+        Ok(())
+    }
+
+    /// Match every `scene` against the library by filename, size and
+    /// duration, inserting a `stash_matches` row (`source = "stash_local"`)
+    /// for each scene that resolves to exactly one video.
+    ///
+    /// When a scene's file matches more than one video (for example
+    /// duplicate copies in different folders), `stash_phash` breaks the tie:
+    /// it should return a candidate's stash-box phash (computing and
+    /// caching it via [`Library::cached_stash_phash`] /
+    /// [`Library::set_stash_phash`] on a cache miss), or `None` if it could
+    /// not be computed. The candidate with the lowest Hamming distance to
+    /// the scene's own phash wins, if that distance is at most
+    /// [`HAMMING_THRESHOLD`]. No qualifying candidate leaves the scene
+    /// unmatched rather than guessing.
+    pub fn import_stash_scenes(
+        &self,
+        scenes: &[StashScene],
+        stash_phash: impl Fn(&Library, &Photo) -> Option<u64>,
+    ) -> Result<ImportStats> {
+        let mut stats = ImportStats::default();
+        for scene in scenes {
+            let candidates =
+                self.videos_by_filename_size_duration(&scene.basename, scene.size, scene.duration_ms)?;
+            match candidates.as_slice() {
+                [] => stats.skipped_no_candidate += 1,
+                [one] => {
+                    self.insert_stash_match(one.id, scene, "stash_local", None)?;
+                    stats.matched += 1;
+                }
+                many => {
+                    let resolved = scene.phash.and_then(|scene_phash| {
+                        many.iter()
+                            .filter_map(|p| {
+                                stash_phash(self, p)
+                                    .map(|h| (p, pichouse_playback::stashphash::hamming(h, scene_phash)))
+                            })
+                            .min_by_key(|(_, distance)| *distance)
+                            .filter(|(_, distance)| *distance <= HAMMING_THRESHOLD)
+                    });
+                    match resolved {
+                        Some((photo, distance)) => {
+                            self.insert_stash_match(photo.id, scene, "stash_local", Some(distance))?;
+                            stats.matched += 1;
+                        }
+                        None => stats.skipped_ambiguous += 1,
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Folder;
+
+    fn scene(stash_id: &str, basename: &str, size: i64, duration_ms: i64) -> StashScene {
+        StashScene {
+            stash_id: stash_id.into(),
+            basename: basename.into(),
+            size,
+            duration_ms,
+            phash: None,
+            title: Some("A Scene".into()),
+            date: Some("2020-01-01".into()),
+            studio: Some("Acme".into()),
+            tags: vec!["tag-a".into()],
+            performers: vec!["Performer One".into()],
+        }
+    }
+
+    fn mk_video(lib: &Library, folder_id: i64, filename: &str, size: i64, duration_ms: i64) -> i64 {
+        // Each row needs its own path: upsert_photo keys on path, and two
+        // "duplicate copy" candidates for the same scene must still be
+        // distinct rows.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let photo = Photo {
+            folder_id,
+            path: format!("/lib/{n}/{filename}"),
+            filename: filename.into(),
+            size,
+            is_video: true,
+            ..Default::default()
+        };
+        let id = lib.upsert_photo(&photo).unwrap();
+        lib.lock()
+            .execute(
+                "INSERT INTO video_metadata(photo_id, duration_ms) VALUES(?1, ?2)",
+                params![id, duration_ms],
+            )
+            .unwrap();
+        id
+    }
+
+    fn temp_lib() -> Library {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "pichouse-stashdb-{}-{:?}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&p);
+        Library::open_at(&p).unwrap()
+    }
+
+    fn setup() -> (Library, i64) {
+        let lib = temp_lib();
+        let folder_id = lib
+            .upsert_folder(&Folder { path: "/lib".into(), name: "lib".into(), ..Default::default() })
+            .unwrap();
+        (lib, folder_id)
+    }
+
+    #[test]
+    fn unique_candidate_matches_directly() {
+        let (lib, folder_id) = setup();
+        let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        let stats = lib
+            .import_stash_scenes(&[scene("s1", "a.mp4", 1000, 10_000)], |_, _| None)
+            .unwrap();
+        assert_eq!(stats, ImportStats { matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 });
+        let m = lib.stash_match(pid).unwrap().unwrap();
+        assert_eq!(m.stash_scene_id, "s1");
+        assert_eq!(m.source, "stash_local");
+        assert_eq!(m.distance, None);
+        assert_eq!(m.tags, vec!["tag-a".to_string()]);
+    }
+
+    #[test]
+    fn no_candidate_is_skipped() {
+        let (lib, _) = setup();
+        let stats = lib
+            .import_stash_scenes(&[scene("s1", "missing.mp4", 1000, 10_000)], |_, _| None)
+            .unwrap();
+        assert_eq!(stats, ImportStats { matched: 0, skipped_no_candidate: 1, skipped_ambiguous: 0 });
+    }
+
+    #[test]
+    fn ambiguous_candidates_resolve_by_phash_distance() {
+        let (lib, folder_id) = setup();
+        let close = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        let far = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        // Two candidates share the same folder's photo_id ordering; pick
+        // them apart by phash distance instead of relying on row order.
+        let mut s = scene("s1", "a.mp4", 1000, 10_000);
+        s.phash = Some(0);
+        let stats = lib
+            .import_stash_scenes(&[s], move |_, p| {
+                Some(if p.id == close { 0 } else { u64::MAX })
+            })
+            .unwrap();
+        assert_eq!(stats, ImportStats { matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 });
+        assert!(lib.stash_match(close).unwrap().is_some());
+        assert!(lib.stash_match(far).unwrap().is_none());
+    }
+
+    #[test]
+    fn ambiguous_candidates_with_no_clear_winner_are_skipped() {
+        let (lib, folder_id) = setup();
+        mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        let mut s = scene("s1", "a.mp4", 1000, 10_000);
+        s.phash = Some(0);
+        // Every candidate is far from the scene's phash: no winner.
+        let stats = lib
+            .import_stash_scenes(&[s], |_, _| Some(u64::MAX))
+            .unwrap();
+        assert_eq!(stats, ImportStats { matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 1 });
+    }
+
+    #[test]
+    fn stash_match_round_trips_through_insert_and_query() {
+        let (lib, folder_id) = setup();
+        let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
+        assert!(lib.stash_match(pid).unwrap().is_none());
+        lib.insert_stash_match(pid, &scene("s1", "a.mp4", 1000, 10_000), "stashdb_api", Some(3))
+            .unwrap();
+        let m = lib.stash_match(pid).unwrap().unwrap();
+        assert_eq!(m.stash_scene_id, "s1");
+        assert_eq!(m.source, "stashdb_api");
+        assert_eq!(m.distance, Some(3));
+        assert_eq!(m.performers, vec!["Performer One".to_string()]);
+    }
+}

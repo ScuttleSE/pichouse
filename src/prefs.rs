@@ -139,6 +139,11 @@ pub const KEY_PTR_MAX_GB: &str = "ptr.max_gb_per_day";
 pub const KEY_PTR_EXCLUDE_NS: &str = "ptr.exclude_ns";
 /// PTR tag database: "1" to add the parent tags.
 pub const KEY_PTR_PARENTS: &str = "ptr.parents";
+/// Stash metadata backfill: the full path of Stash's own SQLite library file.
+pub const KEY_STASH_DB_PATH: &str = "stash.db_path";
+/// Stash metadata backfill: the stashdb.org API key, for the live-lookup
+/// fallback.
+pub const KEY_STASHDB_API_KEY: &str = "stashdb.api_key";
 pub const KEY_GRID_CELL_MARGIN: &str = "grid.cell_margin";
 /// "1" to use momentum scrolling for the mouse wheel.
 pub const KEY_SCROLL_SMOOTH: &str = "scroll.smooth";
