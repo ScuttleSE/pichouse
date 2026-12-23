@@ -13,6 +13,7 @@ pub mod phash;
 pub mod ptr;
 pub mod reconcile;
 pub mod scan;
+pub mod stashapp_db;
 pub mod styleface;
 pub mod thumb;
 pub mod version;

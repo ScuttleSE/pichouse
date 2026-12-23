@@ -7,6 +7,7 @@ pub use extract::frame_at;
 pub use extract::selected_frame;
 mod metadata;
 pub use metadata::{probe, VideoMetadata};
+pub mod stashphash;
 use std::{sync::Arc, time::Duration};
 
 pub fn legacy_extension(ext: &str) -> bool {

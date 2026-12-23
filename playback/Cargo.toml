@@ -13,3 +13,8 @@ test-backend = []
 anyhow = "1"
 serde_json = "1"
 alhazen-core = { version = "=0.9.1", optional = true, default-features = false, features = ["native", "native-aac", "native-mp3", "audio-output", "vaapi", "ffmpeg-cli"] }
+
+# Both already resolved in the workspace (used by the root `pichouse` crate).
+# Reused here for the stash-box-compatible perceptual video hash.
+image = "0.25"
+fast_image_resize = "4"
