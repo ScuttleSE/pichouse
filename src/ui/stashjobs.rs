@@ -17,6 +17,7 @@ use pichouse::prefs;
 use pichouse::stashapp_db;
 use pichouse::stashbox::backfill::{self, BackfillPhase};
 use pichouse::stashbox::client::Client;
+use pichouse::stashbox::Provider;
 
 use crate::Shared;
 
@@ -163,10 +164,13 @@ impl StashJobs {
                 if cancelled() {
                     return Ok(format!("Stash import cancelled. Saved {} fingerprints and {} matches.", hashes.matched, stats.matched));
                 }
+                let conflicts = [Provider::StashDb, Provider::FansDb].into_iter().map(|p| {
+                    lib.stash_conflicts(p).map(|n| format!("{}: {n}", p.name()))
+                }).collect::<pichouse::db::Result<Vec<_>>>().map_err(|e| e.to_string())?;
                 Ok(format!(
-                    "Stash: {} new fingerprints, {} unchanged. Scenes: {}/{total} new, {} existing, {} missing, {} ambiguous.",
+                    "Stash: {} new fingerprints, {} unchanged. Scenes: {}/{total} new, {} existing, {} missing, {} ambiguous. Pending replacements: {}.",
                     hashes.matched, hashes.already_matched, stats.matched, stats.already_matched,
-                    stats.skipped_no_candidate, stats.skipped_ambiguous
+                    stats.skipped_no_candidate, stats.skipped_ambiguous, conflicts.join(", ")
                 ))
             })();
             let text = r.unwrap_or_else(|e| format!("Stash import error: {e}"));
@@ -176,25 +180,27 @@ impl StashJobs {
     }
 
     /// Keep the original selection while the user enters the API key.
-    pub fn backfill_remaining(&mut self, scopes: Vec<FingerprintScope>, mode: LookupMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn backfill_remaining(&mut self, provider: Provider, scopes: Vec<FingerprintScope>, mode: LookupMode, window: &mut Window, cx: &mut Context<Self>) {
         let retry = mode == LookupMode::Retry;
         let action = if retry { "Retry" } else { "Identify" };
-        let key = self.shared.lib.get_setting(prefs::KEY_STASHDB_API_KEY, "").unwrap_or_default();
+        let key = self.shared.lib.get_setting(provider.api_key_setting(), "").unwrap_or_default();
+        let host = provider.host();
+        let target = if matches!(scopes.as_slice(), [FingerprintScope::Library]) {
+            "the entire library"
+        } else {
+            "the sidebar selection"
+        };
         if !key.trim().is_empty() {
             let me = cx.entity().downgrade();
-            let target = if matches!(scopes.as_slice(), [FingerprintScope::Library]) {
-                "the entire library"
-            } else {
-                "the sidebar selection"
-            };
             let text = if retry {
-                format!("Send fingerprints to stashdb.org for previous misses, rejections and API errors in {target}? This bypasses the 30-day wait.")
+                format!("Send fingerprints to {host} for previous misses, rejections and API errors in {target}? This bypasses the 30-day wait.")
             } else {
-                format!("Pichouse will send fingerprints for eligible videos in {target} to stashdb.org. It skips misses and rejections for 30 days.")
+                format!("Send eligible fingerprints in {target} to {host}? This includes videos with metadata from the other service. You must confirm replacements.")
             };
-            crate::sidebar_dialogs::confirm_dialog(window, cx, "StashDB identification", text,
+            let title = match provider { Provider::StashDb => "StashDB identification", Provider::FansDb => "FansDB identification" };
+            crate::sidebar_dialogs::confirm_dialog(window, cx, title, text,
                 action, Rc::new(move |_, cx| {
-                    let _ = me.update(cx, |this, cx| this.run_backfill(key.clone(), scopes.clone(), mode, cx));
+                    let _ = me.update(cx, |this, cx| this.run_backfill(provider, key.clone(), scopes.clone(), mode, cx));
                 }));
             return;
         }
@@ -203,11 +209,7 @@ impl StashJobs {
         crate::sidebar_dialogs::input_dialog(
             window,
             cx,
-            if matches!(scopes.as_slice(), [FingerprintScope::Library]) {
-                "StashDB API key for the entire library"
-            } else {
-                "StashDB API key for the sidebar selection"
-            },
+            format!("{} API key for {target}", provider.name()),
             action,
             String::new(),
             Rc::new(move |text, cx| {
@@ -215,13 +217,13 @@ impl StashJobs {
                 if key.is_empty() {
                     return;
                 }
-                let _ = shared.lib.set_setting(prefs::KEY_STASHDB_API_KEY, &key);
-                let _ = me.update(cx, |this, cx| this.run_backfill(key, scopes.clone(), mode, cx));
+                let _ = shared.lib.set_setting(provider.api_key_setting(), &key);
+                let _ = me.update(cx, |this, cx| this.run_backfill(provider, key, scopes.clone(), mode, cx));
             }),
         );
     }
 
-    fn run_backfill(&mut self, api_key: String, scopes: Vec<FingerprintScope>, mode: LookupMode, cx: &mut Context<Self>) {
+    fn run_backfill(&mut self, provider: Provider, api_key: String, scopes: Vec<FingerprintScope>, mode: LookupMode, cx: &mut Context<Self>) {
         if !self.begin(cx) {
             return;
         }
@@ -232,25 +234,26 @@ impl StashJobs {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = (|| -> Result<String, String> {
-                let client = Client::new(&api_key).map_err(|e| e.to_string())?;
+                let client = Client::new(provider, &api_key).map_err(|e| e.to_string())?;
                 let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
                 let stats = backfill::run(&lib, &client, &scopes, mode, &cancelled, |phase, done, total| {
                     let label = match phase {
                         BackfillPhase::Hashing => "Hashing",
                         BackfillPhase::Matching => "Matching",
                     };
-                    let _ = tx.send_blocking(Msg::Status(format!("{label} {done}/{total}")));
+                        let _ = tx.send_blocking(Msg::Status(format!("{}: {label} {done}/{total}", provider.name())));
                 });
                 if cancelled() {
                     return Ok("Identification cancelled. Saved fingerprints and matches remain available.".into());
                 }
                 let stats = stats?;
+                let conflicts = lib.stash_conflicts(provider).map_err(|e| e.to_string())?;
                 Ok(format!(
-                    "StashDB: {} pending review, {} unmatched, {} hash errors, {} without duration.",
-                    stats.matched, stats.unmatched, stats.hash_errors, stats.missing_duration
+                    "{}: {} pending review, {} unmatched, {} hash errors, {} without duration. Pending replacements: {conflicts}.",
+                    provider.name(), stats.matched, stats.unmatched, stats.hash_errors, stats.missing_duration
                 ))
             })();
-            let text = r.unwrap_or_else(|e| format!("stashdb.org error: {e}"));
+            let text = r.unwrap_or_else(|e| format!("{} error: {e}", provider.name()));
             let _ = tx.send_blocking(Msg::Status(text));
             let _ = tx.send_blocking(Msg::Finished);
         });

@@ -144,6 +144,7 @@ pub const KEY_STASH_DB_PATH: &str = "stash.db_path";
 /// Stash metadata backfill: the stashdb.org API key, for the live-lookup
 /// fallback.
 pub const KEY_STASHDB_API_KEY: &str = "stashdb.api_key";
+pub const KEY_FANSDB_API_KEY: &str = "fansdb.api_key";
 pub const KEY_GRID_CELL_MARGIN: &str = "grid.cell_margin";
 /// "1" to use momentum scrolling for the mouse wheel.
 pub const KEY_SCROLL_SMOOTH: &str = "scroll.smooth";

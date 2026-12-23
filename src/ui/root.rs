@@ -27,6 +27,7 @@ use crate::stashjobs::{StashEvent, StashJobs};
 use crate::immich::{Immich, ImmichEvent, UploadSource, UploadTarget};
 use crate::sidebar::ImmichAction;
 use crate::Shared;
+use pichouse::stashbox::Provider;
 
 mod stash_review;
 
@@ -242,8 +243,8 @@ impl Root {
                 SidebarEvent::GenerateFingerprints(scopes) => {
                     this.stash.update(cx, |s, cx| s.generate_fingerprints(scopes.clone(), cx));
                 }
-                SidebarEvent::IdentifyVideos(scopes, mode) => {
-                    this.stash.update(cx, |s, cx| s.backfill_remaining(scopes.clone(), *mode, window, cx));
+                SidebarEvent::IdentifyVideos(provider, scopes, mode) => {
+                    this.stash.update(cx, |s, cx| s.backfill_remaining(*provider, scopes.clone(), *mode, window, cx));
                 }
                 SidebarEvent::Select(src, name) => {
                     this.show_dedup = false;
@@ -923,12 +924,19 @@ impl Root {
                     }));
             }))
             .item(item("Identify remaining videos in entire library via StashDB…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Normal, window, cx));
+                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::StashDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Normal, window, cx));
             }))
             .item(item("Retry StashDB lookups in entire library…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Retry, window, cx));
+                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::StashDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Retry, window, cx));
             }))
-            .item(item("Review Stash Matches…", |r, window, cx| r.open_stash_review(window, cx)))
+            .item(item("Review Stash Matches…", |r, window, cx| r.open_stash_review(Provider::StashDb, window, cx)))
+            .item(item("Identify remaining videos in entire library via FansDB…", |r, window, cx| {
+                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::FansDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Normal, window, cx));
+            }))
+            .item(item("Retry FansDB lookups in entire library…", |r, window, cx| {
+                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::FansDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Retry, window, cx));
+            }))
+            .item(item("Review FansDB Matches…", |r, window, cx| r.open_stash_review(Provider::FansDb, window, cx)))
             .submenu("Check Media Files", window, cx, move |sub, _, _| {
                 use pichouse::media_check::Mode;
                 sub.item(item("Quick check", |r, _, cx| r.check_media(Mode::Quick, cx)))
@@ -959,7 +967,7 @@ impl Root {
                         ("With a fingerprint", s.cached),
                         ("Without a fingerprint", s.total - s.cached),
                         ("Awaiting a usable duration", s.no_duration),
-                        ("With Stash metadata", s.matched),
+                        ("With StashDB or FansDB metadata", s.matched),
                         ("With a fingerprint and no match", s.ready),
                     ] {
                         body = body.child(div().flex().justify_between().child(label).child(count.to_string()));

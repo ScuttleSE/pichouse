@@ -417,6 +417,8 @@ pub enum RuleField {
     StashMatched,
     StashFingerprint,
     StashLookup,
+    FansMatched,
+    FansLookup,
 }
 
 impl RuleField {
@@ -438,6 +440,8 @@ impl RuleField {
             RuleField::StashMatched => "stash_matched",
             RuleField::StashFingerprint => "stash_fingerprint",
             RuleField::StashLookup => "stash_lookup",
+            RuleField::FansMatched => "fans_matched",
+            RuleField::FansLookup => "fans_lookup",
         }
     }
 
@@ -459,6 +463,8 @@ impl RuleField {
             "stash_matched" => RuleField::StashMatched,
             "stash_fingerprint" => RuleField::StashFingerprint,
             "stash_lookup" => RuleField::StashLookup,
+            "fans_matched" => RuleField::FansMatched,
+            "fans_lookup" => RuleField::FansLookup,
             _ => RuleField::Tag,
         }
     }

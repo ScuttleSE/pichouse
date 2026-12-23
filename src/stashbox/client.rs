@@ -1,4 +1,4 @@
-//! Blocking GraphQL client for the stashdb.org stash-box API.
+//! Blocking GraphQL client for the selected stash-box service.
 //!
 //! Hand-written request/response structs, deserialized with serde, the
 //! same style as `src/immich/client.rs` and `src/ptr/client.rs`. No GraphQL
@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 
-/// The stashdb.org stash-box endpoint. Fixed: this client talks to no
-/// other stash-box site.
-const ENDPOINT: &str = "https://stashdb.org/graphql";
+use super::Provider;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const BATCH_SIZE: usize = 30;
 const REQUEST_INTERVAL: Duration = Duration::from_millis(60_000 / 50);
@@ -44,8 +42,8 @@ impl std::fmt::Display for Error {
         match self {
             Error::Cancelled => f.write_str("Identification cancelled"),
             Error::Http(e) => write!(f, "http: {e}"),
-            Error::Status(code, body) => write!(f, "stashdb.org http {code}: {body}"),
-            Error::GraphQl(msg) => write!(f, "stashdb.org: {msg}"),
+            Error::Status(code, body) => write!(f, "HTTP {code}: {body}"),
+            Error::GraphQl(msg) => write!(f, "GraphQL: {msg}"),
             Error::Json(e) => write!(f, "json: {e}"),
         }
     }
@@ -88,6 +86,7 @@ pub struct SceneFingerprint {
 }
 
 pub struct Client {
+    pub(super) provider: Provider,
     http: reqwest::blocking::Client,
     api_key: String,
 }
@@ -114,22 +113,22 @@ struct ScenePreview {
 #[derive(Deserialize)]
 struct Cover { url: String }
 
-fn cover_url(raw: &str) -> Option<reqwest::Url> {
+fn cover_url(provider: Provider, raw: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(raw).ok()?;
     let host = url.host_str()?;
-    (url.scheme() == "https" && (host == "stashdb.org" || host.ends_with(".stashdb.org"))
+    (url.scheme() == "https" && (host == provider.host() || host.ends_with(&format!(".{}", provider.host())))
         && url.port().is_none() && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
 impl Client {
-    pub fn new(api_key: &str) -> Result<Self> {
+    pub fn new(provider: Provider, api_key: &str) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .user_agent(format!("pichouse/{}", crate::version::VERSION))
             .timeout(HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
-        Ok(Self { http, api_key: api_key.to_string() })
+        Ok(Self { provider, http, api_key: api_key.to_string() })
     }
 
     /// Batched `findScenesBySceneFingerprints`: one 64-bit phash per video
@@ -179,7 +178,7 @@ impl Client {
     }
 
     fn graphql(&self, body: &serde_json::Value, cancelled: &dyn Fn() -> bool) -> Result<String> {
-        let request = self.http.post(ENDPOINT).header("ApiKey", &self.api_key).json(body);
+        let request = self.http.post(self.provider.endpoint()).header("ApiKey", &self.api_key).json(body);
         let last = Self::request_slot(cancelled)?;
         let resp = request.send()?;
         let status = resp.status();
@@ -202,7 +201,7 @@ impl Client {
         let scene = result.data.and_then(|data| data.scene)
             .ok_or_else(|| Error::GraphQl("Scene unavailable".into()))?;
         if scene.scene.id != id { return Err(Error::GraphQl("Unexpected scene ID".into())); }
-        let url = scene.images.iter().find_map(|image| cover_url(&image.url));
+        let url = scene.images.iter().find_map(|image| cover_url(self.provider, &image.url));
         // An unavailable image must not prevent the duration check.
         let bytes = url.and_then(|url| self.cover_bytes(url, cancelled).ok());
         Ok((scene.scene.into(), bytes))
@@ -340,14 +339,17 @@ mod tests {
         let candidate = ScrapedScene::from(scene.scene);
         assert_eq!(candidate.duration_ms, Some(120_000));
         assert_eq!(candidate.phashes[0].duration_ms, 119_000);
-        assert!(cover_url(&scene.images[0].url).is_some());
-        assert!(cover_url("https://otherstashdb.org/a.jpg").is_none());
-        assert!(cover_url("http://stashdb.org/a.jpg").is_none());
+        assert!(cover_url(Provider::StashDb, &scene.images[0].url).is_some());
+        assert!(cover_url(Provider::StashDb, "https://otherstashdb.org/a.jpg").is_none());
+        assert!(cover_url(Provider::StashDb, "http://stashdb.org/a.jpg").is_none());
+        assert!(cover_url(Provider::FansDb, "https://cdn.fansdb.cc/a.jpg").is_some());
+        assert!(cover_url(Provider::FansDb, &scene.images[0].url).is_none());
+        assert_ne!(Provider::StashDb.api_key_setting(), Provider::FansDb.api_key_setting());
     }
 
     #[test]
     fn cancelled_lookup_stops_before_the_request() {
-        let client = Client::new("").unwrap();
+        let client = Client::new(Provider::StashDb, "").unwrap();
         assert!(matches!(client.find_cancellable(&[1], &|| true), Err(Error::Cancelled)));
     }
 

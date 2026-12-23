@@ -50,7 +50,7 @@ pub fn run(
     cancelled: &dyn Fn() -> bool,
     mut on_progress: impl FnMut(BackfillPhase, usize, usize),
 ) -> std::result::Result<BackfillStats, String> {
-    let videos = lib.stash_lookup_queue(scopes, mode, cancelled).map_err(|e| e.to_string())?;
+    let videos = lib.lookup_queue_for(client.provider, scopes, mode, cancelled).map_err(|e| e.to_string())?;
     let total = videos.len();
     let mut stats = BackfillStats::default();
 
@@ -77,7 +77,7 @@ pub fn run(
             Err(super::client::Error::Cancelled) => return Err("Identification cancelled".into()),
             Err(e) => {
                 for (photo, hash, _) in chunk {
-                    lib.record_stash_lookup(photo, *hash, LookupResult::ApiError).map_err(|e| e.to_string())?;
+                    lib.record_lookup_for(client.provider, photo, *hash, LookupResult::ApiError).map_err(|e| e.to_string())?;
                 }
                 return Err(e.to_string());
             }
@@ -86,7 +86,7 @@ pub fn run(
         for ((photo, hash, duration_ms), candidates) in chunk.iter().zip(results) {
             let choices = best_candidates(*hash, *duration_ms, &candidates);
             let result = if choices.is_empty() { LookupResult::NoMatch } else { LookupResult::Candidates(&choices) };
-            if lib.record_stash_lookup(photo, *hash, result).map_err(|e| e.to_string())? {
+            if lib.record_lookup_for(client.provider, photo, *hash, result).map_err(|e| e.to_string())? {
                 if choices.is_empty() { stats.unmatched += 1; } else { stats.matched += 1; }
             }
             done += 1;

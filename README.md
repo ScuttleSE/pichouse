@@ -488,10 +488,28 @@ Use **Settings → Thumbnails → Show Video Cache Size** to see the count and J
 
 ## Stash metadata import
 
+### StashDB and FansDB
+
+The purple **S** identifies StashDB metadata. The orange **F** identifies FansDB metadata. The teal fingerprint works with both services.
+Each service uses its own API key, lookup history, retry period and review queue. The services share the request limit.
+The endpoints are `https://stashdb.org/graphql` and `https://fansdb.cc/graphql`.
+
+Select **Tools → Import Stash metadata…** to import both services from the local Stash database.
+For a new video with both links, Pichouse processes StashDB first. The FansDB entry then awaits review.
+For online identification, right-click a folder or album. Select **Identify via FansDB…** or **Identify via StashDB…**.
+Only the selected service receives fingerprints. The Tools menu has separate commands for the full profile.
+
+One video can have one active scene. A match from the other service waits for your decision.
+Open **Tools → Review FansDB Matches…** or **Tools → Review Stash Matches…** for the incoming service.
+Check the warning. Select **Replace metadata…** and confirm to replace the current title, studio, date, performers and scene tags.
+Rejection keeps the current metadata. Neither action changes your library tags or the shared fingerprint.
+
+Pic Info shows both lookup histories. Virtual albums have separate metadata and identification status rules for each service.
+
 ### Local fingerprints
 
 Select **Tools → Stash fingerprint statistics…** to check the current profile. The counts exclude missing files.
-The teal fingerprint on a video thumbnail indicates a saved Stash fingerprint. The purple **S** indicates a metadata match.
+The teal fingerprint on a video thumbnail indicates a saved Stash fingerprint.
 A video can have either badge or both. **Pic Info** shows the fingerprint in hexadecimal.
 
 Select **Tools → Import Stash metadata…** before you generate fingerprints. This command imports both file fingerprints and scene metadata.
@@ -512,12 +530,12 @@ The status bar shows progress. Select **Cancel fingerprints** to stop after the 
 The next run keeps completed results. The grid refreshes when the job ends.
 
 The virtual album rule **Has Stash fingerprint** applies only to videos.
-To find unmatched videos with fingerprints, require both **Has Stash fingerprint → Yes** and **Has Stash metadata → No**.
+To find videos without metadata, require **Has StashDB metadata → No** and **Has FansDB metadata → No**.
 
 ### Online identification
 
 Right-click a folder, album or virtual album. Select **Identify via StashDB…** to check only the sidebar selection.
-Pichouse generates missing fingerprints for unmatched videos in that selection. It skips existing matches, including matches that await review.
+Pichouse generates missing fingerprints for eligible videos. It skips existing matches and pending candidates from the selected service.
 For the full profile, select **Tools → Identify remaining videos in entire library via StashDB…**.
 Select **Cancel identification** in the status bar to stop hashing or online identification. An active HTTP request can finish first.
 

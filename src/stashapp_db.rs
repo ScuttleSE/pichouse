@@ -11,10 +11,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, Result};
 
-/// The stashdb.org stash-box endpoint. A scene identified against a
-/// different stash-box site (for example fansdb.cc) is out of scope for
-/// this milestone, and is not returned.
-const STASHDB_ENDPOINT: &str = "https://stashdb.org/graphql";
+use crate::stashbox::Provider;
 
 pub struct FileFingerprint {
     pub basename: String,
@@ -42,11 +39,10 @@ pub fn read_file_fingerprints(path: &Path) -> Result<Vec<FileFingerprint>> {
     rows.collect()
 }
 
-/// One Stash scene that Stash already matched to a stashdb.org stash-box
-/// scene, with its primary video file's identifying facts and the scraped
-/// metadata.
+/// One scene from StashDB or FansDB with its primary file and metadata.
 #[derive(Debug, Default, PartialEq)]
 pub struct StashScene {
+    pub provider: Provider,
     pub stash_id: String,
     pub basename: String,
     pub size: i64,
@@ -61,11 +57,7 @@ pub struct StashScene {
     pub performers: Vec<String>,
 }
 
-/// Read every scene Stash already matched to a stashdb.org stash-box scene
-/// (a row in `scene_stash_ids` with that endpoint), with its primary file's
-/// basename, size, and duration, Stash's own `phash` fingerprint for that
-/// file when present, and the scene's title, date, studio, tags and
-/// performers.
+/// Read both services. Process StashDB first when a new video has both links.
 ///
 /// Opens `path` read-only. Never writes to it: Stash stays in active use
 /// elsewhere until the migration this reads for is done.
@@ -78,20 +70,21 @@ pub fn read_identified_scenes(path: &Path) -> Result<Vec<StashScene>> {
 
     let mut stmt = conn.prepare(
         "SELECT s.id, ssi.stash_id, f.basename, f.size, vf.duration, \
-                s.title, s.date, st.name \
+                s.title, s.date, st.name, ssi.endpoint \
          FROM scenes s \
          JOIN scenes_files sf ON sf.scene_id = s.id AND sf.\"primary\" = 1 \
          JOIN files f ON f.id = sf.file_id \
          JOIN video_files vf ON vf.file_id = f.id \
-         JOIN scene_stash_ids ssi ON ssi.scene_id = s.id AND ssi.endpoint = ?1 \
-         LEFT JOIN studios st ON st.id = s.studio_id",
+         JOIN scene_stash_ids ssi ON ssi.scene_id = s.id AND ssi.endpoint IN (?1, ?2) \
+         LEFT JOIN studios st ON st.id = s.studio_id ORDER BY ssi.endpoint = ?1 DESC, s.id",
     )?;
-    let rows = stmt.query_map([STASHDB_ENDPOINT], |r| {
+    let rows = stmt.query_map([Provider::StashDb.endpoint(), Provider::FansDb.endpoint()], |r| {
         let id: i64 = r.get(0)?;
         let duration_s: f64 = r.get(4)?;
         Ok((
             id,
             StashScene {
+                provider: if r.get::<_, String>(8)? == Provider::FansDb.endpoint() { Provider::FansDb } else { Provider::StashDb },
                 stash_id: r.get(1)?,
                 basename: r.get(2)?,
                 size: r.get(3)?,
@@ -185,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_scenes_identified_against_stashdb_org() {
+    fn reads_both_supported_services() {
         let path = std::env::temp_dir()
             .join(format!("pichouse-stashapp-db-test-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -230,10 +223,11 @@ mod tests {
         assert_eq!((b.hash, b.size, b.duration_ms), ((-17i64) as u64, 2000, 30_000));
         let _ = std::fs::remove_file(&path);
 
-        // Scene 2 (no scene_stash_ids row) and scene 3 (fansdb.cc, not
-        // stashdb.org) are both excluded.
-        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes.len(), 2);
+        assert_eq!(scenes[1].provider, Provider::FansDb);
+        assert_eq!(scenes[1].stash_id, "fans-1");
         let scene = scenes.remove(0);
+        assert_eq!(scene.provider, Provider::StashDb);
         assert_eq!(scene.stash_id, "stash-1");
         assert_eq!(scene.basename, "a.mp4");
         assert_eq!(scene.size, 1000);

@@ -265,6 +265,40 @@ fn migrate(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("ALTER TABLE stash_matches ADD COLUMN {column} INTEGER;"))?;
         }
     }
+    if !have_sm.contains("provider") {
+        conn.execute_batch("ALTER TABLE stash_matches ADD COLUMN provider INTEGER NOT NULL DEFAULT 0 CHECK(provider IN (0,1));")?;
+    }
+    // Preserve older StashDB history and pending ties when the primary keys change.
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stash_lookups') WHERE name='provider')", [], |r| r.get::<_, bool>(0))? {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("DROP TRIGGER IF EXISTS stash_clear_candidates;
+            DROP TRIGGER IF EXISTS stash_lookup_matched;
+            DROP TRIGGER IF EXISTS stash_lookup_changed;
+            ALTER TABLE stash_candidates RENAME TO old_stash_candidates;
+            ALTER TABLE stash_lookups RENAME TO old_stash_lookups;")?;
+        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch("INSERT INTO stash_lookups(photo_id,checked_at,result)
+            SELECT photo_id,checked_at,result FROM old_stash_lookups;
+            INSERT INTO stash_candidates(photo_id,source,matched_at,stash_scene_id,title,studio,release_date,
+                performers,tags,distance,fingerprint_duration_ms,scene_duration_ms)
+            SELECT c.photo_id,'stashdb_api',l.checked_at,c.stash_scene_id,c.title,c.studio,c.release_date,
+                c.performers,c.tags,c.distance,c.fingerprint_duration_ms,c.scene_duration_ms
+            FROM old_stash_candidates c JOIN old_stash_lookups l ON c.photo_id=l.photo_id;
+            DROP TABLE old_stash_candidates;
+            DROP TABLE old_stash_lookups;")?;
+        tx.commit()?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_stash_candidate_scene ON stash_candidates(stash_scene_id,provider);
+        CREATE TRIGGER IF NOT EXISTS stash_clear_candidates AFTER INSERT ON stash_matches
+        BEGIN
+            DELETE FROM stash_candidates WHERE photo_id=NEW.photo_id AND provider=NEW.provider;
+        END;
+        CREATE TRIGGER IF NOT EXISTS stash_lookup_matched AFTER INSERT ON stash_matches
+        WHEN NEW.source IN ('stashdb_api','fansdb_api')
+        BEGIN
+            INSERT OR REPLACE INTO stash_lookups(photo_id,provider,checked_at,result)
+            VALUES(NEW.photo_id,NEW.provider,NEW.matched_at,'Matched');
+        END;")?;
     // albums.kind: face-recognition kind (0 inherit, 1 Photo, 2 Art).
     {
         let mut ac: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -422,6 +456,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         WHEN NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time
         BEGIN
             DELETE FROM stash_lookups WHERE photo_id = NEW.id;
+            DELETE FROM stash_candidates WHERE photo_id = NEW.id;
         END;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
     let tx = conn.unchecked_transaction()?;

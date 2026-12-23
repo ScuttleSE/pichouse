@@ -625,6 +625,11 @@ deserializes JSON responses into `serde` structs.
 
 ## Stash metadata
 
+Use `stashbox::Provider` for the service endpoint, API key setting, preview host and scene link. StashDB uses 0. FansDB uses 1.
+Share the fingerprint and request limiter. Keep lookup history and review candidates separate by provider.
+Keep one active row per video in `stash_matches`. Stage cross-service matches in `stash_candidates`, including local imports.
+Use `Library::review_pending` after the replacement warning. Check the active provider and scene ID again in the transaction.
+
 Use `src/stashapp_db.rs` for read-only access to Stash. Keep local matches in `src/db/stashdb.rs`.
 Different files can share a scene ID. Check the filename, size and duration before you skip a file.
 Only a unique lowest distance of 8 or less can resolve multiple local candidates.

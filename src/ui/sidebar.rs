@@ -13,6 +13,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::db::{FingerprintScope, LookupMode};
+use pichouse::stashbox::Provider;
 use pichouse::model::{Album, AlbumKind, Folder, VirtualAlbum};
 
 use crate::dnd::DraggedPhotos;
@@ -224,7 +225,7 @@ struct TreeData {
 pub enum SidebarEvent {
     Status(String),
     GenerateFingerprints(Vec<FingerprintScope>),
-    IdentifyVideos(Vec<FingerprintScope>, LookupMode),
+    IdentifyVideos(Provider, Vec<FingerprintScope>, LookupMode),
     Select(Source, String),
     /// Show the photos under a directory. The root loads them with
     /// `Library::photos_under_dir(path, unassigned_only)`.
@@ -1334,16 +1335,19 @@ impl Sidebar {
         scopes: Vec<FingerprintScope>,
     ) -> PopupMenu {
         let local = scopes.clone();
-        let retry = scopes.clone();
-        menu.item(mi(sb, "Generate Stash fingerprints", move |_, _, cx| {
+        let mut menu = menu.item(mi(sb, "Generate Stash fingerprints", move |_, _, cx| {
             cx.emit(SidebarEvent::GenerateFingerprints(local.clone()));
-        }))
-        .item(mi(sb, "Identify via StashDB…", move |_, _, cx| {
-            cx.emit(SidebarEvent::IdentifyVideos(scopes.clone(), LookupMode::Normal));
-        }))
-        .item(mi(sb, "Retry StashDB lookups…", move |_, _, cx| {
-            cx.emit(SidebarEvent::IdentifyVideos(retry.clone(), LookupMode::Retry));
-        }))
+        }));
+        for provider in [Provider::StashDb, Provider::FansDb] {
+            let selected = scopes.clone();
+            let retry = scopes.clone();
+            menu = menu.item(mi(sb, format!("Identify via {}…", provider.name()), move |_, _, cx| {
+                cx.emit(SidebarEvent::IdentifyVideos(provider, selected.clone(), LookupMode::Normal));
+            })).item(mi(sb, format!("Retry {} lookups…", provider.name()), move |_, _, cx| {
+                cx.emit(SidebarEvent::IdentifyVideos(provider, retry.clone(), LookupMode::Retry));
+            }));
+        }
+        menu
     }
 
     fn row_menu(

@@ -814,7 +814,7 @@ impl Grid {
                     inner = inner.child(grid_cell::video_badges(self.durations.get(&pid).copied(), inner_side));
                     let matched = self.stash_badges.matched.contains(&pid);
                     if matched {
-                        inner = inner.child(grid_cell::stash_badge());
+                        inner = inner.child(grid_cell::stash_badge(self.stash_badges.fans.contains(&pid)));
                     }
                     if self.stash_badges.fingerprinted.contains(&pid) {
                         inner = inner.child(grid_cell::fingerprint_badge(matched));

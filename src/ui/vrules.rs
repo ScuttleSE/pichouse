@@ -34,9 +34,11 @@ const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::DurationMax, "Duration at most (seconds)"),
     (RuleField::Resolution, "Video resolution is"),
     (RuleField::VideoCodec, "Video codec is"),
-    (RuleField::StashMatched, "Has Stash metadata"),
+    (RuleField::StashMatched, "Has StashDB metadata"),
+    (RuleField::FansMatched, "Has FansDB metadata"),
     (RuleField::StashFingerprint, "Has Stash fingerprint"),
     (RuleField::StashLookup, "StashDB identification status"),
+    (RuleField::FansLookup, "FansDB identification status"),
 ];
 
 /// Everything the editor needs, read in the background.
@@ -144,8 +146,8 @@ impl RulesEditor {
             RuleField::Person => Some(&self.persons),
             RuleField::MediaType => Some(&self.media_types),
             RuleField::Character => Some(&self.characters),
-            RuleField::StashMatched | RuleField::StashFingerprint => Some(&self.stash_matched_options),
-            RuleField::StashLookup => Some(&self.stash_lookup_options),
+            RuleField::StashMatched | RuleField::FansMatched | RuleField::StashFingerprint => Some(&self.stash_matched_options),
+            RuleField::StashLookup | RuleField::FansLookup => Some(&self.stash_lookup_options),
             _ => None,
         }
     }
@@ -229,7 +231,8 @@ impl RulesEditor {
             RuleField::Person => (RuleOp::Has, raw.clone()),
             RuleField::Character => (RuleOp::Has, raw.clone()),
             RuleField::MediaType | RuleField::VideoCodec | RuleField::StashMatched
-            | RuleField::StashFingerprint | RuleField::StashLookup => (RuleOp::Eq, raw),
+            | RuleField::StashFingerprint | RuleField::StashLookup
+            | RuleField::FansMatched | RuleField::FansLookup => (RuleOp::Eq, raw),
             RuleField::Resolution => {
                 let (w,h) = raw.split_once(['x','X','×'])?;
                 let (w,h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);

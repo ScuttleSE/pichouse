@@ -6,8 +6,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use pichouse::{db::PendingMatch, prefs::KEY_STASHDB_API_KEY, stashbox::client::Client};
-use pichouse::stashbox::{backfill, durations_match};
+use pichouse::{db::PendingMatch, stashbox::client::Client};
+use pichouse::stashbox::{backfill, durations_match, Provider};
 
 use super::Root;
 use crate::{Shared, grid_cell::duration_label, properties::human_size, thumbs::to_render_image};
@@ -33,9 +33,9 @@ struct Review {
 }
 
 impl Root {
-    pub(super) fn open_stash_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_stash_review(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
         let lib = self.shared.lib.clone();
-        let work = cx.background_executor().spawn(async move { lib.unconfirmed_stashdb_api_matches() });
+        let work = cx.background_executor().spawn(async move { lib.pending_stash_matches(provider) });
         cx.spawn_in(window, async move |root, cx| {
             let result = work.await;
             let _ = root.update_in(cx, |r, window, cx| {
@@ -64,13 +64,13 @@ impl Root {
                         .on_click(|_, window, cx| window.close_dialog(cx));
                     let dialog = dialog.centered().w(px(1000.0));
                     let Some(item) = review.current() else {
-                        return dialog.title("Review Stash Matches").child("No pending StashDB matches.")
+                        return dialog.title(format!("Review {} Matches", provider.name())).child("No pending matches.")
                             .footer(footer.justify_end().child(close));
                     };
                     let index = review.index;
                     let count = review.items.len();
                     let choices = review.items[index].len();
-                    let title = format!("Review Stash Matches · Video {} of {count}", index + 1);
+                    let title = format!("Review {} Matches · Video {} of {count}", provider.name(), index + 1);
                     for (id, label, to) in [
                         ("review-previous", "Previous video", index.checked_sub(1)),
                         ("review-next", "Next video", (index + 1 < count).then_some(index + 1)),
@@ -83,7 +83,9 @@ impl Root {
                     }
                     footer = footer.child(div().flex_1()).child(close);
                     let reject = if choices > 1 { "Reject all" } else { "Reject" };
-                    for (accept, label) in [(false, reject), (true, "Accept")] {
+                    let replacing = item.replacing.as_ref().map(|(old, _)| *old);
+                    let accept_label = if replacing.is_some() { "Replace metadata…" } else { "Accept" };
+                    for (accept, label) in [(false, reject), (true, accept_label)] {
                         let view = view.clone();
                         let id = item.photo.id;
                         let scene_id = item.stash_match.stash_scene_id.clone();
@@ -92,7 +94,17 @@ impl Root {
                             button.primary().disabled(review.loading || !review.verified)
                         } else { button.danger() };
                         footer = footer.child(button.on_click(move |_, w, cx| {
-                            view.update(cx, |s, cx| s.decide(id, &scene_id, accept, w, cx));
+                            if let (true, Some(old)) = (accept, replacing) {
+                                let view = view.clone();
+                                let scene_id = scene_id.clone();
+                                crate::sidebar_dialogs::confirm_dialog(w, cx, "Replace video metadata?",
+                                    format!("Replace the current {} metadata with this {} scene? This removes the current title, studio, date, performers and scene tags. Your library tags stay unchanged.", old.name(), provider.name()),
+                                    "Replace", std::rc::Rc::new(move |window, cx| {
+                                        view.update(cx, |s, cx| s.decide(id, &scene_id, true, true, window, cx));
+                                    }));
+                            } else {
+                                view.update(cx, |s, cx| s.decide(id, &scene_id, accept, false, w, cx));
+                            }
                         }));
                     }
                     dialog.title(title).child(review.comparison(item, &view, window)).footer(footer)
@@ -121,15 +133,15 @@ impl Review {
         self.stop = Arc::new(AtomicBool::new(false));
         self.error = None;
         self.loading = false;
-        self.cover_label = "Select Load preview to request the StashDB cover.";
+        self.cover_label = "Select Load preview to request the scene cover.";
         window.refresh();
         let Some(item) = self.items.get(self.index).and_then(|group| group.get(candidate)) else { return };
         self.duration = item.scene_duration_ms;
         self.fingerprint_ms = item.fingerprint_duration_ms;
-        self.verified = durations_match(item.duration_ms.unwrap_or(0), self.fingerprint_ms.unwrap_or(0), self.duration);
+        self.verified = item.stash_match.source == "stash_local" || durations_match(item.duration_ms.unwrap_or(0), self.fingerprint_ms.unwrap_or(0), self.duration);
         if self.fingerprint_ms.is_none() {
             self.cover_label = "Check candidates before loading the preview.";
-            self.error = Some("Select Check candidates to look up this older match again. Pichouse will send its fingerprint to StashDB.".into());
+            self.error = Some(format!("Select Check candidates to send this fingerprint to {} again.", item.stash_match.provider.name()));
         } else if !self.verified {
             self.error = Some("The current fingerprint or duration does not match. Check the preview before acceptance.".into());
         }
@@ -161,14 +173,15 @@ impl Review {
         self.loading = true;
         self.error = None;
         self.cover_label = "Checking candidates…";
+        let provider = item.stash_match.provider;
         window.refresh();
         let lib = self.shared.lib.clone();
         let stop = self.stop.clone();
         let cancelled = stop.clone();
         let work = cx.background_executor().spawn(async move {
-            let key = lib.get_setting(KEY_STASHDB_API_KEY, "").unwrap_or_default();
-            if key.trim().is_empty() { return Err("No StashDB API key."); }
-            let groups = Client::new(&key).and_then(|client| {
+            let key = lib.get_setting(provider.api_key_setting(), "").unwrap_or_default();
+            if key.trim().is_empty() { return Err("No API key for this service."); }
+            let groups = Client::new(provider, &key).and_then(|client| {
                 client.find_cancellable(&[hash], &|| cancelled.load(Ordering::Relaxed))
             }).map_err(|_| "Cannot check candidates. Try again.")?;
             Ok(backfill::best_candidates(hash, ms, &groups[0]))
@@ -197,18 +210,20 @@ impl Review {
         if self.loading || self.cover.is_some() { return; }
         if item.fingerprint_duration_ms.is_none() { return self.recheck(window, cx); }
         self.loading = true;
-        self.cover_label = "Loading StashDB preview…";
+        self.cover_label = "Loading scene preview…";
         window.refresh();
         let id = item.stash_match.stash_scene_id.clone();
+        let provider = item.stash_match.provider;
+        let local_import = item.stash_match.source == "stash_local";
         let local_ms = item.duration_ms.unwrap_or(0);
         let local_hash = item.local_hash;
         let lib = self.shared.lib.clone();
         let stop = self.stop.clone();
         let cancelled = stop.clone();
         let work = cx.background_executor().spawn(async move {
-            let key = lib.get_setting(KEY_STASHDB_API_KEY, "").unwrap_or_default();
-            if key.trim().is_empty() { return Err("No StashDB API key. Open the scene instead."); }
-            let client = Client::new(&key).map_err(|_| "Cannot start the StashDB client.")?;
+            let key = lib.get_setting(provider.api_key_setting(), "").unwrap_or_default();
+            if key.trim().is_empty() { return Err("No API key for this service. Select Open scene."); }
+            let client = Client::new(provider, &key).map_err(|_| "Cannot start the client.")?;
             let stopped = || cancelled.load(Ordering::Relaxed);
             let (scene, bytes) = client.review_preview(&id, &stopped)
                 .map_err(|_| "Preview unavailable. Open the scene or try again.")?;
@@ -231,6 +246,9 @@ impl Review {
                 match result {
                     Ok((duration, hit, nearest_ms, reason, cover)) => {
                         s.duration = duration;
+                        s.cover = cover;
+                        s.cover_label = "No cover available. Open the scene for details.";
+                        if local_import { window.refresh(); return; }
                         s.verified = hit.is_some();
                         s.fingerprint_ms = hit.map(|(_, ms)| ms).or(nearest_ms);
                         let current = &mut s.items[s.index][s.candidate];
@@ -242,8 +260,6 @@ impl Review {
                         } else {
                             s.error = Some(reason.into());
                         }
-                        s.cover = cover;
-                        s.cover_label = "No cover available. Open the scene for details.";
                     }
                     Err(message) => s.cover_label = message,
                 }
@@ -259,10 +275,10 @@ impl Review {
         });
     }
 
-    fn decide(&mut self, id: i64, scene_id: &str, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn decide(&mut self, id: i64, scene_id: &str, accept: bool, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if accept && (!self.verified || self.loading) { return; }
-        if !self.current().is_some_and(|p| p.photo.id == id && p.stash_match.stash_scene_id == scene_id) { return; }
-        let result = self.shared.lib.review_stash_match(id, scene_id, accept);
+        let Some(item) = self.current().filter(|p| p.photo.id == id && p.stash_match.stash_scene_id == scene_id) else { return };
+        let result = self.shared.lib.review_pending(item, accept, replace);
         match result {
             Ok(true) => {
                 self.items.remove(self.index);
@@ -318,8 +334,9 @@ impl Review {
         }
         let view = view.clone();
         let preview = if item.fingerprint_duration_ms.is_none() { "Check candidates" } else { "Load preview" };
-        let url = format!("https://stashdb.org/scenes/{}", m.stash_scene_id);
-        let remote = column("StashDB candidate", &self.cover, self.cover_label)
+        let url = format!("https://{}/scenes/{}", m.provider.host(), m.stash_scene_id);
+        let heading = match m.provider { Provider::StashDb => "StashDB candidate", Provider::FansDb => "FansDB candidate" };
+        let remote = column(heading, &self.cover, self.cover_label)
             .child(div().flex().flex_wrap().gap_2()
                 .child(Button::new("review-cover").label(preview).disabled(self.loading || self.cover.is_some())
                     .on_click(move |_, window, cx| view.update(cx, |s, cx| s.load_cover(window, cx))))
@@ -332,6 +349,8 @@ impl Review {
             .child(detail("Performers", m.performers.join(", ")))
             .child(detail("Tags", m.tags.join(", ")));
         div().w_full().min_w_0().flex().flex_col().gap_3().flex_shrink_0()
+            .when_some(item.replacing.as_ref(), |d, (old, _)| d.child(div().text_color(rgb(0xffbf64))
+                .child(format!("This video has {} metadata. Accepting this {} scene will replace it. Rejecting it keeps the current metadata.", old.name(), m.provider.name()))))
             .when(count > 1, |d| d.child(navigation))
             .when_some(self.error.clone(), |d, error| d.child(div().text_color(rgb(0xff8989)).child(error)))
             .when_some(m.distance, |d, n| d.child(div().text_sm().child(format!(

@@ -480,12 +480,13 @@ fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -
              WHERE c.name = ? COLLATE NOCASE)"
                 .to_string()
         }
-        RuleField::StashLookup => {
+        RuleField::StashLookup | RuleField::FansLookup => {
+            params.push(Box::new(i64::from(rule.field == RuleField::FansLookup)));
             if rule.value == "No lookup recorded" {
-                "(media_type = 1 AND id NOT IN (SELECT photo_id FROM stash_lookups))".into()
+                "(media_type = 1 AND id NOT IN (SELECT photo_id FROM stash_lookups WHERE provider = ?))".into()
             } else {
                 params.push(Box::new(rule.value.clone()));
-                "(media_type = 1 AND id IN (SELECT photo_id FROM stash_lookups WHERE result = ?))".into()
+                "(media_type = 1 AND id IN (SELECT photo_id FROM stash_lookups WHERE provider = ? AND result = ?))".into()
             }
         }
         RuleField::StashFingerprint => {
@@ -496,8 +497,9 @@ fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -
                 _ => "0".into(),
             }
         }
-        RuleField::StashMatched => {
-            let exists = "id IN (SELECT photo_id FROM stash_matches)";
+        RuleField::StashMatched | RuleField::FansMatched => {
+            let provider = i64::from(rule.field == RuleField::FansMatched);
+            let exists = format!("id IN (SELECT photo_id FROM stash_matches WHERE provider = {provider})");
             match rule.value.as_str() {
                 "Yes" => exists.to_string(),
                 "No" => format!("NOT ({exists})"),
@@ -814,6 +816,12 @@ mod tests {
         assert!(badges.fingerprinted.contains(&video));
         assert!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]).is_empty());
         assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]), ids);
+        lib.lock().execute("INSERT INTO stash_matches(photo_id,provider,stash_scene_id,source,matched_at)
+            VALUES(?1,1,'fans-1','fansdb_api',42)", [video]).unwrap();
+        assert_eq!(matches(&[rule(RuleField::FansMatched, RuleOp::Eq, "Yes")]), [video]);
+        assert!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]).is_empty());
+        assert_eq!(matches(&[rule(RuleField::FansLookup, RuleOp::Eq, "Matched")]), [video]);
+        assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "Rejected")]), [video]);
         let rules = [
             rule(RuleField::DurationMin, RuleOp::Gte, "90500"),
             rule(RuleField::DurationMax, RuleOp::Lte, "90500"),

@@ -1,9 +1,40 @@
-//! Live identification against the stashdb.org stash-box GraphQL API, for
-//! videos Stash's own local database never matched. See issues #41 (this
-//! module) and #42/#43 on the "Stash metadata backfill" Gitea milestone.
+//! StashDB and FansDB share file fingerprints. Each service has its own credentials.
 
 pub mod backfill;
 pub mod client;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i64)]
+pub enum Provider {
+    #[default]
+    StashDb = 0,
+    FansDb = 1,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self { Self::StashDb => "StashDB", Self::FansDb => "FansDB" }
+    }
+
+    pub fn host(self) -> &'static str {
+        match self { Self::StashDb => "stashdb.org", Self::FansDb => "fansdb.cc" }
+    }
+
+    pub fn endpoint(self) -> &'static str {
+        match self { Self::StashDb => "https://stashdb.org/graphql", Self::FansDb => "https://fansdb.cc/graphql" }
+    }
+
+    pub fn api_key_setting(self) -> &'static str {
+        match self {
+            Self::StashDb => crate::prefs::KEY_STASHDB_API_KEY,
+            Self::FansDb => crate::prefs::KEY_FANSDB_API_KEY,
+        }
+    }
+
+    pub fn api_source(self) -> &'static str {
+        match self { Self::StashDb => "stashdb_api", Self::FansDb => "fansdb_api" }
+    }
+}
 
 /// StashDB reports whole seconds. Pichouse stores milliseconds.
 pub fn durations_match(local_ms: i64, fingerprint_ms: i64, scene_ms: Option<i64>) -> bool {

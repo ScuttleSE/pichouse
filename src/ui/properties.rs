@@ -57,6 +57,7 @@ pub struct Properties {
     stash_match: Option<StashMatch>,
     stash_fingerprint: Option<u64>,
     stash_lookup: Option<(String, i64)>,
+    fans_lookup: Option<(String, i64)>,
     tab: Tab,
     input: Entity<TagEntry>,
     pub editor: Entity<crate::editor::EditPanel>,
@@ -84,6 +85,7 @@ impl Properties {
             stash_match: None,
             stash_fingerprint: None,
             stash_lookup: None,
+            fans_lookup: None,
             tab: Tab::Info,
             input,
             _subs: vec![sub],
@@ -102,6 +104,10 @@ impl Properties {
     }
 
     fn reload_stash_match(&mut self) {
+        self.fans_lookup = match self.photos.as_slice() {
+            [p] if p.is_video && p.id > 0 => self.shared.lib.lookup_for(pichouse::stashbox::Provider::FansDb, p.id).ok().flatten(),
+            _ => None,
+        };
         self.stash_lookup = match self.photos.as_slice() {
             [p] if p.is_video && p.id > 0 => self.shared.lib.stash_lookup(p.id).ok().flatten(),
             _ => None,
@@ -247,7 +253,11 @@ impl Properties {
                             Some((status, at)) => format!("{status}\n{} UTC", format_unix(*at)),
                             None => "No lookup recorded".into(),
                         };
-                        d.child(field("Last StashDB lookup", value))
+                        let fans = match &self.fans_lookup {
+                            Some((status, at)) => format!("{status}\n{} UTC", format_unix(*at)),
+                            None => "No lookup recorded".into(),
+                        };
+                        d.child(field("Last StashDB lookup", value)).child(field("Last FansDB lookup", fans))
                     })
                     .when(!self.problems.is_empty(), |d| d.child(field("Problems", self.problems.join("\n"))))
                     .child(field("Location", dir))
@@ -340,10 +350,10 @@ impl Properties {
         let Some(m) = &self.stash_match else {
             return col.text_color(rgb(0x888888)).child("No Stash match.");
         };
-        let source = match m.source.as_str() {
-            "stash_local" => "Stash's local database",
-            "stashdb_api" => "stashdb.org",
-            other => other,
+        let source = if m.source == "stash_local" {
+            format!("{} via local Stash", m.provider.name())
+        } else {
+            m.provider.host().to_string()
         };
         col.child(field("Title", m.title.clone().unwrap_or_else(|| "—".into())))
             .child(field("Studio", m.studio.clone().unwrap_or_else(|| "—".into())))
