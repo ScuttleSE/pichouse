@@ -188,7 +188,8 @@ are constants in that file.
 
 ## Build / run / test
 
-For video work, read `HANDOFF.md` before implementation. Video milestones 1 to 4 are complete.
+For video work, read `HANDOFF.md` before implementation. Video milestones 1 to 5 are complete.
+Start milestone 6 with issue #35. Alhazen must read the container before its FFmpeg decoder can receive packets.
 Use `scan::video_candidate` for files on disk. Use `scan::is_video` for names in the database.
 Gitea runs `.gitea/test-video-formats.sh` with FFmpeg and ffprobe. Keep the metadata format list in `playback/src/metadata.rs` consistent with discovery.
 Keep preview requests separate from active playback seeks.

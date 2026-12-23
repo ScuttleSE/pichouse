@@ -2,18 +2,37 @@
 
 ## Current state, 23 December 2026
 
-**[Rolling build 0.3.59](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) is available.** Use `pichouse-linux-amd64` for desktop tests.
-Gitea [run 2649](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2649) passed for `0070619`. CI recorded version `0.3.59` in `9521219`.
-The user confirmed video milestones 1 to 4. The user has not confirmed the latest sidebar changes on the desktop.
-Gitea listed no open issues at handoff. The user did not select another task.
+**The user confirmed [rolling build 0.3.61](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) for video milestone 5.**
+Gitea [run 2652](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2652) passed for `72c0555`. CI recorded `0.3.61` in `8bb3e63`.
+Video milestones 1 to 5 are complete. The sidebar checks remain separate.
 
 ### Next session
 
 1. Read `AGENTS.md`, this section and `GPUI_PORT.md`. Use ASD-STE100 Strict.
 2. Use Gitea Actions for builds and tests. Do not compile locally. Earlier commands below are historical references.
 3. Check `git status -sb` and `origin/main`. Preserve the unfinished OxideAV changes in `video-test/`, including untracked shader files.
-4. Ask for the sidebar test result if the user gives no new task. Wait for approval before file changes.
-5. Commit and push only the intended files. Check the CI run for the code commit. Markdown-only changes do not produce a new binary.
+4. Start with issue #35. Discuss the design with the user before file changes.
+5. Commit and push only the intended files. Check the CI run for the source commit.
+
+### [Video milestone 6 — Legacy video formats](https://git.hemmalab.se/scuttle/pichouse/milestone/44)
+
+1. [#35](https://git.hemmalab.se/scuttle/pichouse/issues/35): Evaluate FFmpeg for containers that Alhazen cannot read. The user has not selected an implementation.
+2. [#36](https://git.hemmalab.se/scuttle/pichouse/issues/36): Add AVI and WMV (ASF).
+3. [#37](https://git.hemmalab.se/scuttle/pichouse/issues/37): Add MPG and MPEG program streams and FLV.
+
+Alhazen 0.9.1 reads the container before it sends packets to FFmpeg. Its FFmpeg decoder cannot open these containers directly.
+Keep Alhazen for existing formats. Evaluate a separate FFmpeg adapter inside `playback/` behind the `Playback` interface.
+Preserve original files. Check startup and seeking on a NAS, audio synchronization, cancellation, process cleanup, CPU use and memory use.
+Keep previews separate from active playback. Test thumbnails, frame extraction, resume and existing formats in CI.
+
+### [Video milestone 5 — Additional Alhazen formats](https://git.hemmalab.se/scuttle/pichouse/milestone/43)
+
+Gitea closed issues #32 to #34 and the milestone after desktop confirmation. The user gave no separate measurements.
+Commit `2ae9371` added MOV, M4V, WebM, MTS, M2TS and TS. Commit `72c0555` corrected the MOV test rotation.
+CI checked discovery, metadata, thumbnails, preview seeks and frame extraction for all six extensions. It also checked WebM resume and restart.
+The samples used H.264 with AAC and VP9 with Opus. MTS and M2TS shared one sample. Alhazen reads H.264 and HEVC in transport streams.
+For new extensions, review `src/scan.rs`, `src/reconcile.rs`, `src/ui/settings_folders.rs` and the `ffprobe` format list in `playback/src/metadata.rs`.
+Use a new migration key for unchanged folders. See `KEY_VIDEO_FORMATS_V2` in `src/db/library.rs`. Extend `.gitea/test-video-formats.sh` and `src/db/videos.rs`.
 
 ### Sidebar changes
 
