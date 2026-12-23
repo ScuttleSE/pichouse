@@ -246,8 +246,8 @@ impl StashJobs {
                 }
                 let stats = stats?;
                 Ok(format!(
-                    "stashdb.org: matched {} (pending review), {} unmatched, {} could not be hashed.",
-                    stats.matched, stats.unmatched, stats.hash_errors
+                    "StashDB: {} pending review, {} unmatched, {} hash errors, {} without duration.",
+                    stats.matched, stats.unmatched, stats.hash_errors, stats.missing_duration
                 ))
             })();
             let text = r.unwrap_or_else(|e| format!("stashdb.org error: {e}"));

@@ -521,11 +521,15 @@ Pichouse generates missing fingerprints for unmatched videos in that selection. 
 For the full profile, select **Tools → Identify remaining videos in entire library via StashDB…**.
 Select **Cancel identification** in the status bar to stop hashing or online identification. An active HTTP request can finish first.
 
+Pichouse checks the duration even when the fingerprint distance is zero. Each fingerprint must have a positive duration within two seconds of the local video.
+If StashDB supplies a scene duration, it must also pass this check. Pichouse skips videos without a local duration before the request.
+If different scenes tie for the lowest valid distance, Pichouse records **No match**.
+
 **Pic Info** shows the latest StashDB result and lookup time in UTC. The virtual album rule **StashDB identification status** has five choices:
 
 - **No lookup recorded** includes local imports without an online lookup. Earlier versions did not save unsuccessful attempts.
 - **Matched** includes online matches that await review and accepted matches.
-- **No match** means that no candidate met the distance limit.
+- **No match** means that no single scene passed the distance, duration and tie checks as the closest match.
 - **Rejected** means that you rejected the candidate. The date is the original lookup time.
 - **API error** means that the request failed. The next identification can retry immediately.
 
@@ -546,11 +550,13 @@ Pichouse clears the result when the file size or modification time changes. Loca
 7. Right-click the test folder. Select **Identify via StashDB…**. Enter the API key in the application.
 8. Check the hashing and matching counts. Open **Tools → Review Stash Matches…**.
 9. Compare the local poster and file details with the proposed scene. Use **Previous** and **Next** to browse without a decision.
-10. Select **Load preview** to request the scene duration and cover from StashDB. Some scenes have no cover.
+10. Select **Load preview** to request the scene cover and check the durations. Some scenes have no cover.
 11. Use **Play local video** for the system player. Use **Open scene** for the StashDB page in your browser.
 12. Check the title, duration and fingerprint distance. Select **Accept** or **Reject** to continue to the next match.
 
 The local import reads the Stash database without network access. Different files can share a scene ID.
+Older pending matches need a fresh check before acceptance. **Load preview** can send the fingerprint to StashDB to check for ties.
+Pichouse keeps previously accepted matches. Review shows the scene duration and the fingerprint duration separately.
 The online action sends perceptual hashes for eligible unmatched videos to stashdb.org.
 Each request contains up to 30 fingerprints. Each Pichouse process starts at most 50 requests per minute, at least 1.2 seconds apart.
 The profile stores the database path and API key. The review list includes only online matches with distances from 0 to 8.

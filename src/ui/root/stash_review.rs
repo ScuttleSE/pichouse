@@ -7,6 +7,7 @@ use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::{db::PendingMatch, prefs::KEY_STASHDB_API_KEY, stashbox::client::Client};
+use pichouse::stashbox::{backfill, durations_match};
 
 use super::Root;
 use crate::{Shared, grid_cell::duration_label, properties::human_size, thumbs::to_render_image};
@@ -24,6 +25,8 @@ struct Review {
     cover: Option<Preview>,
     cover_label: &'static str,
     duration: Option<i64>,
+    fingerprint_ms: Option<i64>,
+    verified: bool,
     loading: bool,
     error: Option<String>,
 }
@@ -48,7 +51,8 @@ impl Root {
                     Review {
                         shared: r.shared.clone(), root: owner, items, index: 0,
                         stop: Arc::new(AtomicBool::new(false)), poster: None, poster_label: "",
-                        cover: None, cover_label: "", duration: None, loading: false, error: None,
+                        cover: None, cover_label: "", duration: None, fingerprint_ms: None,
+                        verified: false, loading: false, error: None,
                     }
                 });
                 view.update(cx, |review, cx| review.show(0, window, cx));
@@ -80,7 +84,9 @@ impl Root {
                         let view = view.clone();
                         let id = item.photo.id;
                         let button = Button::new((label, id as usize)).label(label);
-                        let button = if accept { button.primary() } else { button.danger() };
+                        let button = if accept {
+                            button.primary().disabled(review.loading || !review.verified)
+                        } else { button.danger() };
                         footer = footer.child(button.on_click(move |_, w, cx| {
                             view.update(cx, |s, cx| s.decide(id, accept, w, cx));
                         }));
@@ -105,11 +111,16 @@ impl Review {
         self.index = index.min(self.items.len().saturating_sub(1));
         self.stop = Arc::new(AtomicBool::new(false));
         self.error = None;
-        self.duration = None;
         self.loading = false;
         self.cover_label = "Select Load preview to request the StashDB cover.";
         window.refresh();
         let Some(item) = self.items.get(self.index) else { return };
+        self.duration = item.scene_duration_ms;
+        self.fingerprint_ms = item.fingerprint_duration_ms;
+        self.verified = durations_match(item.duration_ms.unwrap_or(0), self.fingerprint_ms.unwrap_or(0), self.duration);
+        if !self.verified {
+            self.error = Some("Select Load preview to check the fingerprint and durations with StashDB before acceptance.".into());
+        }
         if item.photo.missing {
             self.poster_label = "Local file missing";
             return;
@@ -135,16 +146,38 @@ impl Review {
         self.cover_label = "Loading StashDB preview…";
         window.refresh();
         let id = item.stash_match.stash_scene_id.clone();
+        let local_ms = item.duration_ms.unwrap_or(0);
+        let local_hash = item.local_hash;
+        let legacy = item.fingerprint_duration_ms.is_none();
         let lib = self.shared.lib.clone();
         let stop = self.stop.clone();
         let cancelled = stop.clone();
         let work = cx.background_executor().spawn(async move {
             let key = lib.get_setting(KEY_STASHDB_API_KEY, "").unwrap_or_default();
             if key.trim().is_empty() { return Err("No StashDB API key. Open the scene instead."); }
-            let (duration, bytes) = Client::new(&key)
-                .and_then(|c| c.review_preview(&id, &|| cancelled.load(Ordering::Relaxed)))
+            let client = Client::new(&key).map_err(|_| "Cannot start the StashDB client.")?;
+            let stopped = || cancelled.load(Ordering::Relaxed);
+            let (scene, bytes) = client.review_preview(&id, &stopped)
                 .map_err(|_| "Preview unavailable. Open the scene or try again.")?;
-            Ok((duration, bytes.and_then(decode_cover)))
+            let mut hit = local_hash.and_then(|hash| backfill::matching_fingerprint(hash, local_ms, &scene));
+            let nearest_ms = local_hash.and_then(|hash| scene.phashes.iter()
+                .min_by_key(|p| ((p.hash ^ hash).count_ones(), p.duration_ms.abs_diff(local_ms)))
+                .map(|p| p.duration_ms));
+            let mut reason = if !durations_match(local_ms, nearest_ms.unwrap_or(0), scene.duration_ms) {
+                "A duration is missing or differs from the local video by more than two seconds."
+            } else {
+                "No fingerprint meets the distance and duration limits."
+            };
+            // Older versions chose the first candidate when several scenes tied.
+            if legacy && hit.is_some() {
+                reason = "StashDB did not return this scene as the unique closest match.";
+                let hash = local_hash.ok_or("Missing local fingerprint.")?;
+                let groups = client.find_cancellable(&[hash], &stopped).map_err(|_| "Cannot verify this candidate. Try again.")?;
+                hit = groups.first().and_then(|group| backfill::best_match(hash, local_ms, group))
+                    .filter(|(candidate, _, _)| candidate.id == id)
+                    .map(|(_, distance, ms)| (distance, ms));
+            }
+            Ok((scene.duration_ms, hit, nearest_ms, reason, bytes.and_then(decode_cover)))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
@@ -152,8 +185,19 @@ impl Review {
                 if stop.load(Ordering::Relaxed) { return; }
                 s.loading = false;
                 match result {
-                    Ok((duration, cover)) => {
+                    Ok((duration, hit, nearest_ms, reason, cover)) => {
                         s.duration = duration;
+                        s.verified = hit.is_some();
+                        s.fingerprint_ms = hit.map(|(_, ms)| ms).or(nearest_ms);
+                        let current = &mut s.items[s.index];
+                        current.scene_duration_ms = duration;
+                        current.fingerprint_duration_ms = hit.map(|(_, ms)| ms);
+                        if let Some((distance, _)) = hit {
+                            current.stash_match.distance = Some(distance);
+                            s.error = None;
+                        } else {
+                            s.error = Some(reason.into());
+                        }
                         s.cover = cover;
                         s.cover_label = "No cover available. Open the scene for details.";
                     }
@@ -165,6 +209,7 @@ impl Review {
     }
 
     fn decide(&mut self, id: i64, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if accept && (!self.verified || self.loading) { return; }
         let Some(item) = self.items.get(self.index).filter(|p| p.photo.id == id) else { return };
         let result = self.shared.lib.review_stash_match(id, &item.stash_match.stash_scene_id, accept);
         match result {
@@ -217,7 +262,8 @@ impl Review {
                     .on_click(move |_, window, cx| view.update(cx, |s, cx| s.load_cover(window, cx))))
                 .child(Button::new("review-scene").label("Open scene").on_click(move |_, _, cx| cx.open_url(&url))))
             .child(detail("Title", m.title.clone().unwrap_or_default()))
-            .child(detail("Duration", duration_label(self.duration)))
+            .child(detail("Scene duration", duration_label(self.duration)))
+            .child(detail("Fingerprint duration", duration_label(self.fingerprint_ms)))
             .child(detail("Studio", m.studio.clone().unwrap_or_default()))
             .child(detail("Release date", m.release_date.clone().unwrap_or_default()))
             .child(detail("Performers", m.performers.join(", ")))

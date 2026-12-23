@@ -21,6 +21,7 @@ pub struct BackfillStats {
     /// The video's phash could not be computed (for example, ffmpeg
     /// failed or the file vanished), so it was not sent to the API.
     pub hash_errors: usize,
+    pub missing_duration: usize,
 }
 
 /// Which of [`run`]'s two passes a progress report belongs to, so the
@@ -53,12 +54,16 @@ pub fn run(
     let total = videos.len();
     let mut stats = BackfillStats::default();
 
-    let mut hashed: Vec<(Photo, u64)> = Vec::new();
-    for (i, photo) in videos.iter().enumerate() {
+    let mut hashed: Vec<(Photo, u64, i64)> = Vec::new();
+    for (i, (photo, duration_ms)) in videos.into_iter().enumerate() {
         if cancelled() { return Err("Identification cancelled".into()); }
-        match phash_for(lib, photo, cancelled) {
-            Some(h) => hashed.push((photo.clone(), h)),
-            None => stats.hash_errors += 1,
+        if duration_ms <= 0 {
+            stats.missing_duration += 1;
+        } else {
+            match phash_for(lib, &photo, duration_ms, cancelled) {
+                Some(h) => hashed.push((photo, h, duration_ms)),
+                None => stats.hash_errors += 1,
+            }
         }
         on_progress(BackfillPhase::Hashing, i + 1, total);
     }
@@ -66,22 +71,23 @@ pub fn run(
     let matching_total = hashed.len();
     let mut done = 0usize;
     for chunk in hashed.chunks(BATCH_SIZE) {
-        let hashes: Vec<u64> = chunk.iter().map(|(_, h)| *h).collect();
+        let hashes: Vec<u64> = chunk.iter().map(|(_, h, _)| *h).collect();
         let results = match client.find_cancellable(&hashes, cancelled) {
             Ok(results) => results,
             Err(super::client::Error::Cancelled) => return Err("Identification cancelled".into()),
             Err(e) => {
-                for (photo, hash) in chunk {
+                for (photo, hash, _) in chunk {
                     lib.record_stash_lookup(photo, *hash, LookupResult::ApiError).map_err(|e| e.to_string())?;
                 }
                 return Err(e.to_string());
             }
         };
         // Save the complete response. Cancellation stops the next batch.
-        for ((photo, hash), candidates) in chunk.iter().zip(results) {
-            match best_match(*hash, &candidates) {
-                Some((scene, distance)) => {
-                    if lib.record_stash_lookup(photo, *hash, LookupResult::Matched(&scene, distance))
+        for ((photo, hash, duration_ms), candidates) in chunk.iter().zip(results) {
+            match best_match(*hash, *duration_ms, &candidates) {
+                Some((candidate, distance, fingerprint_ms)) => {
+                    let scene = to_stash_scene(candidate, fingerprint_ms);
+                    if lib.record_stash_lookup(photo, *hash, LookupResult::Matched(&scene, distance, candidate.duration_ms))
                         .map_err(|e| e.to_string())? {
                         stats.matched += 1;
                     }
@@ -101,16 +107,10 @@ pub fn run(
 
 /// Compute (and cache) one video's stash-box phash. Logs and returns
 /// `None` on failure, rather than failing the whole run.
-fn phash_for(lib: &Library, photo: &Photo, cancelled: &dyn Fn() -> bool) -> Option<u64> {
+fn phash_for(lib: &Library, photo: &Photo, duration_ms: i64, cancelled: &dyn Fn() -> bool) -> Option<u64> {
     if let Ok(Some(h)) = lib.cached_stash_phash(photo.id) {
         return Some(h);
     }
-    let duration_ms = lib
-        .video_durations(std::iter::once(photo))
-        .ok()?
-        .get(&photo.id)
-        .copied()
-        .unwrap_or(0);
     match pichouse_playback::stashphash::video_phash_cancellable(std::path::Path::new(&photo.path), duration_ms, cancelled) {
         Ok(h) => lib.save_stash_fingerprint(photo, h).ok()?.then_some(h),
         Err(_) if cancelled() => None,
@@ -121,25 +121,34 @@ fn phash_for(lib: &Library, photo: &Photo, cancelled: &dyn Fn() -> bool) -> Opti
     }
 }
 
-/// The candidate with the lowest Hamming distance to `hash`, if that
-/// distance is at most [`HAMMING_THRESHOLD`].
-fn best_match(hash: u64, candidates: &[ScrapedScene]) -> Option<(StashScene, u32)> {
-    candidates
-        .iter()
-        .flat_map(|c| {
-            c.phashes.iter().map(move |&p| (c, pichouse_playback::stashphash::hamming(hash, p)))
-        })
-        .min_by_key(|(_, distance)| *distance)
-        .filter(|(_, distance)| *distance <= HAMMING_THRESHOLD)
-        .map(|(c, distance)| (to_stash_scene(c), distance))
+/// Check the duration and distance of the same fingerprint, even for an exact hash.
+pub fn matching_fingerprint(hash: u64, local_ms: i64, scene: &ScrapedScene) -> Option<(u32, i64)> {
+    scene.phashes.iter()
+        .filter(|p| super::durations_match(local_ms, p.duration_ms, scene.duration_ms))
+        .map(|p| (pichouse_playback::stashphash::hamming(hash, p.hash), p.duration_ms))
+        .filter(|(distance, _)| *distance <= HAMMING_THRESHOLD)
+        .min_by_key(|(distance, ms)| (*distance, local_ms.abs_diff(*ms)))
 }
 
-/// Adapt a `ScrapedScene` (from the live API) to the `StashScene` shape
-/// [`Library::insert_stash_match`] already knows how to store. The fields
-/// it does not read (`basename`, `size`, `duration_ms`, `phash`) are left
-/// at their defaults.
-fn to_stash_scene(c: &ScrapedScene) -> StashScene {
+pub fn best_match(hash: u64, local_ms: i64, candidates: &[ScrapedScene]) -> Option<(&ScrapedScene, u32, i64)> {
+    let mut best = None;
+    let mut lowest = HAMMING_THRESHOLD + 1;
+    for scene in candidates {
+        let Some((distance, ms)) = matching_fingerprint(hash, local_ms, scene) else { continue };
+        if distance < lowest {
+            lowest = distance;
+            best = Some((scene, distance, ms));
+        } else if distance == lowest && best.is_some_and(|(other, _, _)| other.id != scene.id) {
+            best = None;
+        }
+    }
+    best
+}
+
+/// Keep the duration of the selected fingerprint separate from the scene duration.
+fn to_stash_scene(c: &ScrapedScene, fingerprint_ms: i64) -> StashScene {
     StashScene {
+        duration_ms: fingerprint_ms,
         stash_id: c.id.clone(),
         title: c.title.clone(),
         date: c.release_date.clone(),
@@ -155,31 +164,70 @@ mod tests {
     use super::*;
 
     fn scraped(id: &str, phashes: Vec<u64>) -> ScrapedScene {
+        let phashes = phashes.into_iter().map(|hash| crate::stashbox::client::SceneFingerprint {
+            hash, duration_ms: 120_000,
+        }).collect();
         ScrapedScene { id: id.into(), phashes, ..Default::default() }
     }
 
     #[test]
+    fn exact_hash_still_requires_the_correct_file_and_scene_durations() {
+        let mut scene = scraped("candidate", vec![42, u64::MAX]);
+        scene.phashes[0].duration_ms = 2_301_000;
+        scene.phashes[1].duration_ms = 1_573_000;
+        assert_eq!(matching_fingerprint(42, 1_573_890, &scene), None);
+        scene.phashes[0].duration_ms = 1_573_000;
+        scene.duration_ms = Some(2_301_000);
+        assert_eq!(matching_fingerprint(42, 1_573_890, &scene), None);
+        scene.duration_ms = Some(1_574_000);
+        assert_eq!(matching_fingerprint(42, 1_573_890, &scene), Some((0, 1_573_000)));
+    }
+
+    #[test]
+    fn three_exact_hits_with_two_plausible_scenes_do_not_select_a_winner() {
+        let candidates = [2301, 1573, 1573].into_iter().enumerate().map(|(i, seconds)| {
+            let mut scene = scraped(&i.to_string(), vec![42]);
+            scene.phashes[0].duration_ms = 1_573_000;
+            scene.duration_ms = Some(seconds * 1000);
+            scene
+        }).collect::<Vec<_>>();
+        assert!(best_match(42, 1_573_890, &candidates).is_none());
+        assert_eq!(best_match(42, 1_573_890, &candidates[..2]).unwrap().0.id, "1");
+    }
+
+    #[test]
+    fn duration_boundary_and_ambiguous_scenes() {
+        let candidates = [scraped("a", vec![1]), scraped("b", vec![1])];
+        assert!(best_match(1, 120_000, &candidates).is_none());
+        let scene = &candidates[0];
+        assert!(matching_fingerprint(1, 0, scene).is_none());
+        assert!(matching_fingerprint(1, 122_000, scene).is_some());
+        assert!(matching_fingerprint(1, 117_999, scene).is_none());
+        assert!(matching_fingerprint(1, 122_001, scene).is_none());
+    }
+
+    #[test]
     fn accepts_eight_different_bits_and_rejects_nine() {
-        assert_eq!(best_match(0, &[scraped("eight", vec![0xff])]).unwrap().1, 8);
-        assert!(best_match(0, &[scraped("nine", vec![0x1ff])]).is_none());
+        assert_eq!(best_match(0, 120_000, &[scraped("eight", vec![0xff])]).unwrap().1, 8);
+        assert!(best_match(0, 120_000, &[scraped("nine", vec![0x1ff])]).is_none());
     }
 
     #[test]
     fn picks_the_closest_candidate_within_the_threshold() {
         let candidates = vec![scraped("far", vec![u64::MAX]), scraped("close", vec![0b1])];
-        let (scene, distance) = best_match(0, &candidates).unwrap();
-        assert_eq!(scene.stash_id, "close");
+        let (scene, distance, _) = best_match(0, 120_000, &candidates).unwrap();
+        assert_eq!(scene.id, "close");
         assert_eq!(distance, 1);
     }
 
     #[test]
     fn no_candidate_within_the_threshold_is_none() {
         let candidates = vec![scraped("far", vec![u64::MAX])];
-        assert!(best_match(0, &candidates).is_none());
+        assert!(best_match(0, 120_000, &candidates).is_none());
     }
 
     #[test]
     fn empty_candidates_is_none() {
-        assert!(best_match(0, &[]).is_none());
+        assert!(best_match(0, 120_000, &[]).is_none());
     }
 }

@@ -260,6 +260,11 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE stash_matches ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    for column in ["fingerprint_duration_ms", "scene_duration_ms"] {
+        if !have_sm.contains(column) {
+            conn.execute_batch(&format!("ALTER TABLE stash_matches ADD COLUMN {column} INTEGER;"))?;
+        }
+    }
     // albums.kind: face-recognition kind (0 inherit, 1 Photo, 2 Art).
     {
         let mut ac: std::collections::HashSet<String> = std::collections::HashSet::new();

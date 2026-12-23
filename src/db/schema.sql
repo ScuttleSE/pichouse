@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS stash_matches (
     source TEXT NOT NULL,
     distance INTEGER,
     matched_at INTEGER NOT NULL,
+    fingerprint_duration_ms INTEGER,
+    scene_duration_ms INTEGER,
     -- A `stashdb_api` match is probabilistic: 1 once the user accepts it
     -- in the review queue. A `stash_local` match never needs review (it
     -- is exact on filename+size+duration, or a clean phash tie-break),

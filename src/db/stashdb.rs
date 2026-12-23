@@ -63,7 +63,7 @@ pub enum LookupMode {
 }
 
 pub enum LookupResult<'a> {
-    Matched(&'a StashScene, u32),
+    Matched(&'a StashScene, u32, Option<i64>),
     NoMatch,
     ApiError,
 }
@@ -114,6 +114,9 @@ pub struct PendingMatch {
     pub photo: Photo,
     pub stash_match: StashMatch,
     pub duration_ms: Option<i64>,
+    pub local_hash: Option<u64>,
+    pub fingerprint_duration_ms: Option<i64>,
+    pub scene_duration_ms: Option<i64>,
 }
 
 impl Library {
@@ -227,7 +230,7 @@ impl Library {
     pub fn unconfirmed_stashdb_api_matches(&self) -> Result<Vec<PendingMatch>> {
         let conn = self.read_lock();
         let sql = format!(
-            "SELECT {PHOTO_COLS}, m.*, v.duration_ms FROM photos p \
+            "SELECT {PHOTO_COLS}, m.*, v.duration_ms, v.stash_phash FROM photos p \
              JOIN stash_matches m ON m.photo_id = p.id \
              LEFT JOIN video_metadata v ON v.photo_id = p.id \
              WHERE m.source = 'stashdb_api' AND m.confirmed = 0 \
@@ -236,6 +239,9 @@ impl Library {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| Ok(PendingMatch {
             photo: map_photo(r)?, stash_match: map_stash_match(r)?, duration_ms: r.get("duration_ms")?,
+            local_hash: r.get::<_, Option<i64>>("stash_phash")?.filter(|&v| v != 0).map(|v| v as u64),
+            fingerprint_duration_ms: r.get("fingerprint_duration_ms")?,
+            scene_duration_ms: r.get("scene_duration_ms")?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -273,8 +279,15 @@ impl Library {
         )?;
         if !current { return Ok(false); }
         match result {
-            LookupResult::Matched(scene, distance) => {
+            LookupResult::Matched(scene, distance, scene_ms) => {
+                let local_ms = tx.query_row("SELECT duration_ms FROM video_metadata WHERE photo_id = ?1",
+                    [photo.id], |r| r.get::<_, Option<i64>>(0))?;
+                if !crate::stashbox::durations_match(local_ms.unwrap_or(0), scene.duration_ms, scene_ms) {
+                    return Ok(false);
+                }
                 Self::write_stash_match(&tx, photo.id, scene, "stashdb_api", Some(distance))?;
+                tx.execute("UPDATE stash_matches SET fingerprint_duration_ms = ?1, scene_duration_ms = ?2 WHERE photo_id = ?3",
+                    params![scene.duration_ms, scene_ms, photo.id])?;
             }
             LookupResult::NoMatch | LookupResult::ApiError => {
                 let label = if matches!(result, LookupResult::NoMatch) { "No match" } else { "API error" };
@@ -292,7 +305,8 @@ impl Library {
         scopes: &[FingerprintScope],
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<Photo>> {
-        self.stash_lookup_queue(scopes, LookupMode::Normal, cancelled)
+        let rows = self.stash_lookup_queue(scopes, LookupMode::Normal, cancelled)?;
+        Ok(rows.into_iter().map(|(photo, _)| photo).collect())
     }
 
     pub fn stash_lookup_queue(
@@ -300,7 +314,7 @@ impl Library {
         scopes: &[FingerprintScope],
         mode: LookupMode,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<Photo>> {
+    ) -> Result<Vec<(Photo, i64)>> {
         let condition = match mode {
             LookupMode::Normal => "m.photo_id IS NULL AND NOT EXISTS (
                 SELECT 1 FROM stash_lookups l WHERE l.photo_id = p.id
@@ -308,8 +322,7 @@ impl Library {
             LookupMode::Retry => "m.photo_id IS NULL AND EXISTS (
                 SELECT 1 FROM stash_lookups l WHERE l.photo_id = p.id AND l.result IN ('No match','Rejected','API error'))",
         };
-        let rows = self.stash_queue(scopes, condition, cancelled)?;
-        Ok(rows.into_iter().map(|(photo, _)| photo).collect())
+        self.stash_queue(scopes, condition, cancelled)
     }
 
     pub fn stash_badges(&self, video_ids: &[i64]) -> Result<StashBadges> {
@@ -661,7 +674,11 @@ mod tests {
         assert!(queued(LookupMode::Normal));
         assert!(queued(LookupMode::Retry));
         let hit = scene("s1", "clip.mp4", 100, 1000);
-        assert!(lib.record_stash_lookup(&photo, 42, LookupResult::Matched(&hit, 2)).unwrap());
+        assert!(!lib.record_stash_lookup(&photo, 42, LookupResult::Matched(&hit, 0, Some(45_000))).unwrap());
+        assert!(lib.record_stash_lookup(&photo, 42, LookupResult::Matched(&hit, 2, Some(1000))).unwrap());
+        let pending = lib.unconfirmed_stashdb_api_matches().unwrap();
+        assert_eq!(pending[0].fingerprint_duration_ms, Some(1000));
+        assert_eq!(pending[0].scene_duration_ms, Some(1000));
         let (status, at) = lib.stash_lookup(id).unwrap().unwrap();
         assert_eq!(status, "Matched");
         assert!(!queued(LookupMode::Normal));

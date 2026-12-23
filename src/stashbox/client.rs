@@ -76,10 +76,15 @@ pub struct ScrapedScene {
     pub studio: Option<String>,
     pub tags: Vec<String>,
     pub performers: Vec<String>,
-    /// Every `PHASH`-algorithm fingerprint stashdb.org stored for this
-    /// scene. Other algorithms (for example `MD5`) are not returned here:
-    /// this milestone only ever compares by phash Hamming distance.
-    pub phashes: Vec<u64>,
+    pub duration_ms: Option<i64>,
+    /// Keep each hash with the duration of the file that supplied it.
+    pub phashes: Vec<SceneFingerprint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneFingerprint {
+    pub hash: u64,
+    pub duration_ms: i64,
 }
 
 pub struct Client {
@@ -101,7 +106,8 @@ struct ReviewData {
 
 #[derive(Deserialize)]
 struct ScenePreview {
-    duration: Option<i64>,
+    #[serde(flatten)]
+    scene: RawScene,
     images: Vec<Cover>,
 }
 
@@ -132,7 +138,7 @@ impl Client {
         self.find_cancellable(hashes, &|| false)
     }
 
-    pub(super) fn find_cancellable(&self, hashes: &[u64], cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<ScrapedScene>>> {
+    pub fn find_cancellable(&self, hashes: &[u64], cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<ScrapedScene>>> {
         Self::query_batches(hashes, |batch| self.find_batch(batch, cancelled))
     }
 
@@ -186,8 +192,8 @@ impl Client {
     }
 
     /// Fetch only the scene that the user selected. Never send the API key to the image host.
-    pub fn review_preview(&self, id: &str, cancelled: &dyn Fn() -> bool) -> Result<(Option<i64>, Option<Vec<u8>>)> {
-        let body = json!({"query": "query Preview($id: ID!) { findScene(id: $id) { duration images { url } } }",
+    pub fn review_preview(&self, id: &str, cancelled: &dyn Fn() -> bool) -> Result<(ScrapedScene, Option<Vec<u8>>)> {
+        let body = json!({"query": "query Preview($id: ID!) { findScene(id: $id) { id duration fingerprints { hash algorithm duration } images { url } } }",
                           "variables": {"id": id}});
         let result: ReviewResponse = serde_json::from_str(&self.graphql(&body, cancelled)?)?;
         if let Some(error) = result.errors.and_then(|v| v.into_iter().next()) {
@@ -195,18 +201,22 @@ impl Client {
         }
         let scene = result.data.and_then(|data| data.scene)
             .ok_or_else(|| Error::GraphQl("Scene unavailable".into()))?;
-        let duration = scene.duration.and_then(|s| s.checked_mul(1000));
-        let Some(url) = scene.images.iter().find_map(|image| cover_url(&image.url)) else {
-            return Ok((duration, None));
-        };
+        if scene.scene.id != id { return Err(Error::GraphQl("Unexpected scene ID".into())); }
+        let url = scene.images.iter().find_map(|image| cover_url(&image.url));
+        // An unavailable image must not prevent the duration check.
+        let bytes = url.and_then(|url| self.cover_bytes(url, cancelled).ok());
+        Ok((scene.scene.into(), bytes))
+    }
+
+    fn cover_bytes(&self, url: reqwest::Url, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>> {
         let _slot = Self::request_slot(cancelled)?;
         let response = self.http.get(url).send()?.error_for_status()?;
         const MAX: u64 = 8 * 1024 * 1024;
         let mut bytes = Vec::new();
         response.take(MAX + 1).read_to_end(&mut bytes)
             .map_err(|_| Error::GraphQl("Cannot read the scene image".into()))?;
-        if bytes.len() as u64 > MAX { return Ok((duration, None)); }
-        Ok((duration, Some(bytes)))
+        if bytes.len() as u64 > MAX { return Err(Error::GraphQl("Cover too large".into())); }
+        Ok(bytes)
     }
 
     fn parse_response(text: &str, expected: usize) -> Result<Vec<Vec<ScrapedScene>>> {
@@ -232,9 +242,9 @@ impl Client {
 
 const QUERY: &str = "query FindByFingerprints($fingerprints: [[FingerprintQueryInput!]!]!) { \
     findScenesBySceneFingerprints(fingerprints: $fingerprints) { \
-        id title release_date studio { name } tags { name } \
+        id title release_date duration studio { name } tags { name } \
         performers { performer { name } } \
-        fingerprints { hash algorithm } \
+        fingerprints { hash algorithm duration } \
     } }";
 
 #[derive(Deserialize)]
@@ -257,6 +267,7 @@ struct Data {
 #[derive(Deserialize)]
 struct RawScene {
     id: String,
+    duration: Option<u32>,
     title: Option<String>,
     release_date: Option<String>,
     studio: Option<RawStudio>,
@@ -292,12 +303,14 @@ struct RawPerformer {
 struct RawFingerprint {
     hash: String,
     algorithm: String,
+    duration: Option<i64>,
 }
 
 impl From<RawScene> for ScrapedScene {
     fn from(r: RawScene) -> Self {
         ScrapedScene {
             id: r.id,
+            duration_ms: r.duration.map(|seconds| i64::from(seconds) * 1000),
             title: r.title,
             release_date: r.release_date,
             studio: r.studio.map(|s| s.name),
@@ -307,7 +320,10 @@ impl From<RawScene> for ScrapedScene {
                 .fingerprints
                 .into_iter()
                 .filter(|f| f.algorithm == "PHASH")
-                .filter_map(|f| u64::from_str_radix(&f.hash, 16).ok())
+                .filter_map(|f| Some(SceneFingerprint {
+                    hash: u64::from_str_radix(&f.hash, 16).ok()?,
+                    duration_ms: f.duration.filter(|&s| s > 0)?.checked_mul(1000)?,
+                }))
                 .collect(),
         }
     }
@@ -319,9 +335,11 @@ mod tests {
 
     #[test]
     fn reads_scene_preview_and_limits_image_hosts() {
-        let reply: ReviewResponse = serde_json::from_str(r#"{"data":{"findScene":{"duration":120,"images":[{"url":"https://cdn.stashdb.org/a.jpg"}]}}}"#).unwrap();
+        let reply: ReviewResponse = serde_json::from_str(r#"{"data":{"findScene":{"id":"s1","duration":120,"fingerprints":[{"hash":"fe","algorithm":"PHASH","duration":119}],"images":[{"url":"https://cdn.stashdb.org/a.jpg"}]}}}"#).unwrap();
         let scene = reply.data.unwrap().scene.unwrap();
-        assert_eq!(scene.duration, Some(120));
+        let candidate = ScrapedScene::from(scene.scene);
+        assert_eq!(candidate.duration_ms, Some(120_000));
+        assert_eq!(candidate.phashes[0].duration_ms, 119_000);
         assert!(cover_url(&scene.images[0].url).is_some());
         assert!(cover_url("https://otherstashdb.org/a.jpg").is_none());
         assert!(cover_url("http://stashdb.org/a.jpg").is_none());
@@ -370,13 +388,16 @@ mod tests {
                     [{
                         "id": "scene-1",
                         "title": "A Scene",
+                        "duration": 121,
                         "release_date": "2020-01-01",
                         "studio": {"name": "Acme"},
                         "tags": [{"name": "tag-a"}],
                         "performers": [{"performer": {"name": "Performer One"}}],
                         "fingerprints": [
-                            {"hash": "ff", "algorithm": "PHASH"},
-                            {"hash": "deadbeef", "algorithm": "MD5"}
+                            {"hash": "ff", "algorithm": "PHASH", "duration": 120},
+                            {"hash": "de", "algorithm": "PHASH"},
+                            {"hash": "ab", "algorithm": "PHASH", "duration": 0},
+                            {"hash": "deadbeef", "algorithm": "MD5", "duration": 120}
                         ]
                     }],
                     []
@@ -393,7 +414,8 @@ mod tests {
         assert_eq!(scene.tags, vec!["tag-a".to_string()]);
         assert_eq!(scene.performers, vec!["Performer One".to_string()]);
         // Only the PHASH fingerprint survives; the MD5 one is filtered out.
-        assert_eq!(scene.phashes, vec![0xffu64]);
+        assert_eq!(scene.duration_ms, Some(121_000));
+        assert_eq!(scene.phashes, vec![SceneFingerprint { hash: 0xff, duration_ms: 120_000 }]);
     }
 
     #[test]
