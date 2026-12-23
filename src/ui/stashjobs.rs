@@ -128,8 +128,8 @@ impl StashJobs {
                     })
                     .map_err(|e| e.to_string())?;
                 Ok(format!(
-                    "Matched {}/{total} from Stash ({} no file in the library, {} ambiguous)",
-                    stats.matched, stats.skipped_no_candidate, stats.skipped_ambiguous
+                    "Matched {}/{total} from Stash ({} already matched, {} no file in the library, {} ambiguous)",
+                    stats.matched, stats.already_matched, stats.skipped_no_candidate, stats.skipped_ambiguous
                 ))
             })();
             let text = r.unwrap_or_else(|e| format!("Stash import error: {e}"));
