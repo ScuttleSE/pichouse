@@ -133,6 +133,8 @@ pub struct Grid {
     crops: HashMap<i64, (usize, Arc<RenderImage>)>,
     /// The photos with a finished face or character scan.
     face_scanned: HashSet<i64>,
+    /// The videos matched to Stash metadata.
+    stash_matched: HashSet<i64>,
     /// True while the cells show the face boxes.
     pub show_faces: bool,
     face_boxes: HashMap<i64, Vec<crate::faceboxes::FaceBox>>,
@@ -185,6 +187,7 @@ impl Grid {
             crop_focus: HashMap::new(),
             crops: HashMap::new(),
             face_scanned: HashSet::new(),
+            stash_matched: HashSet::new(),
             show_faces: false,
             face_boxes: HashMap::new(),
             remote: Arc::new(Vec::new()),
@@ -266,12 +269,13 @@ impl Grid {
             let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
             let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
+            let stash_matched = lib.stash_matched_ids(&ids).unwrap_or_default();
             let boxes = face_kind.map(|k| crate::faceboxes::load(&lib, &ids, k)).unwrap_or_default();
             let durations = lib.video_durations(photos.iter()).unwrap_or_default();
-            (photos, edits, edits_failed, tag_state, focus, scanned, boxes, durations, t.elapsed().as_millis())
+            (photos, edits, edits_failed, tag_state, focus, scanned, stash_matched, boxes, durations, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, edits_failed, tag_state, focus, scanned, boxes, durations, ms) = work.await;
+            let (photos, edits, edits_failed, tag_state, focus, scanned, stash_matched, boxes, durations, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
@@ -317,6 +321,7 @@ impl Grid {
                 this.tag_state = tag_state;
                 this.crop_focus = focus;
                 this.face_scanned = scanned;
+                this.stash_matched = stash_matched;
                 this.face_boxes = boxes;
                 this.refilter();
                 if !keep {
@@ -789,6 +794,9 @@ impl Grid {
                         inner = inner.child(crate::video_thumbs::placeholder());
                     }
                     inner = inner.child(grid_cell::video_badges(self.durations.get(&pid).copied(), inner_side));
+                    if self.stash_matched.contains(&pid) {
+                        inner = inner.child(grid_cell::stash_badge());
+                    }
                 } else if let (true, Some(image)) = (self.show_faces, self.thumbs.get(pid).cloned()) {
                     let size = image.size(0);
                     let rect = crate::faceboxes::fit(

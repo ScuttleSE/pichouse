@@ -480,6 +480,14 @@ fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -
              WHERE c.name = ? COLLATE NOCASE)"
                 .to_string()
         }
+        RuleField::StashMatched => {
+            let exists = "id IN (SELECT photo_id FROM stash_matches)";
+            match rule.value.as_str() {
+                "Yes" => exists.to_string(),
+                "No" => format!("NOT ({exists})"),
+                _ => "0".into(),
+            }
+        }
     }
 }
 
@@ -761,6 +769,16 @@ mod tests {
         assert_eq!(
             matches(&[rule(RuleField::MediaType, RuleOp::Eq, "Video")]),
             [video, missing]
+        );
+        lib.lock().execute(
+            "INSERT INTO stash_matches(photo_id,stash_scene_id,source,matched_at) \
+             VALUES(?1,'s1','stash_local',0)",
+            [video],
+        ).unwrap();
+        assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]), [video]);
+        assert_eq!(
+            matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]),
+            [photo, missing]
         );
         let rules = [
             rule(RuleField::DurationMin, RuleOp::Gte, "90500"),

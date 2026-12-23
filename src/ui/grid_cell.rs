@@ -266,3 +266,24 @@ pub fn face_badge() -> Div {
         .text_color(rgb(0x00330d))
         .child("☺")
 }
+
+/// The badge in the top left corner of a video cell matched to Stash
+/// metadata (see the "Stash metadata backfill" milestone).
+pub fn stash_badge() -> Div {
+    div()
+        .absolute()
+        .top(px(3.0))
+        .left(px(3.0))
+        .size(px(14.0))
+        .rounded_full()
+        .bg(rgba(0x7c3aedf2))
+        .border_1()
+        .border_color(rgba(0x00000099))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.0))
+        .line_height(px(9.0))
+        .text_color(rgb(0xffffff))
+        .child("S")
+}

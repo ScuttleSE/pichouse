@@ -34,6 +34,7 @@ const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::DurationMax, "Duration at most (seconds)"),
     (RuleField::Resolution, "Video resolution is"),
     (RuleField::VideoCodec, "Video codec is"),
+    (RuleField::StashMatched, "Has Stash metadata"),
 ];
 
 /// Everything the editor needs, read in the background.
@@ -63,6 +64,7 @@ type Loc = Option<usize>;
 
 struct RulesEditor {
     media_types: Vec<String>,
+    stash_matched_options: Vec<String>,
     album_name: String,
     mode: RuleMatch,
     rows: Vec<RowState>,
@@ -101,6 +103,7 @@ impl RulesEditor {
     fn new(data: Loaded, album_name: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut me = RulesEditor {
             media_types: vec!["Photo".into(), "Video".into()],
+            stash_matched_options: vec!["Yes".into(), "No".into()],
             album_name: album_name.to_string(),
             mode: data.mode,
             rows: Vec::new(),
@@ -136,6 +139,7 @@ impl RulesEditor {
             RuleField::Person => Some(&self.persons),
             RuleField::MediaType => Some(&self.media_types),
             RuleField::Character => Some(&self.characters),
+            RuleField::StashMatched => Some(&self.stash_matched_options),
             _ => None,
         }
     }
@@ -218,7 +222,7 @@ impl RulesEditor {
             RuleField::Folder => (RuleOp::Eq, raw.parse::<i64>().ok()?.to_string()),
             RuleField::Person => (RuleOp::Has, raw.clone()),
             RuleField::Character => (RuleOp::Has, raw.clone()),
-            RuleField::MediaType | RuleField::VideoCodec => (RuleOp::Eq, raw),
+            RuleField::MediaType | RuleField::VideoCodec | RuleField::StashMatched => (RuleOp::Eq, raw),
             RuleField::Resolution => {
                 let (w,h) = raw.split_once(['x','X','×'])?;
                 let (w,h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);

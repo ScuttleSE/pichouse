@@ -2,6 +2,8 @@
 //! a `crate::stashapp_db::StashScene` with a pichouse video row and records
 //! the match in `stash_matches`. See issue #40 on that Gitea milestone.
 
+use std::collections::HashSet;
+
 use rusqlite::{params, OptionalExtension};
 
 use crate::model::Photo;
@@ -236,6 +238,29 @@ impl Library {
             v.push(row?);
         }
         Ok(v)
+    }
+
+    /// Which of `photo_ids` have a `stash_matches` row. Feeds the grid's
+    /// Stash badge.
+    pub fn stash_matched_ids(&self, photo_ids: &[i64]) -> Result<HashSet<i64>> {
+        let mut out = HashSet::new();
+        if photo_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.read_lock();
+        // Keep each query below the SQLite bound-parameter limit.
+        for chunk in photo_ids.chunks(900) {
+            let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT photo_id FROM stash_matches WHERE photo_id IN ({ph})");
+            let mut stmt = conn.prepare(&sql)?;
+            let ps: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(ps.as_slice(), |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// The cached stash-box phash for one video, or `None` if never computed.

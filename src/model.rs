@@ -412,6 +412,9 @@ pub enum RuleField {
     Person,
     /// A named character the photo contains. `value` is the character name.
     Character,
+    /// Whether the video has a Stash metadata match (see the "Stash
+    /// metadata backfill" milestone). `value` is "Yes" or "No".
+    StashMatched,
 }
 
 impl RuleField {
@@ -430,6 +433,7 @@ impl RuleField {
             RuleField::Folder => "folder",
             RuleField::Person => "person",
             RuleField::Character => "character",
+            RuleField::StashMatched => "stash_matched",
         }
     }
 
@@ -448,6 +452,7 @@ impl RuleField {
             "folder" => RuleField::Folder,
             "person" => RuleField::Person,
             "character" => RuleField::Character,
+            "stash_matched" => RuleField::StashMatched,
             _ => RuleField::Tag,
         }
     }
