@@ -428,6 +428,9 @@ Use **Settings → Thumbnails → Show Video Cache Size** to see the count and J
 Open a video from the grid or New Files. The viewer uses the default audio device.
 If the device is unavailable, the viewer plays the video without sound. Video thumbnails always use silent decoding.
 The controls show elapsed time and duration. Drag the timeline to select a time. Release it to seek.
+Move the pointer along the timeline to see the time and a preview for that second.
+The time appears first. A separate decoder reads the preview without audio. A slow network drive can delay the image.
+The viewer keeps up to 32 previews in memory for the current video. It saves no previews to disk.
 The controls hide after three seconds of playback without input. Move the pointer to show them again.
 The viewer keeps the volume and mute settings between videos until you exit Pichouse.
 

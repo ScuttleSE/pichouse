@@ -112,10 +112,23 @@ impl Controls {
                     };
                     match event {
                         SliderEvent::Change(v) => {
-                            c.preview = Some(duration.mul_f64((v.start() / RANGE) as f64))
+                            let fraction = (v.start() / RANGE).clamp(0., 1.);
+                            let time = duration.mul_f64(fraction as f64);
+                            c.preview = Some(time);
+                            video
+                                .previews
+                                .request(fraction, clamp_seek(time, Some(duration)));
                         }
                         SliderEvent::Release(v) => {
                             c.preview = None;
+                            if !video
+                                .previews
+                                .bounds
+                                .get()
+                                .contains(&window.mouse_position())
+                            {
+                                video.previews.hide();
+                            }
                             c.seek(duration.mul_f64((v.start() / RANGE) as f64));
                             video.focus.focus(window, cx);
                         }
@@ -254,6 +267,68 @@ impl Video {
         }
     }
 
+    fn timeline(&self, duration: Duration, cx: &Context<Self>) -> impl IntoElement {
+        let bounds = self.previews.bounds.clone();
+        let width = f32::from(bounds.get().size.width);
+        let popup = self.previews.pointer.map(|(fraction, time)| {
+            let w = width.min(320.);
+            let left = (width * fraction - w / 2.).clamp(0., width - w);
+            div()
+                .absolute()
+                .bottom(px(30.))
+                .left(px(left))
+                .w(px(w))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(rgb(0x18181c))
+                .text_center()
+                .when_some(self.previews.image(time), |d, image| {
+                    d.child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(w * 9. / 16.))
+                            .bg(rgb(0x000000))
+                            .child(
+                                img(image)
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                })
+                .child(clock(time))
+        });
+        div()
+            .id("video-timeline")
+            .relative()
+            .w_full()
+            .h_6()
+            .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, cx| {
+                let b = v.previews.bounds.get();
+                if b.size.width > px(0.) && b.contains(&event.position) {
+                    let fraction = ((event.position.x - b.left()) / b.size.width).clamp(0., 1.);
+                    let time = clamp_seek(duration.mul_f64(fraction as f64), Some(duration));
+                    v.previews.request(fraction, time);
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|v, inside: &bool, _, cx| {
+                if !inside && v.controls.preview.is_none() {
+                    v.previews.hide();
+                    cx.notify();
+                }
+            }))
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(Slider::new(&self.controls.timeline).horizontal())
+            .children(popup)
+    }
+
     pub(super) fn bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let c = &self.controls;
         if !c.visible() || self.failed {
@@ -305,9 +380,9 @@ impl Video {
                             v.controls.last_input = Instant::now();
                             cx.notify();
                         }))
-                        .when(
-                            p.seekable && p.duration.is_some_and(|d| !d.is_zero()),
-                            |d| d.child(Slider::new(&c.timeline).horizontal()),
+                        .when_some(
+                            p.duration.filter(|d| p.seekable && !d.is_zero()),
+                            |d, duration| d.child(self.timeline(duration, cx)),
                         )
                         .child(
                             div()

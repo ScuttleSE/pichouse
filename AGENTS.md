@@ -263,6 +263,9 @@ virtual albums when these tables are empty.
     src/ui/viewer_video.rs  One worker owns playback. Each video has a separate GPUI entity and one pending frame.
                             Close the frame channel on navigation. Release replaced images with cx.drop_image.
     src/ui/viewer_video/controls.rs  Keep only the latest pending seek. Check the seek generation before display.
+    src/ui/viewer_video/preview.rs   One worker owns a separate silent player. Keep one pending request and 32 images per video.
+                                    Close the reply channel on navigation. Release images on eviction and exit.
+    playback/src/extract.rs         Use frame_at for approximate previews. Never pass the active player to frame_at.
     src/ui/viewer_video/stats.rs     Use -v for process and playback measurements. See HANDOFF.md for the limits.
     playback/src/substitute.rs       Test backend only. Use the command in HANDOFF.md. Keep the default engine for releases.
     src/ui/viewer.rs        Keep videos outside photo preloading, edits, face overlays and slideshows.

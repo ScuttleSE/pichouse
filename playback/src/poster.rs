@@ -1,9 +1,6 @@
-use crate::{Command, Config, Frame, Playback, State};
-use anyhow::{ensure, Result};
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use crate::{Command, Config, Frame, Playback};
+use anyhow::Result;
+use std::{path::Path, time::Duration};
 
 /// Extract one silent poster on the caller's worker thread.
 pub fn poster(path: &Path, cancelled: impl Fn() -> bool) -> Result<Frame> {
@@ -28,24 +25,7 @@ fn extract(player: &mut dyn Playback, cancelled: impl Fn() -> bool) -> Result<Fr
     if !target.is_zero() {
         player.command(Command::Seek(target));
     }
-    player.command(Command::Play);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut fallback = None;
-    loop {
-        ensure!(!cancelled(), "Poster request cancelled");
-        if let Some(frame) = player.poll()?.frame {
-            if frame.pts + Duration::from_millis(50) >= target {
-                return Ok(frame);
-            }
-            fallback = Some(frame);
-        }
-        if Instant::now() >= deadline
-            || matches!(player.status().state, State::Ended | State::Failed)
-        {
-            return fallback.ok_or_else(|| anyhow::anyhow!("No video frame available"));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::extract::read_frame(player, target, true, cancelled)
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod controls;
+mod preview;
 mod stats;
 use controls::{Controls, Pending, Progress};
 pub use controls::{Fullscreen, Sound};
@@ -37,11 +38,12 @@ struct Request {
 }
 
 /// A slow file open can delay the next open. Keep only the latest request.
-pub struct Worker(Sender<Request>);
+pub struct Worker(Sender<Request>, Sender<preview::Job>);
 
 impl Worker {
     pub fn new(lib: Arc<Library>) -> Self {
         let (tx, rx) = bounded::<Request>(1);
+        let previews = preview::worker(lib.clone());
         thread::spawn(move || {
             while let Ok(request) = rx.recv_blocking() {
                 if let Err(error) = request.run(&lib) {
@@ -52,7 +54,7 @@ impl Worker {
                 }
             }
         });
-        Self(tx)
+        Self(tx, previews)
     }
 }
 
@@ -209,6 +211,7 @@ fn prepare(frame: &Frame, rotation: i32) -> Result<Image, String> {
 }
 
 pub struct Video {
+    previews: preview::Previews,
     controls: Controls,
     focus: FocusHandle,
     pub fullscreen: bool,
@@ -278,6 +281,7 @@ impl Video {
             }
         });
         Self {
+            previews: preview::Previews::new(worker.1.clone(), key, window, cx),
             controls,
             focus,
             fullscreen,
@@ -297,6 +301,7 @@ impl Video {
 
     pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Sound {
         self.frames.close();
+        self.previews.stop(window, cx);
         self.release_image(window, cx);
         self.controls.sound
     }
