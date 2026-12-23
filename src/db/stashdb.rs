@@ -113,15 +113,17 @@ impl Library {
         Ok(v)
     }
 
-    /// Whether a scene is already recorded in `stash_matches`. Lets a
-    /// re-run of the local import skip scenes it already resolved, instead
-    /// of redoing every lookup (and, for an ambiguous tie, every phash
-    /// comparison) on each run.
-    pub fn scene_already_matched(&self, stash_scene_id: &str) -> Result<bool> {
+    /// Different files can have the same Stash scene ID.
+    fn scene_already_matched(&self, scene: &StashScene) -> Result<bool> {
         let conn = self.read_lock();
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM stash_matches WHERE stash_scene_id = ?1)",
-            params![stash_scene_id],
+            "SELECT EXISTS(SELECT 1 FROM stash_matches m
+             JOIN photos p ON p.id = m.photo_id
+             JOIN video_metadata vm ON vm.photo_id = p.id
+             WHERE m.stash_scene_id = ?1 AND m.source = 'stash_local'
+             AND p.media_type = 1 AND p.missing = 0 AND p.filename = ?2 AND p.size = ?3
+             AND ABS(vm.duration_ms - ?4) <= ?5)",
+            params![scene.stash_id, scene.basename, scene.size, scene.duration_ms, DURATION_TOLERANCE_MS],
             |r| r.get::<_, bool>(0),
         )
         .map_err(Into::into)
@@ -313,7 +315,7 @@ impl Library {
         let mut stats = ImportStats::default();
         let total = scenes.len();
         for (i, scene) in scenes.iter().enumerate() {
-            if self.scene_already_matched(&scene.stash_id)? {
+            if self.scene_already_matched(scene)? {
                 stats.already_matched += 1;
                 on_progress(i + 1, total);
                 continue;
@@ -328,13 +330,19 @@ impl Library {
                 }
                 many => {
                     let resolved = scene.phash.and_then(|scene_phash| {
-                        many.iter()
-                            .filter_map(|p| {
-                                stash_phash(self, p)
-                                    .map(|h| (p, pichouse_playback::stashphash::hamming(h, scene_phash)))
-                            })
-                            .min_by_key(|(_, distance)| *distance)
-                            .filter(|(_, distance)| *distance <= HAMMING_THRESHOLD)
+                        let mut best = None;
+                        let mut lowest = HAMMING_THRESHOLD + 1;
+                        for p in many {
+                            let h = stash_phash(self, p)?;
+                            let distance = pichouse_playback::stashphash::hamming(h, scene_phash);
+                            if distance < lowest {
+                                lowest = distance;
+                                best = Some((p, distance));
+                            } else if distance == lowest {
+                                best = None;
+                            }
+                        }
+                        best
                     });
                     match resolved {
                         Some((photo, distance)) => {
@@ -427,6 +435,33 @@ mod tests {
         assert_eq!(m.source, "stash_local");
         assert_eq!(m.distance, None);
         assert_eq!(m.tags, vec!["tag-a".to_string()]);
+    }
+
+    #[test]
+    fn one_scene_can_identify_two_files() {
+        let (lib, folder) = setup();
+        let a = mk_video(&lib, folder, "a.mp4", 1000, 10_000);
+        let b = mk_video(&lib, folder, "b.mp4", 1000, 10_000);
+        let scenes = [scene("s1", "a.mp4", 1000, 10_000), scene("s1", "b.mp4", 1000, 10_000)];
+        let import = || lib.import_stash_scenes(&scenes, |_, _| None, |_, _| {}).unwrap();
+        assert_eq!(import().matched, 2);
+        assert_eq!(import().already_matched, 2);
+        lib.lock().execute("UPDATE photos SET size = size + 1 WHERE id = ?1", [a]).unwrap();
+        assert!(lib.stash_match(a).unwrap().is_none());
+        assert!(lib.stash_match(b).unwrap().is_some());
+    }
+
+    #[test]
+    fn equal_distances_do_not_confirm_a_local_match() {
+        let (lib, folder) = setup();
+        for _ in 0..2 {
+            mk_video(&lib, folder, "a.mp4", 1000, 10_000);
+        }
+        let mut s = scene("s1", "a.mp4", 1000, 10_000);
+        s.phash = Some(1);
+        let stats = lib.import_stash_scenes(&[s], |_, _| Some(1), |_, _| {}).unwrap();
+        assert_eq!(stats.skipped_ambiguous, 1);
+        assert_eq!(stats.matched, 0);
     }
 
     #[test]

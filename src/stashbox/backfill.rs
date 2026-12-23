@@ -144,6 +144,12 @@ mod tests {
     }
 
     #[test]
+    fn accepts_eight_different_bits_and_rejects_nine() {
+        assert_eq!(best_match(0, &[scraped("eight", vec![0xff])]).unwrap().1, 8);
+        assert!(best_match(0, &[scraped("nine", vec![0x1ff])]).is_none());
+    }
+
+    #[test]
     fn picks_the_closest_candidate_within_the_threshold() {
         let candidates = vec![scraped("far", vec![u64::MAX]), scraped("close", vec![0b1])];
         let (scene, distance) = best_match(0, &candidates).unwrap();

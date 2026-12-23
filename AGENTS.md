@@ -623,6 +623,14 @@ deserializes JSON responses into `serde` structs.
 4. Cancel the work with an `Arc<AtomicBool>`. Run one job at a time.
 5. `src/ui/root.rs` subscribes to the events.
 
+## Stash metadata
+
+Use `src/stashapp_db.rs` for read-only access to Stash. Keep local matches in `src/db/stashdb.rs`.
+Different files can share a scene ID. Check the filename, size and duration before you skip a file.
+Only a unique lowest distance of 8 or less can resolve multiple local candidates.
+Keep the order and count of API responses in `src/stashbox/client.rs`. Review online matches in the Tools menu.
+Use the separate test profile in README.md for desktop checks. Keep API keys and private filenames outside issue reports.
+
 ## PTR tag database
 
 Read `PTR_PLAN.md` for the protocol and the

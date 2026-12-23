@@ -101,14 +101,22 @@ impl Client {
         if !status.is_success() {
             return Err(Error::Status(status.as_u16(), text.chars().take(300).collect()));
         }
-        let parsed: GraphQlResponse = serde_json::from_str(&text)?;
-        if let Some(errors) = parsed.errors {
+        Self::parse_response(&text, hashes.len())
+    }
+
+    fn parse_response(text: &str, expected: usize) -> Result<Vec<Vec<ScrapedScene>>> {
+        let parsed: GraphQlResponse = serde_json::from_str(text)?;
+        if let Some(errors) = parsed.errors.filter(|errors| !errors.is_empty()) {
             let msg = errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ");
             return Err(Error::GraphQl(msg));
         }
         let data = parsed
             .data
             .ok_or_else(|| Error::GraphQl("no data in a successful response".into()))?;
+        let actual = data.find_scenes_by_scene_fingerprints.len();
+        if actual != expected {
+            return Err(Error::GraphQl(format!("Received {actual} results for {expected} videos.")));
+        }
         Ok(data
             .find_scenes_by_scene_fingerprints
             .into_iter()
@@ -225,13 +233,11 @@ mod tests {
                 ]
             }
         }"#;
-        let parsed: GraphQlResponse = serde_json::from_str(body).unwrap();
-        assert!(parsed.errors.is_none());
-        let data = parsed.data.unwrap();
-        assert_eq!(data.find_scenes_by_scene_fingerprints.len(), 2);
-        let scene = ScrapedScene::from(
-            data.find_scenes_by_scene_fingerprints.into_iter().next().unwrap().into_iter().next().unwrap(),
-        );
+        assert!(Client::parse_response(body, 3).is_err());
+        assert!(Client::parse_response(body, 1).is_err());
+        let results = Client::parse_response(body, 2).unwrap();
+        assert!(results[1].is_empty());
+        let scene = &results[0][0];
         assert_eq!(scene.id, "scene-1");
         assert_eq!(scene.studio.as_deref(), Some("Acme"));
         assert_eq!(scene.tags, vec!["tag-a".to_string()]);
@@ -243,8 +249,7 @@ mod tests {
     #[test]
     fn graphql_errors_are_reported_as_an_error_not_empty_data() {
         let body = r#"{"data": null, "errors": [{"message": "invalid api key"}]}"#;
-        let parsed: GraphQlResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.errors.unwrap()[0].message, "invalid api key");
+        assert!(matches!(Client::parse_response(body, 1), Err(Error::GraphQl(m)) if m == "invalid api key"));
     }
 
     #[test]

@@ -486,6 +486,23 @@ It cannot detect a replacement with the same size and modification time. Use **A
 Use **Settings → Thumbnails → Show Video Cache Size** to see the count and JPEG data size.
 **Clear Video Thumbnail Cache** preserves the photo caches and library metadata. Visible videos can generate new thumbnails immediately.
 
+## Stash metadata import
+
+1. Start `pichouse --profile stash-check` for a separate test library.
+2. Add a small folder with known Stash matches and a few identifiable videos without local matches.
+3. Wait for video metadata extraction to finish.
+4. Select **Tools → Import Stash metadata…**. Enter the path to the Stash SQLite database.
+5. Check the counts in the status bar. Compare the **Scene** tab for several videos with Stash.
+6. Repeat the import. The count of new matches should be zero if the library did not change.
+7. Select **Tools → Identify remaining via stashdb.org…**. Enter the API key in the application.
+8. Check the hashing and matching counts. Open **Tools → Review Stash Matches…**.
+9. Check the titles and distances before you accept or reject each match.
+
+The local import reads the Stash database without network access. Different files can share a scene ID.
+The online action sends perceptual hashes for all eligible unmatched videos in the profile to stashdb.org.
+The profile stores the database path and API key. The review list includes only online matches with distances from 0 to 8.
+Rejection removes the badge and makes the video eligible for another search.
+
 ## Video viewer
 
 Open a video from the grid or New Files. The viewer uses the default audio device.

@@ -408,6 +408,11 @@ fn migrate(conn: &Connection) -> Result<()> {
             DELETE FROM video_metadata WHERE photo_id = NEW.id;
             UPDATE photos SET width = 0, height = 0 WHERE id = NEW.id;
         END;
+        CREATE TRIGGER IF NOT EXISTS stash_video_changed AFTER UPDATE OF size, mod_time ON photos
+        WHEN OLD.media_type = 1 AND (NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time)
+        BEGIN
+            DELETE FROM stash_matches WHERE photo_id = NEW.id;
+        END;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
     let tx = conn.unchecked_transaction()?;
     if tx.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('media_problems.v1','1')", [])? == 1 {
