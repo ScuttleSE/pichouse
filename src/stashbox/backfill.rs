@@ -6,9 +6,7 @@ use crate::db::Library;
 use crate::model::Photo;
 use crate::stashapp_db::StashScene;
 
-use super::client::{Client, ScrapedScene};
-
-const BATCH_SIZE: usize = 50;
+use super::client::{Client, ScrapedScene, BATCH_SIZE};
 
 /// A tie-break phash match counts only within this Hamming distance, the
 /// same threshold stash-app's own duplicate detector uses

@@ -500,6 +500,7 @@ Use **Settings → Thumbnails → Show Video Cache Size** to see the count and J
 
 The local import reads the Stash database without network access. Different files can share a scene ID.
 The online action sends perceptual hashes for all eligible unmatched videos in the profile to stashdb.org.
+Each request contains up to 30 fingerprints. Each Pichouse process starts at most 50 requests per minute, at least 1.2 seconds apart.
 The profile stores the database path and API key. The review list includes only online matches with distances from 0 to 8.
 Rejection removes the badge and makes the video eligible for another search.
 

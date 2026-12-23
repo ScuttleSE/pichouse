@@ -4,7 +4,8 @@
 //! same style as `src/immich/client.rs` and `src/ptr/client.rs`. No GraphQL
 //! codegen crate.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -13,6 +14,17 @@ use serde_json::json;
 /// other stash-box site.
 const ENDPOINT: &str = "https://stashdb.org/graphql";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const BATCH_SIZE: usize = 30;
+const REQUEST_INTERVAL: Duration = Duration::from_millis(60_000 / 50);
+
+// All clients in this process share one schedule. Idle time does not permit a burst.
+static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn request_delay(last: Option<Instant>, now: Instant) -> Duration {
+    last.map_or(Duration::ZERO, |start| {
+        REQUEST_INTERVAL.saturating_sub(now.duration_since(start))
+    })
+}
 
 /// A stashdb.org client error.
 #[derive(Debug)]
@@ -77,6 +89,8 @@ impl Client {
         let http = reqwest::blocking::Client::builder()
             .user_agent(format!("pichouse/{}", crate::version::VERSION))
             .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()?;
         Ok(Self { http, api_key: api_key.to_string() })
     }
@@ -84,9 +98,21 @@ impl Client {
     /// Batched `findScenesBySceneFingerprints`: one 64-bit phash per video
     /// in, one candidate-scene list per video out, in the same order.
     pub fn find_by_fingerprints(&self, hashes: &[u64]) -> Result<Vec<Vec<ScrapedScene>>> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
+        Self::query_batches(hashes, |batch| self.find_batch(batch))
+    }
+
+    fn query_batches(
+        hashes: &[u64],
+        mut query: impl FnMut(&[u64]) -> Result<Vec<Vec<ScrapedScene>>>,
+    ) -> Result<Vec<Vec<ScrapedScene>>> {
+        let mut results = Vec::with_capacity(hashes.len());
+        for batch in hashes.chunks(BATCH_SIZE) {
+            results.extend(query(batch)?);
         }
+        Ok(results)
+    }
+
+    fn find_batch(&self, hashes: &[u64]) -> Result<Vec<Vec<ScrapedScene>>> {
         // One single-element inner list per video: this milestone only
         // ever queries by one algorithm (PHASH), one hash per video.
         let fingerprints: Vec<_> = hashes
@@ -95,9 +121,18 @@ impl Client {
             .collect();
         let body = json!({"query": QUERY, "variables": {"fingerprints": fingerprints}});
 
-        let resp = self.http.post(ENDPOINT).header("ApiKey", &self.api_key).json(&body).send()?;
+        let request = self.http.post(ENDPOINT).header("ApiKey", &self.api_key).json(&body);
+        // Keep the lock until the worker receives the complete response.
+        let mut last = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+        let delay = request_delay(*last, Instant::now());
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        *last = Some(Instant::now());
+        let resp = request.send()?;
         let status = resp.status();
         let text = resp.text()?;
+        drop(last);
         if !status.is_success() {
             return Err(Error::Status(status.as_u16(), text.chars().take(300).collect()));
         }
@@ -211,6 +246,35 @@ impl From<RawScene> for ScrapedScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_batches_keep_the_final_partial_batch() {
+        let hashes = [0u64; 61];
+        let mut sizes = Vec::new();
+        let results = Client::query_batches(&hashes, |batch| {
+            sizes.push(batch.len());
+            Ok(vec![Vec::new(); batch.len()])
+        }).unwrap();
+        assert_eq!(sizes, [30, 30, 1]);
+        assert_eq!(results.len(), hashes.len());
+        assert!(Client::query_batches(&[], |_| panic!("Unexpected request")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn request_starts_are_at_least_1200_ms_apart() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut last = None;
+        for i in 0..=50 {
+            now += request_delay(last, now);
+            assert_eq!(now.duration_since(start), Duration::from_millis(i * 1200));
+            last = Some(now);
+            now += Duration::from_millis(200);
+        }
+        let idle = now + Duration::from_secs(90);
+        assert_eq!(request_delay(last, idle), Duration::ZERO);
+        assert_eq!(request_delay(Some(idle), idle), Duration::from_millis(1200));
+    }
 
     #[test]
     fn parses_a_successful_response_with_one_candidate_per_video() {
