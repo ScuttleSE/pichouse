@@ -183,7 +183,7 @@ mod tests {
         let db = base.join("library.db");
         let lib = Library::open_at(&db).unwrap();
         lib.add_library_folder(root.to_str().unwrap()).unwrap();
-        for ext in ["Mov", "M4V", "webM", "mts", "M2TS", "avi", "wmv", "flv", "mpg", "mpeg"] {
+        for ext in ["Mov", "M4V", "webM", "mts", "M2TS", "AVI", "Wmv", "flV", "MPG", "Mpeg"] {
             fs::write(root.join(format!("clip.{ext}")), b"clip").unwrap();
         }
         fs::write(root.join("code.ts"), [b'x'; 600]).unwrap();
@@ -192,13 +192,14 @@ mod tests {
             packets[i] = 0x47;
         }
         fs::write(root.join("video.TS"), packets).unwrap();
-        lib.lock().execute("DELETE FROM settings WHERE key=?1", [crate::prefs::KEY_VIDEO_FORMATS_V2]).unwrap();
+        lib.lock().execute("DELETE FROM settings WHERE key=?1", [crate::prefs::KEY_VIDEO_FORMATS_V3]).unwrap();
+        lib.set_setting("migrate.video_formats_v2", "1").unwrap();
         lib.lock().execute("INSERT INTO scan_dirs VALUES(?1,123)", [root.to_str().unwrap()]).unwrap();
         drop(lib);
         let lib = Library::open_at(&db).unwrap();
         assert!(lib.scan_dirs().unwrap().is_empty());
         let added = reconcile_all(&lib, &Arc::new(AtomicBool::new(false))).added;
-        assert_eq!(added.len(), 6);
+        assert_eq!(added.len(), 11);
         for id in added {
             assert!(lib.photo_by_id(id).unwrap().unwrap().is_video);
         }
@@ -227,16 +228,19 @@ mod tests {
         let scanner = crate::scan::Scanner::new(&lib);
         let cancel = Arc::new(AtomicBool::new(false));
         let count = scanner.scan_folder(&dir, &cancel, &Default::default(), |_, _| {}, |_, _| {}).unwrap();
-        assert_eq!(count, 6);
-        assert_eq!(lib.probe_videos().unwrap(), 6);
+        let clips = ["clip.mov", "clip.m4v", "clip.webm", "clip.mts", "clip.m2ts", "clip.ts",
+            "clip.avi", "mjpeg.avi", "clip.wmv", "clip.mpg", "clip.mpeg", "clip.flv", "avc.flv", "silent.avi"];
+        assert_eq!(count, clips.len());
+        assert_eq!(lib.probe_videos().unwrap(), clips.len());
         assert_eq!(lib.probe_videos().unwrap(), 0);
-        for ext in ["mov", "m4v", "webm", "mts", "m2ts", "ts"] {
-            eprintln!("Check {ext}");
-            let path = dir.join(format!("clip.{ext}"));
+        for name in clips {
+            eprintln!("Check {name}");
+            let path = dir.join(name);
+            let ext = path.extension().unwrap().to_str().unwrap();
             let m = player::probe(&path).unwrap();
             assert_eq!((m.width, m.height), (Some(320), Some(192)));
             assert!(m.duration_ms.unwrap() >= 3900);
-            assert!(m.audio_codec.is_some());
+            assert_eq!(m.audio_codec.is_some(), name != "silent.avi");
             if ext == "mov" {
                 assert_eq!(m.rotation_cw, Some(270));
             }
@@ -249,6 +253,17 @@ mod tests {
             let frame = player::frame_at(preview.as_mut(), Duration::from_secs(2), || false).unwrap();
             let selected = player::selected_frame(&path, frame.pts, None, || false).unwrap();
             assert_eq!(selected.size(), frame.size());
+            if player::legacy_extension(ext) {
+                assert!(preview.status().decoder.unwrap().starts_with("ffmpeg-"));
+                assert!(!preview.status().audio_active);
+                assert_eq!(selected.pts, frame.pts);
+                assert!(selected.bgra == frame.bgra, "Different pixels for {name}");
+                let small = player::selected_frame(&path, frame.pts, Some((160, 96)), || false).unwrap();
+                assert_eq!(small.size(), (160, 96));
+                assert!(player::frame_at(preview.as_mut(), Duration::ZERO, || true).is_err());
+                let earlier = player::frame_at(preview.as_mut(), Duration::from_secs(1), || false).unwrap();
+                assert!(earlier.pts < frame.pts);
+            }
         }
     }
 

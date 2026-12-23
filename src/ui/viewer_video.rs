@@ -548,11 +548,8 @@ mod tests {
         use std::{fs, time::Instant};
         let dir = std::env::temp_dir().join(format!("pichouse-resume-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::copy(
-            std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap(),
-            dir.join("resume.mp4"),
-        )
-        .unwrap();
+        let source = std::path::PathBuf::from(std::env::var_os("PICHOUSE_VIEWER_CLIP").unwrap());
+        fs::copy(&source, dir.join("resume").with_extension(source.extension().unwrap())).unwrap();
         let lib = Arc::new(Library::open_at(dir.join("library.db")).unwrap());
         let id = pichouse::reconcile::reconcile_one_dir(&lib, &dir).added[0];
         let video = lib.photo_by_id(id).unwrap().unwrap();

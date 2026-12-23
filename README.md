@@ -406,6 +406,7 @@ driver and a Wayland or X11 session.
 ## Local video discovery
 
 Pichouse indexes MP4, MKV, MOV, M4V, WebM, MTS, M2TS and TS files by default.
+It also indexes AVI, WMV (ASF), MPG and MPEG program streams, and FLV files.
 After the update, Pichouse checks unchanged folders once per profile if discovery is active.
 To disable discovery, clear **Settings → Library Folders → Discover videos**.
 Pichouse keeps the videos that it already indexed. When you enable discovery again, Pichouse checks existing folders for videos.
@@ -413,6 +414,12 @@ Pichouse keeps the videos that it already indexed. When you enable discovery aga
 Playback depends on the codecs in each file. For MTS, M2TS and TS, Alhazen reads H.264 and HEVC video.
 It cannot play MPEG-2 video in these containers. Pichouse checks TS packet boundaries to exclude TypeScript files.
 Use MP4 containers for M4V files. The player cannot read raw video streams.
+
+For AVI, WMV, MPG, MPEG and FLV, Pichouse loads the system FFmpeg libraries when you open a video or request a thumbnail.
+The rolling build requires the FFmpeg 7 library versions from Debian 13. Install the `ffmpeg` package for these libraries and `ffprobe`.
+Pichouse reads the original file directly. It uses VA-API when available and supports software decoding.
+Alhazen controls playback and audio synchronization. A missing index can slow seeks on a NAS.
+For builds, install `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev` and `libswresample-dev`.
 
 Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New Files.
 The filter keeps the current album and search text. Search accepts file names and tags. Use `tag:name` for an exact tag.

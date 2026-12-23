@@ -8,6 +8,12 @@ mod metadata;
 pub use metadata::{probe, VideoMetadata};
 use std::{sync::Arc, time::Duration};
 
+pub fn legacy_extension(ext: &str) -> bool {
+    ["avi", "wmv", "mpg", "mpeg", "flv"]
+        .iter()
+        .any(|s| ext.eq_ignore_ascii_case(s))
+}
+
 #[cfg(feature = "alhazen")]
 mod alhazen;
 #[cfg(feature = "alhazen")]

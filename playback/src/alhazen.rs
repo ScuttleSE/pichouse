@@ -1,4 +1,5 @@
 mod hevc;
+mod legacy;
 
 use crate::{Command, Config, Frame, Playback, State, Status, Update};
 use alhazen_core::{
@@ -34,6 +35,17 @@ fn config(options: Config) -> PlayerConfig {
 }
 
 pub fn open(path: PathBuf, options: Config) -> Result<Box<dyn Playback>> {
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(crate::legacy_extension)
+    {
+        ensure!(
+            !options.disable_external_decoders,
+            "This container requires FFmpeg libraries"
+        );
+        return legacy::open(&path, options);
+    }
     open_config(path, config(options))
 }
 
@@ -48,6 +60,7 @@ fn open_config(path: PathBuf, mut cfg: PlayerConfig) -> Result<Box<dyn Playback>
     })?;
     ensure!(player.has_video(), "No video track");
     Ok(Box::new(Alhazen {
+        legacy: None,
         player,
         warning: adapter.failure(),
         last: None,
@@ -55,9 +68,18 @@ fn open_config(path: PathBuf, mut cfg: PlayerConfig) -> Result<Box<dyn Playback>
 }
 
 struct Alhazen {
+    legacy: Option<Arc<legacy::Control>>,
     player: Player,
     warning: Option<String>,
     last: Option<(Duration, u32, u32)>,
+}
+
+impl Drop for Alhazen {
+    fn drop(&mut self) {
+        if let Some(control) = &self.legacy {
+            control.cancel();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -94,8 +116,16 @@ impl Playback for Alhazen {
             volume: self.player.volume(),
             muted: self.player.is_muted(),
             speed: self.player.speed(),
-            decoder: stats.video_backend,
-            conversion: stats.conversion,
+            decoder: self
+                .legacy
+                .as_ref()
+                .map(|c| c.decoder())
+                .or(stats.video_backend),
+            conversion: if self.legacy.is_some() {
+                "swscale"
+            } else {
+                stats.conversion
+            },
             transfer: format!("{:?}", stats.hdr),
             dropped: stats.frames_dropped,
         }

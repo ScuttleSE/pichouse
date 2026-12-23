@@ -111,7 +111,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     if tx.execute(
         "INSERT OR IGNORE INTO settings(key,value) VALUES(?1,'1')",
-        [crate::prefs::KEY_VIDEO_FORMATS_V2],
+        [crate::prefs::KEY_VIDEO_FORMATS_V3],
     )? == 1 && tx.query_row(
         "SELECT COALESCE((SELECT value FROM settings WHERE key=?1),'1')='1'",
         [crate::prefs::KEY_DISCOVER_VIDEOS],

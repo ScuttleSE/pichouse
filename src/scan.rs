@@ -26,6 +26,7 @@ pub fn is_video(name: &str) -> bool {
     Path::new(name).extension().and_then(|s| s.to_str()).is_some_and(|ext| {
         ["mp4", "mkv", "mov", "m4v", "webm", "mts", "m2ts", "ts"]
             .iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
+            || pichouse_playback::legacy_extension(ext)
     })
 }
 
