@@ -512,15 +512,28 @@ The status bar shows progress. Select **Cancel fingerprints** to stop after the 
 The next run keeps completed results. The grid refreshes when the job ends.
 
 The virtual album rule **Has Stash fingerprint** applies only to videos.
-To find videos ready for identification, require both **Has Stash fingerprint → Yes** and **Has Stash metadata → No**.
+To find unmatched videos with fingerprints, require both **Has Stash fingerprint → Yes** and **Has Stash metadata → No**.
 
 ### Online identification
 
 Right-click a folder, album or virtual album. Select **Identify via StashDB…** to check only the sidebar selection.
 Pichouse generates missing fingerprints for unmatched videos in that selection. It skips existing matches, including matches that await review.
 For the full profile, select **Tools → Identify remaining videos in entire library via StashDB…**.
-Pichouse saves matches. If StashDB returns no match, Pichouse can send the same fingerprint again on the next run.
 Select **Cancel identification** in the status bar to stop hashing or online identification. An active HTTP request can finish first.
+
+**Pic Info** shows the latest StashDB result and lookup time in UTC. The virtual album rule **StashDB identification status** has five choices:
+
+- **No lookup recorded** includes local imports without an online lookup. Earlier versions did not save unsuccessful attempts.
+- **Matched** includes online matches that await review and accepted matches.
+- **No match** means that no candidate met the distance limit.
+- **Rejected** means that you rejected the candidate. The date is the original lookup time.
+- **API error** means that the request failed. The next identification can retry immediately.
+
+Normal identification skips **No match** and **Rejected** for 30 days after the lookup.
+Right-click a folder or album. Select **Retry StashDB lookups…** to bypass the wait for that selection.
+The retry command checks only previous misses, rejections and API errors. It skips videos with existing metadata.
+The Tools menu also has a retry command for the entire profile.
+Pichouse clears the result when the file size or modification time changes. Local hashing alone does not record an online lookup.
 
 ### Import and verification
 
@@ -538,7 +551,7 @@ The local import reads the Stash database without network access. Different file
 The online action sends perceptual hashes for eligible unmatched videos to stashdb.org.
 Each request contains up to 30 fingerprints. Each Pichouse process starts at most 50 requests per minute, at least 1.2 seconds apart.
 The profile stores the database path and API key. The review list includes only online matches with distances from 0 to 8.
-Rejection removes the badge and makes the video eligible for another search.
+Rejection removes the purple badge and keeps the fingerprint.
 
 ## Video viewer
 

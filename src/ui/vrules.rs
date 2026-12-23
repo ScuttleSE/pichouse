@@ -36,6 +36,7 @@ const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::VideoCodec, "Video codec is"),
     (RuleField::StashMatched, "Has Stash metadata"),
     (RuleField::StashFingerprint, "Has Stash fingerprint"),
+    (RuleField::StashLookup, "StashDB identification status"),
 ];
 
 /// Everything the editor needs, read in the background.
@@ -66,6 +67,7 @@ type Loc = Option<usize>;
 struct RulesEditor {
     media_types: Vec<String>,
     stash_matched_options: Vec<String>,
+    stash_lookup_options: Vec<String>,
     album_name: String,
     mode: RuleMatch,
     rows: Vec<RowState>,
@@ -105,6 +107,8 @@ impl RulesEditor {
         let mut me = RulesEditor {
             media_types: vec!["Photo".into(), "Video".into()],
             stash_matched_options: vec!["Yes".into(), "No".into()],
+            stash_lookup_options: ["No lookup recorded", "Matched", "No match", "Rejected", "API error"]
+                .into_iter().map(String::from).collect(),
             album_name: album_name.to_string(),
             mode: data.mode,
             rows: Vec::new(),
@@ -141,6 +145,7 @@ impl RulesEditor {
             RuleField::MediaType => Some(&self.media_types),
             RuleField::Character => Some(&self.characters),
             RuleField::StashMatched | RuleField::StashFingerprint => Some(&self.stash_matched_options),
+            RuleField::StashLookup => Some(&self.stash_lookup_options),
             _ => None,
         }
     }
@@ -224,7 +229,7 @@ impl RulesEditor {
             RuleField::Person => (RuleOp::Has, raw.clone()),
             RuleField::Character => (RuleOp::Has, raw.clone()),
             RuleField::MediaType | RuleField::VideoCodec | RuleField::StashMatched
-            | RuleField::StashFingerprint => (RuleOp::Eq, raw),
+            | RuleField::StashFingerprint | RuleField::StashLookup => (RuleOp::Eq, raw),
             RuleField::Resolution => {
                 let (w,h) = raw.split_once(['x','X','×'])?;
                 let (w,h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);

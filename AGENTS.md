@@ -638,6 +638,9 @@ Queue unmatched videos before matched videos across all selected scopes. Import 
 The metadata command calls `read_file_fingerprints` and `Library::import_stash_fingerprints` before the scene import. Preserve existing hashes and skip ambiguous files.
 Keep `video_metadata.stash_phash` independent of `stash_matches`. Zero means no cached fingerprint. Negative values are valid.
 Use `Library::stash_badges` for both grid badges. Refresh the grid and Pic Info when the job stops.
+Keep the latest online result and UTC time in `stash_lookups`. Only online matches supply dates during migration.
+Normal identification skips misses and rejections for 30 days. API errors permit immediate retries. Manual retries exclude existing matches.
+Do not record a local fingerprint or a cancelled request as a failed lookup. Discard results for changed videos.
 
 ## PTR tag database
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::*;
-use pichouse::db::{FingerprintScope, Library};
+use pichouse::db::{FingerprintScope, Library, LookupMode};
 use pichouse::prefs;
 use pichouse::stashapp_db;
 use pichouse::stashbox::backfill::{self, BackfillPhase};
@@ -176,7 +176,9 @@ impl StashJobs {
     }
 
     /// Keep the original selection while the user enters the API key.
-    pub fn backfill_remaining(&mut self, scopes: Vec<FingerprintScope>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn backfill_remaining(&mut self, scopes: Vec<FingerprintScope>, mode: LookupMode, window: &mut Window, cx: &mut Context<Self>) {
+        let retry = mode == LookupMode::Retry;
+        let action = if retry { "Retry" } else { "Identify" };
         let key = self.shared.lib.get_setting(prefs::KEY_STASHDB_API_KEY, "").unwrap_or_default();
         if !key.trim().is_empty() {
             let me = cx.entity().downgrade();
@@ -185,10 +187,14 @@ impl StashJobs {
             } else {
                 "the sidebar selection"
             };
-            crate::sidebar_dialogs::confirm_dialog(window, cx, "Identify videos via StashDB?",
-                format!("Pichouse will generate missing fingerprints for unmatched videos in {target} and send their fingerprints to stashdb.org."),
-                "Identify", Rc::new(move |_, cx| {
-                    let _ = me.update(cx, |this, cx| this.run_backfill(key.clone(), scopes.clone(), cx));
+            let text = if retry {
+                format!("Send fingerprints to stashdb.org for previous misses, rejections and API errors in {target}? This bypasses the 30-day wait.")
+            } else {
+                format!("Pichouse will send fingerprints for eligible videos in {target} to stashdb.org. It skips misses and rejections for 30 days.")
+            };
+            crate::sidebar_dialogs::confirm_dialog(window, cx, "StashDB identification", text,
+                action, Rc::new(move |_, cx| {
+                    let _ = me.update(cx, |this, cx| this.run_backfill(key.clone(), scopes.clone(), mode, cx));
                 }));
             return;
         }
@@ -202,7 +208,7 @@ impl StashJobs {
             } else {
                 "StashDB API key for the sidebar selection"
             },
-            "Identify",
+            action,
             String::new(),
             Rc::new(move |text, cx| {
                 let key = text.trim().to_string();
@@ -210,12 +216,12 @@ impl StashJobs {
                     return;
                 }
                 let _ = shared.lib.set_setting(prefs::KEY_STASHDB_API_KEY, &key);
-                let _ = me.update(cx, |this, cx| this.run_backfill(key, scopes.clone(), cx));
+                let _ = me.update(cx, |this, cx| this.run_backfill(key, scopes.clone(), mode, cx));
             }),
         );
     }
 
-    fn run_backfill(&mut self, api_key: String, scopes: Vec<FingerprintScope>, cx: &mut Context<Self>) {
+    fn run_backfill(&mut self, api_key: String, scopes: Vec<FingerprintScope>, mode: LookupMode, cx: &mut Context<Self>) {
         if !self.begin(cx) {
             return;
         }
@@ -228,7 +234,7 @@ impl StashJobs {
             let r = (|| -> Result<String, String> {
                 let client = Client::new(&api_key).map_err(|e| e.to_string())?;
                 let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
-                let stats = backfill::run(&lib, &client, &scopes, &cancelled, |phase, done, total| {
+                let stats = backfill::run(&lib, &client, &scopes, mode, &cancelled, |phase, done, total| {
                     let label = match phase {
                         BackfillPhase::Hashing => "Hashing",
                         BackfillPhase::Matching => "Matching",

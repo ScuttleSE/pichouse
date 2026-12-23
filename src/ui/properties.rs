@@ -56,6 +56,7 @@ pub struct Properties {
     tags: Vec<GroupTag>,
     stash_match: Option<StashMatch>,
     stash_fingerprint: Option<u64>,
+    stash_lookup: Option<(String, i64)>,
     tab: Tab,
     input: Entity<TagEntry>,
     pub editor: Entity<crate::editor::EditPanel>,
@@ -82,6 +83,7 @@ impl Properties {
             tags: Vec::new(),
             stash_match: None,
             stash_fingerprint: None,
+            stash_lookup: None,
             tab: Tab::Info,
             input,
             _subs: vec![sub],
@@ -100,6 +102,10 @@ impl Properties {
     }
 
     fn reload_stash_match(&mut self) {
+        self.stash_lookup = match self.photos.as_slice() {
+            [p] if p.is_video && p.id > 0 => self.shared.lib.stash_lookup(p.id).ok().flatten(),
+            _ => None,
+        };
         self.stash_fingerprint = match self.photos.as_slice() {
             [p] if p.is_video && p.id > 0 => self.shared.lib.cached_stash_phash(p.id).ok().flatten(),
             _ => None,
@@ -236,6 +242,13 @@ impl Properties {
                     .when(p.is_video && p.id > 0, |d| d.child(field("Stash fingerprint",
                         self.stash_fingerprint.map(|h| format!("{h:x}")).unwrap_or_else(|| "None".into())
                     )))
+                    .when(p.is_video && p.id > 0, |d| {
+                        let value = match &self.stash_lookup {
+                            Some((status, at)) => format!("{status}\n{} UTC", format_unix(*at)),
+                            None => "No lookup recorded".into(),
+                        };
+                        d.child(field("Last StashDB lookup", value))
+                    })
                     .when(!self.problems.is_empty(), |d| d.child(field("Problems", self.problems.join("\n"))))
                     .child(field("Location", dir))
                     .child(field("Dimensions", dims))

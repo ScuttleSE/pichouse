@@ -416,6 +416,7 @@ pub enum RuleField {
     /// metadata backfill" milestone). `value` is "Yes" or "No".
     StashMatched,
     StashFingerprint,
+    StashLookup,
 }
 
 impl RuleField {
@@ -436,6 +437,7 @@ impl RuleField {
             RuleField::Character => "character",
             RuleField::StashMatched => "stash_matched",
             RuleField::StashFingerprint => "stash_fingerprint",
+            RuleField::StashLookup => "stash_lookup",
         }
     }
 
@@ -456,6 +458,7 @@ impl RuleField {
             "character" => RuleField::Character,
             "stash_matched" => RuleField::StashMatched,
             "stash_fingerprint" => RuleField::StashFingerprint,
+            "stash_lookup" => RuleField::StashLookup,
             _ => RuleField::Tag,
         }
     }

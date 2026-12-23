@@ -59,6 +59,18 @@ pub enum FingerprintScope {
     UnassignedDirectory(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LookupMode {
+    Normal,
+    Retry,
+}
+
+pub enum LookupResult<'a> {
+    Matched(&'a StashScene, u32),
+    NoMatch,
+    ApiError,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct FingerprintStats {
     pub total: usize,
@@ -163,13 +175,22 @@ impl Library {
         source: &str,
         distance: Option<u32>,
     ) -> Result<()> {
+        Self::write_stash_match(&self.lock(), photo_id, scene, source, distance)
+    }
+
+    fn write_stash_match(
+        conn: &rusqlite::Connection,
+        photo_id: i64,
+        scene: &StashScene,
+        source: &str,
+        distance: Option<u32>,
+    ) -> Result<()> {
         let performers = serde_json::to_string(&scene.performers).unwrap_or_else(|_| "[]".into());
         let tags = serde_json::to_string(&scene.tags).unwrap_or_else(|_| "[]".into());
         // A local match is exact (filename+size+duration, or a clean phash
         // tie-break): nothing to review. Only an API match starts out
         // unconfirmed.
         let confirmed = source != "stashdb_api";
-        let conn = self.lock();
         conn.execute(
             "INSERT OR REPLACE INTO stash_matches \
              (photo_id, stash_scene_id, title, studio, release_date, performers, tags, source, distance, matched_at, confirmed) \
@@ -241,11 +262,47 @@ impl Library {
         Ok(())
     }
 
-    /// Reject a pending `"stashdb_api"` match: delete the row entirely, so
-    /// the video is eligible to be matched again later.
+    /// Keep the original lookup time when the user rejects a candidate.
     pub fn reject_stash_match(&self, photo_id: i64) -> Result<()> {
-        self.lock().execute("DELETE FROM stash_matches WHERE photo_id = ?1", params![photo_id])?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE stash_lookups SET result = 'Rejected' WHERE photo_id = ?1
+                    AND EXISTS (SELECT 1 FROM stash_matches WHERE photo_id = ?1 AND source = 'stashdb_api' AND confirmed = 0)", [photo_id])?;
+        tx.execute("DELETE FROM stash_matches WHERE photo_id = ?1 AND source = 'stashdb_api' AND confirmed = 0", [photo_id])?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn stash_lookup(&self, photo_id: i64) -> Result<Option<(String, i64)>> {
+        Ok(self.read_lock().query_row(
+            "SELECT result, checked_at FROM stash_lookups WHERE photo_id = ?1", [photo_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
+    }
+
+    /// Ignore results for a file that changed while the request was in progress.
+    pub fn record_stash_lookup(&self, photo: &Photo, hash: u64, result: LookupResult<'_>) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM photos p JOIN video_metadata v ON v.photo_id = p.id
+             WHERE p.id = ?1 AND p.size = ?2 AND p.mod_time = ?3 AND v.stash_phash = ?4
+             AND p.media_type = 1 AND NOT EXISTS (SELECT 1 FROM stash_matches WHERE photo_id = p.id))",
+            params![photo.id, photo.size, photo.mod_time, hash as i64], |r| r.get(0),
+        )?;
+        if !current { return Ok(false); }
+        match result {
+            LookupResult::Matched(scene, distance) => {
+                Self::write_stash_match(&tx, photo.id, scene, "stashdb_api", Some(distance))?;
+            }
+            LookupResult::NoMatch | LookupResult::ApiError => {
+                let label = if matches!(result, LookupResult::NoMatch) { "No match" } else { "API error" };
+                tx.execute("INSERT OR REPLACE INTO stash_lookups(photo_id,checked_at,result) VALUES(?1,?2,?3)",
+                    params![photo.id, now(), label])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Include cached and uncached videos. Exclude local matches and pending API matches.
@@ -254,7 +311,23 @@ impl Library {
         scopes: &[FingerprintScope],
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<Photo>> {
-        let rows = self.stash_queue(scopes, "m.photo_id IS NULL", cancelled)?;
+        self.stash_lookup_queue(scopes, LookupMode::Normal, cancelled)
+    }
+
+    pub fn stash_lookup_queue(
+        &self,
+        scopes: &[FingerprintScope],
+        mode: LookupMode,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<Photo>> {
+        let condition = match mode {
+            LookupMode::Normal => "m.photo_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM stash_lookups l WHERE l.photo_id = p.id
+                AND l.result IN ('No match','Rejected') AND l.checked_at > unixepoch('now', '-30 days'))",
+            LookupMode::Retry => "m.photo_id IS NULL AND EXISTS (
+                SELECT 1 FROM stash_lookups l WHERE l.photo_id = p.id AND l.result IN ('No match','Rejected','API error'))",
+        };
+        let rows = self.stash_queue(scopes, condition, cancelled)?;
         Ok(rows.into_iter().map(|(photo, _)| photo).collect())
     }
 
@@ -582,6 +655,65 @@ mod tests {
             .upsert_folder(&Folder { path: "/lib".into(), name: "lib".into(), ..Default::default() })
             .unwrap();
         (lib, folder_id)
+    }
+
+    #[test]
+    fn lookup_history_controls_retries_and_resets_on_replacement() {
+        let (lib, folder) = setup();
+        let id = mk_video(&lib, folder, "clip.mp4", 100, 1000);
+        let photo = lib.photo_by_id(id).unwrap().unwrap();
+        lib.set_stash_phash(id, 42).unwrap();
+        let queued = |mode| !lib.stash_lookup_queue(&[FingerprintScope::Folder(folder)], mode, || false).unwrap().is_empty();
+        assert!(queued(LookupMode::Normal));
+        assert!(!queued(LookupMode::Retry));
+        assert!(lib.stash_lookup(id).unwrap().is_none());
+        assert!(lib.record_stash_lookup(&photo, 42, LookupResult::NoMatch).unwrap());
+        assert_eq!(lib.stash_lookup(id).unwrap().unwrap().0, "No match");
+        assert!(!queued(LookupMode::Normal));
+        assert!(queued(LookupMode::Retry));
+        lib.lock().execute("UPDATE stash_lookups SET checked_at = unixepoch('now', '-29 days')", []).unwrap();
+        assert!(!queued(LookupMode::Normal));
+        lib.lock().execute("UPDATE stash_lookups SET checked_at = unixepoch('now', '-30 days')", []).unwrap();
+        assert!(queued(LookupMode::Normal));
+        assert!(lib.record_stash_lookup(&photo, 42, LookupResult::ApiError).unwrap());
+        assert_eq!(lib.stash_lookup(id).unwrap().unwrap().0, "API error");
+        assert!(queued(LookupMode::Normal));
+        assert!(queued(LookupMode::Retry));
+        let hit = scene("s1", "clip.mp4", 100, 1000);
+        assert!(lib.record_stash_lookup(&photo, 42, LookupResult::Matched(&hit, 2)).unwrap());
+        let (status, at) = lib.stash_lookup(id).unwrap().unwrap();
+        assert_eq!(status, "Matched");
+        assert!(!queued(LookupMode::Normal));
+        assert!(!queued(LookupMode::Retry));
+        lib.reject_stash_match(id).unwrap();
+        assert_eq!(lib.stash_lookup(id).unwrap(), Some(("Rejected".into(), at)));
+        assert!(!queued(LookupMode::Normal));
+        assert!(queued(LookupMode::Retry));
+        lib.lock().execute("UPDATE photos SET size = size + 1 WHERE id = ?", [id]).unwrap();
+        assert!(lib.stash_lookup(id).unwrap().is_none());
+        assert!(!lib.record_stash_lookup(&photo, 42, LookupResult::NoMatch).unwrap());
+        assert!(queued(LookupMode::Normal));
+        assert!(!queued(LookupMode::Retry));
+    }
+
+    #[test]
+    fn lookup_migration_uses_only_existing_online_matches() {
+        let (lib, folder) = setup();
+        let local = mk_video(&lib, folder, "local.mp4", 100, 1000);
+        let online = mk_video(&lib, folder, "online.mp4", 100, 1000);
+        lib.insert_stash_match(local, &scene("a", "local.mp4", 100, 1000), "stash_local", None).unwrap();
+        lib.insert_stash_match(online, &scene("b", "online.mp4", 100, 1000), "stashdb_api", Some(2)).unwrap();
+        let path = lib.lock().path().unwrap().to_owned();
+        lib.lock().execute_batch("DELETE FROM settings WHERE key='stash_lookups.v1';
+            DELETE FROM stash_lookups; UPDATE stash_matches SET matched_at=12345;").unwrap();
+        drop(lib);
+        let lib = Library::open_at(&path).unwrap();
+        assert_eq!(lib.stash_lookup(online).unwrap(), Some(("Matched".into(), 12345)));
+        assert!(lib.stash_lookup(local).unwrap().is_none());
+        lib.reject_stash_match(online).unwrap();
+        drop(lib);
+        let lib = Library::open_at(&path).unwrap();
+        assert_eq!(lib.stash_lookup(online).unwrap(), Some(("Rejected".into(), 12345)));
     }
 
     #[test]

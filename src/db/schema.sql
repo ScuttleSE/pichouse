@@ -104,6 +104,20 @@ CREATE TABLE IF NOT EXISTS stash_matches (
 -- (see `Library::scene_already_matched`) without a table scan.
 CREATE INDEX IF NOT EXISTS idx_stash_matches_scene_id ON stash_matches(stash_scene_id);
 
+-- Keep only the latest online result. A local import does not count as a lookup.
+CREATE TABLE IF NOT EXISTS stash_lookups (
+    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    checked_at INTEGER NOT NULL,
+    result TEXT NOT NULL CHECK(result IN ('Matched', 'No match', 'Rejected', 'API error'))
+);
+
+CREATE TRIGGER IF NOT EXISTS stash_lookup_matched AFTER INSERT ON stash_matches
+WHEN NEW.source = 'stashdb_api'
+BEGIN
+    INSERT OR REPLACE INTO stash_lookups(photo_id, checked_at, result)
+    VALUES(NEW.photo_id, NEW.matched_at, 'Matched');
+END;
+
 -- One file can have several independent errors. Level 2 requires a full stream check.
 CREATE TABLE IF NOT EXISTS media_problems (
     photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,

@@ -2,7 +2,7 @@
 //! Stash's own local database never matched. See issue #41 on the "Stash
 //! metadata backfill" Gitea milestone.
 
-use crate::db::{FingerprintScope, Library};
+use crate::db::{FingerprintScope, Library, LookupMode, LookupResult};
 use crate::model::Photo;
 use crate::stashapp_db::StashScene;
 
@@ -33,7 +33,7 @@ pub enum BackfillPhase {
 }
 
 /// Identify selected videos with no Stash match yet
-/// ([`Library::videos_without_stash_match`]) against the live stashdb.org
+/// ([`Library::stash_lookup_queue`]) against the live stashdb.org
 /// API, using the stash-box-compatible phash
 /// (`pichouse_playback::stashphash::video_phash`, cached in
 /// `video_metadata.stash_phash` as it is computed, so a re-run does not
@@ -45,10 +45,11 @@ pub fn run(
     lib: &Library,
     client: &Client,
     scopes: &[FingerprintScope],
+    mode: LookupMode,
     cancelled: &dyn Fn() -> bool,
     mut on_progress: impl FnMut(BackfillPhase, usize, usize),
 ) -> std::result::Result<BackfillStats, String> {
-    let videos = lib.videos_without_stash_match(scopes, cancelled).map_err(|e| e.to_string())?;
+    let videos = lib.stash_lookup_queue(scopes, mode, cancelled).map_err(|e| e.to_string())?;
     let total = videos.len();
     let mut stats = BackfillStats::default();
 
@@ -66,16 +67,30 @@ pub fn run(
     let mut done = 0usize;
     for chunk in hashed.chunks(BATCH_SIZE) {
         let hashes: Vec<u64> = chunk.iter().map(|(_, h)| *h).collect();
-        let results = client.find_cancellable(&hashes, cancelled).map_err(|e| e.to_string())?;
+        let results = match client.find_cancellable(&hashes, cancelled) {
+            Ok(results) => results,
+            Err(super::client::Error::Cancelled) => return Err("Identification cancelled".into()),
+            Err(e) => {
+                for (photo, hash) in chunk {
+                    lib.record_stash_lookup(photo, *hash, LookupResult::ApiError).map_err(|e| e.to_string())?;
+                }
+                return Err(e.to_string());
+            }
+        };
+        // Save the complete response. Cancellation stops the next batch.
         for ((photo, hash), candidates) in chunk.iter().zip(results) {
-            if cancelled() { return Err("Identification cancelled".into()); }
             match best_match(*hash, &candidates) {
                 Some((scene, distance)) => {
-                    lib.insert_stash_match(photo.id, &scene, "stashdb_api", Some(distance))
-                        .map_err(|e| e.to_string())?;
-                    stats.matched += 1;
+                    if lib.record_stash_lookup(photo, *hash, LookupResult::Matched(&scene, distance))
+                        .map_err(|e| e.to_string())? {
+                        stats.matched += 1;
+                    }
                 }
-                None => stats.unmatched += 1,
+                None => {
+                    if lib.record_stash_lookup(photo, *hash, LookupResult::NoMatch).map_err(|e| e.to_string())? {
+                        stats.unmatched += 1;
+                    }
+                }
             }
             done += 1;
             on_progress(BackfillPhase::Matching, done, matching_total);
@@ -97,10 +112,7 @@ fn phash_for(lib: &Library, photo: &Photo, cancelled: &dyn Fn() -> bool) -> Opti
         .copied()
         .unwrap_or(0);
     match pichouse_playback::stashphash::video_phash_cancellable(std::path::Path::new(&photo.path), duration_ms, cancelled) {
-        Ok(h) => {
-            let _ = lib.set_stash_phash(photo.id, h);
-            Some(h)
-        }
+        Ok(h) => lib.save_stash_fingerprint(photo, h).ok()?.then_some(h),
         Err(_) if cancelled() => None,
         Err(e) => {
             log::warn!("stash phash for {}: {e:#}", photo.path);

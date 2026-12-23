@@ -413,8 +413,17 @@ fn migrate(conn: &Connection) -> Result<()> {
         BEGIN
             DELETE FROM stash_matches WHERE photo_id = NEW.id;
         END;
+        CREATE TRIGGER IF NOT EXISTS stash_lookup_changed AFTER UPDATE OF size, mod_time ON photos
+        WHEN NEW.size <> OLD.size OR NEW.mod_time <> OLD.mod_time
+        BEGIN
+            DELETE FROM stash_lookups WHERE photo_id = NEW.id;
+        END;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
     let tx = conn.unchecked_transaction()?;
+    if tx.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('stash_lookups.v1','1')", [])? == 1 {
+        tx.execute("INSERT OR IGNORE INTO stash_lookups(photo_id,checked_at,result)
+            SELECT photo_id,matched_at,'Matched' FROM stash_matches WHERE source='stashdb_api'", [])?;
+    }
     if tx.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('media_problems.v1','1')", [])? == 1 {
         tx.execute("INSERT OR IGNORE INTO media_problems(photo_id,kind,level,detail)
             SELECT photo_id,?1,1,'Pichouse could not read the video metadata.' FROM video_metadata

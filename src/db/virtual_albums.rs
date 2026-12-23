@@ -480,6 +480,14 @@ fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -
              WHERE c.name = ? COLLATE NOCASE)"
                 .to_string()
         }
+        RuleField::StashLookup => {
+            if rule.value == "No lookup recorded" {
+                "(media_type = 1 AND id NOT IN (SELECT photo_id FROM stash_lookups))".into()
+            } else {
+                params.push(Box::new(rule.value.clone()));
+                "(media_type = 1 AND id IN (SELECT photo_id FROM stash_lookups WHERE result = ?))".into()
+            }
+        }
         RuleField::StashFingerprint => {
             let has = "id IN (SELECT photo_id FROM video_metadata WHERE stash_phash <> 0)";
             match rule.value.as_str() {
@@ -778,11 +786,13 @@ mod tests {
             matches(&[rule(RuleField::MediaType, RuleOp::Eq, "Video")]),
             [video, missing]
         );
+        assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "No lookup recorded")]), [video, missing]);
         lib.lock().execute(
             "INSERT INTO stash_matches(photo_id,stash_scene_id,source,matched_at) \
-             VALUES(?1,'s1','stash_local',0)",
+             VALUES(?1,'s1','stashdb_api',0)",
             [video],
         ).unwrap();
+        assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "Matched")]), [video]);
         assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]), [video]);
         assert_eq!(
             matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]),
@@ -797,6 +807,8 @@ mod tests {
         assert_eq!(badges.matched, std::collections::HashSet::from([video]));
         assert_eq!(badges.fingerprinted, badges.matched);
         lib.reject_stash_match(video).unwrap();
+        assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "Rejected")]), [video]);
+        assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "No lookup recorded")]), [missing]);
         let badges = lib.stash_badges(&ids).unwrap();
         assert!(badges.matched.is_empty());
         assert!(badges.fingerprinted.contains(&video));
