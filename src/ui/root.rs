@@ -240,6 +240,9 @@ impl Root {
                 SidebarEvent::GenerateFingerprints(scopes) => {
                     this.stash.update(cx, |s, cx| s.generate_fingerprints(scopes.clone(), cx));
                 }
+                SidebarEvent::IdentifyVideos(scopes) => {
+                    this.stash.update(cx, |s, cx| s.backfill_remaining(scopes.clone(), window, cx));
+                }
                 SidebarEvent::Select(src, name) => {
                     this.show_dedup = false;
                     this.title = name.clone();
@@ -917,8 +920,8 @@ impl Root {
                         let _ = stash.update(cx, |s, cx| s.generate_fingerprints(vec![pichouse::db::FingerprintScope::Library], cx));
                     }));
             }))
-            .item(item("Identify remaining via stashdb.org…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(window, cx));
+            .item(item("Identify remaining videos in entire library via StashDB…", |r, window, cx| {
+                r.stash.update(cx, |s, cx| s.backfill_remaining(vec![pichouse::db::FingerprintScope::Library], window, cx));
             }))
             .item(item("Review Stash Matches…", |r, window, cx| r.open_stash_review(window, cx)))
             .submenu("Check Media Files", window, cx, move |sub, _, _| {

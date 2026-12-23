@@ -175,12 +175,21 @@ impl StashJobs {
         });
     }
 
-    /// "Identify remaining via stashdb.org": run Phase 4's live-API
-    /// backfill. Prompts for the stashdb.org API key on first use.
-    pub fn backfill_remaining(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Keep the original selection while the user enters the API key.
+    pub fn backfill_remaining(&mut self, scopes: Vec<FingerprintScope>, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.shared.lib.get_setting(prefs::KEY_STASHDB_API_KEY, "").unwrap_or_default();
         if !key.trim().is_empty() {
-            self.run_backfill(key, cx);
+            let me = cx.entity().downgrade();
+            let target = if matches!(scopes.as_slice(), [FingerprintScope::Library]) {
+                "the entire library"
+            } else {
+                "the sidebar selection"
+            };
+            crate::sidebar_dialogs::confirm_dialog(window, cx, "Identify videos via StashDB?",
+                format!("Pichouse will generate missing fingerprints for unmatched videos in {target} and send their fingerprints to stashdb.org."),
+                "Identify", Rc::new(move |_, cx| {
+                    let _ = me.update(cx, |this, cx| this.run_backfill(key.clone(), scopes.clone(), cx));
+                }));
             return;
         }
         let shared = self.shared.clone();
@@ -188,7 +197,11 @@ impl StashJobs {
         crate::sidebar_dialogs::input_dialog(
             window,
             cx,
-            "stashdb.org API Key",
+            if matches!(scopes.as_slice(), [FingerprintScope::Library]) {
+                "StashDB API key for the entire library"
+            } else {
+                "StashDB API key for the sidebar selection"
+            },
             "Identify",
             String::new(),
             Rc::new(move |text, cx| {
@@ -197,25 +210,25 @@ impl StashJobs {
                     return;
                 }
                 let _ = shared.lib.set_setting(prefs::KEY_STASHDB_API_KEY, &key);
-                let _ = me.update(cx, |this, cx| this.run_backfill(key, cx));
+                let _ = me.update(cx, |this, cx| this.run_backfill(key, scopes.clone(), cx));
             }),
         );
     }
 
-    fn run_backfill(&mut self, api_key: String, cx: &mut Context<Self>) {
+    fn run_backfill(&mut self, api_key: String, scopes: Vec<FingerprintScope>, cx: &mut Context<Self>) {
         if !self.begin(cx) {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.fingerprint_cancel = Some((cancel.clone(), "Cancel identification"));
-        cx.emit(StashEvent::Status("Finding unmatched videos in the library…".into()));
+        cx.emit(StashEvent::Status("Finding unmatched videos…".into()));
         let lib = self.shared.lib.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = (|| -> Result<String, String> {
                 let client = Client::new(&api_key).map_err(|e| e.to_string())?;
                 let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
-                let stats = backfill::run(&lib, &client, &cancelled, |phase, done, total| {
+                let stats = backfill::run(&lib, &client, &scopes, &cancelled, |phase, done, total| {
                     let label = match phase {
                         BackfillPhase::Hashing => "Hashing",
                         BackfillPhase::Matching => "Matching",

@@ -224,6 +224,7 @@ struct TreeData {
 pub enum SidebarEvent {
     Status(String),
     GenerateFingerprints(Vec<FingerprintScope>),
+    IdentifyVideos(Vec<FingerprintScope>),
     Select(Source, String),
     /// Show the photos under a directory. The root loads them with
     /// `Library::photos_under_dir(path, unassigned_only)`.
@@ -1327,6 +1328,20 @@ impl Sidebar {
 
     // --- rendering ---
 
+    fn stash_menu(
+        sb: &WeakEntity<Sidebar>,
+        menu: PopupMenu,
+        scopes: Vec<FingerprintScope>,
+    ) -> PopupMenu {
+        let local = scopes.clone();
+        menu.item(mi(sb, "Generate Stash fingerprints", move |_, _, cx| {
+            cx.emit(SidebarEvent::GenerateFingerprints(local.clone()));
+        }))
+        .item(mi(sb, "Identify via StashDB…", move |_, _, cx| {
+            cx.emit(SidebarEvent::IdentifyVideos(scopes.clone()));
+        }))
+    }
+
     fn row_menu(
         sb: WeakEntity<Sidebar>,
         key: Key,
@@ -1341,9 +1356,7 @@ impl Sidebar {
         }
         let mut menu = menu;
         if let Some(scope) = key.fingerprint_scope() {
-            menu = menu.item(mi(&sb, "Generate Stash fingerprints", move |_, _, cx| {
-                cx.emit(SidebarEvent::GenerateFingerprints(vec![scope.clone()]));
-            }));
+            menu = Self::stash_menu(&sb, menu, vec![scope]);
         }
         match key.clone() {
             Key::Header("Albums") | Key::Header("New folders") => {

@@ -632,7 +632,8 @@ Keep the order and count of API responses in `src/stashbox/client.rs`. Review on
 Use the separate test profile in README.md for desktop checks. Keep API keys and private filenames outside issue reports.
 Use `StashJobs::generate_fingerprints` for local generation. Check cancellation before each FFmpeg operation.
 Pass explicit `FingerprintScope` values from the sidebar. An empty selection must never start a library scan.
-Only the confirmed Tools command uses `FingerprintScope::Library`. Keep saved fingerprints when the user cancels a job.
+Use `Library::stash_queue` for both local generation and online identification. Keep the selection through the API key dialog.
+Only the Tools commands use `FingerprintScope::Library`. Keep saved fingerprints when the user cancels a job.
 Queue unmatched videos before matched videos across all selected scopes. Import file fingerprints independently of scene IDs.
 The metadata command calls `read_file_fingerprints` and `Library::import_stash_fingerprints` before the scene import. Preserve existing hashes and skip ambiguous files.
 Keep `video_metadata.stash_phash` independent of `stash_matches`. Zero means no cached fingerprint. Negative values are valid.

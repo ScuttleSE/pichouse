@@ -248,22 +248,14 @@ impl Library {
         Ok(())
     }
 
-    /// Library video rows with no `stash_matches` row yet. Feeds the
-    /// stashdb.org API fallback.
-    pub fn videos_without_stash_match(&self) -> Result<Vec<Photo>> {
-        let conn = self.read_lock();
-        let sql = format!(
-            "SELECT {PHOTO_COLS} FROM photos p \
-             WHERE p.media_type = 1 AND p.missing = 0 \
-             AND NOT EXISTS (SELECT 1 FROM stash_matches m WHERE m.photo_id = p.id)"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_photo)?;
-        let mut v = Vec::new();
-        for row in rows {
-            v.push(row?);
-        }
-        Ok(v)
+    /// Include cached and uncached videos. Exclude local matches and pending API matches.
+    pub fn videos_without_stash_match(
+        &self,
+        scopes: &[FingerprintScope],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<Photo>> {
+        let rows = self.stash_queue(scopes, "m.photo_id IS NULL", cancelled)?;
+        Ok(rows.into_iter().map(|(photo, _)| photo).collect())
     }
 
     pub fn stash_badges(&self, video_ids: &[i64]) -> Result<StashBadges> {
@@ -310,6 +302,15 @@ impl Library {
         scopes: &[FingerprintScope],
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<(Photo, i64)>> {
+        self.stash_queue(scopes, "v.stash_phash = 0 AND v.duration_ms > 0", cancelled)
+    }
+
+    fn stash_queue(
+        &self,
+        scopes: &[FingerprintScope],
+        condition: &'static str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<(Photo, i64)>> {
         let mut videos = Vec::new();
         let mut identified = Vec::new();
         let mut seen = HashSet::new();
@@ -336,10 +337,11 @@ impl Library {
             };
             let conn = self.read_lock();
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {PHOTO_COLS}, v.duration_ms AS fingerprint_duration,
-                 EXISTS(SELECT 1 FROM stash_matches m WHERE m.photo_id = p.id) AS identified FROM photos p
-                 JOIN video_metadata v ON v.photo_id = p.id
-                 WHERE p.media_type = 1 AND p.missing = 0 AND v.stash_phash = 0 AND v.duration_ms > 0
+                "SELECT {PHOTO_COLS}, COALESCE(v.duration_ms, 0) AS fingerprint_duration,
+                 m.photo_id IS NOT NULL AS identified FROM photos p
+                 LEFT JOIN stash_matches m ON m.photo_id = p.id
+                 LEFT JOIN video_metadata v ON v.photo_id = p.id
+                 WHERE p.media_type = 1 AND p.missing = 0 AND ({condition})
                  AND ({filter}) ORDER BY p.id"
             ))?;
             let rows = stmt.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
@@ -654,6 +656,33 @@ mod tests {
         assert_eq!(lib.cached_stash_phash(c).unwrap(), None);
         assert_eq!(lib.cached_stash_phash(d).unwrap(), None);
         assert_eq!(run(false).matched, 0);
+    }
+
+    #[test]
+    fn identification_respects_selection_and_skips_all_existing_matches() {
+        use FingerprintScope as Scope;
+        let (lib, folder) = setup();
+        let other = lib.upsert_folder(&Folder { path: "/other".into(), ..Default::default() }).unwrap();
+        let cached = mk_video(&lib, folder, "cached.mp4", 100, 1000);
+        let fresh = mk_video(&lib, folder, "fresh.mp4", 100, 1000);
+        let local = mk_video(&lib, folder, "local.mp4", 100, 1000);
+        let pending = mk_video(&lib, folder, "pending.mp4", 100, 1000);
+        let outside = mk_video(&lib, other, "other.mp4", 100, 1000);
+        lib.set_stash_phash(cached, 42).unwrap();
+        lib.insert_stash_match(local, &scene("a", "local.mp4", 100, 1000), "stash_local", None).unwrap();
+        lib.insert_stash_match(pending, &scene("b", "pending.mp4", 100, 1000), "stashdb_api", Some(2)).unwrap();
+        let album = lib.create_album("Clips", 0).unwrap();
+        lib.add_folder_to_album(folder, album).unwrap();
+        let virtual_id = lib.create_virtual_album("Selection", 0).unwrap();
+        lib.add_photos_to_virtual_album(virtual_id, &[cached, pending, outside]).unwrap();
+        let ids = |scopes: &[Scope]| lib.videos_without_stash_match(scopes, || false).unwrap()
+            .into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert!(ids(&[]).is_empty());
+        assert!(ids(&[Scope::Folder(-1)]).is_empty());
+        assert_eq!(ids(&[Scope::Folder(folder)]), [cached, fresh]);
+        assert_eq!(ids(&[Scope::Album(album), Scope::Folder(folder)]), [cached, fresh]);
+        assert_eq!(ids(&[Scope::VirtualAlbum(virtual_id)]), [cached, outside]);
+        assert_eq!(ids(&[Scope::Library]), [cached, fresh, outside]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! Stash's own local database never matched. See issue #41 on the "Stash
 //! metadata backfill" Gitea milestone.
 
-use crate::db::Library;
+use crate::db::{FingerprintScope, Library};
 use crate::model::Photo;
 use crate::stashapp_db::StashScene;
 
@@ -32,7 +32,7 @@ pub enum BackfillPhase {
     Matching,
 }
 
-/// Identify every video with no Stash match yet
+/// Identify selected videos with no Stash match yet
 /// ([`Library::videos_without_stash_match`]) against the live stashdb.org
 /// API, using the stash-box-compatible phash
 /// (`pichouse_playback::stashphash::video_phash`, cached in
@@ -44,10 +44,11 @@ pub enum BackfillPhase {
 pub fn run(
     lib: &Library,
     client: &Client,
+    scopes: &[FingerprintScope],
     cancelled: &dyn Fn() -> bool,
     mut on_progress: impl FnMut(BackfillPhase, usize, usize),
 ) -> std::result::Result<BackfillStats, String> {
-    let videos = lib.videos_without_stash_match().map_err(|e| e.to_string())?;
+    let videos = lib.videos_without_stash_match(scopes, cancelled).map_err(|e| e.to_string())?;
     let total = videos.len();
     let mut stats = BackfillStats::default();
 

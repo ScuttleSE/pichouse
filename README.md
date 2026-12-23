@@ -513,7 +513,13 @@ The next run keeps completed results. The grid refreshes when the job ends.
 
 The virtual album rule **Has Stash fingerprint** applies only to videos.
 To find videos ready for identification, require both **Has Stash fingerprint → Yes** and **Has Stash metadata → No**.
-The online action below applies to the full profile, regardless of the selected album.
+
+### Online identification
+
+Right-click a folder, album or virtual album. Select **Identify via StashDB…** to check only the sidebar selection.
+Pichouse generates missing fingerprints for unmatched videos in that selection. It skips existing matches, including matches that await review.
+For the full profile, select **Tools → Identify remaining videos in entire library via StashDB…**.
+Pichouse saves matches. If StashDB returns no match, Pichouse can send the same fingerprint again on the next run.
 Select **Cancel identification** in the status bar to stop hashing or online identification. An active HTTP request can finish first.
 
 ### Import and verification
@@ -524,12 +530,12 @@ Select **Cancel identification** in the status bar to stop hashing or online ide
 4. Select **Tools → Import Stash metadata…**. Enter the path to the Stash SQLite database.
 5. Check the counts in the status bar. Compare the **Scene** tab for several videos with Stash.
 6. Repeat the import. The count of new matches should be zero if the library did not change.
-7. Select **Tools → Identify remaining via stashdb.org…**. Enter the API key in the application.
+7. Right-click the test folder. Select **Identify via StashDB…**. Enter the API key in the application.
 8. Check the hashing and matching counts. Open **Tools → Review Stash Matches…**.
 9. Check the titles and distances before you accept or reject each match.
 
 The local import reads the Stash database without network access. Different files can share a scene ID.
-The online action sends perceptual hashes for all eligible unmatched videos in the profile to stashdb.org.
+The online action sends perceptual hashes for eligible unmatched videos to stashdb.org.
 Each request contains up to 30 fingerprints. Each Pichouse process starts at most 50 requests per minute, at least 1.2 seconds apart.
 The profile stores the database path and API key. The review list includes only online matches with distances from 0 to 8.
 Rejection removes the badge and makes the video eligible for another search.

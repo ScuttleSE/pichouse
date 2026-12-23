@@ -179,9 +179,7 @@ impl Sidebar {
         let s = entity.read(cx);
         let keys = Rc::new(s.selection.roots(&s.rows));
         if let Some(scopes) = s.selection.keys.iter().map(Key::fingerprint_scope).collect::<Option<Vec<_>>>() {
-            menu = menu.item(mi(&sb, "Generate Stash fingerprints", move |_, _, cx| {
-                cx.emit(SidebarEvent::GenerateFingerprints(scopes.clone()));
-            }));
+            menu = Self::stash_menu(&sb, menu, scopes);
         }
         let virtuals = matches!(keys.first(), Some(DragKey::VAlbum(_)));
         let only_albums = s
