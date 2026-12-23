@@ -41,6 +41,11 @@ a thumbnail grid in the center, and a properties panel on the right.
 - Browsing reflects the cached database state by default.
 - Thumbnails generated on first view and cached separately (`thumbs.db`).
 - Drag the right edge of the left sidebar to change its width. Each profile keeps its own width.
+- Use **Ctrl-click** to add or remove a folder or album. Use **Shift-click** to select a range of visible rows.
+  Use **Ctrl+Shift-click** to add a range. A single click replaces the selection. The arrows expand or collapse branches.
+  Drag a selected row to move the selection. A selected parent keeps its children. Right-click a selected row for shared actions.
+  You can select folders from **New folders** with regular albums. Select virtual albums separately.
+  **Delete Albums** removes albums and their sub-albums. It keeps all files and folders on disk.
 - **New folders** shows the parent location in the album tree, for example `Travel → Europe → Spain`.
   If no single album path applies, the header shows the location relative to the library root.
   The library hides unassigned folders with no present photos or videos after a library check. It retains missing file records and tags.

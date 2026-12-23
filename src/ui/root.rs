@@ -273,11 +273,13 @@ impl Root {
                 SidebarEvent::ScanFaces { album, folders, rescan } => {
                     this.scan_faces_in(*album, folders.clone(), *rescan, cx);
                 }
-                SidebarEvent::QuickAssign { album, style } => {
-                    let (album, style) = (*album, *style);
+                SidebarEvent::QuickAssign { albums, style } => {
+                    let (albums, style) = (albums.clone(), *style);
                     let lib = this.shared.lib.clone();
                     let work = cx.background_executor().spawn(async move {
-                        lib.photos_in_album_tree(album).unwrap_or_default().into_iter().map(|p| p.id).collect::<Vec<i64>>()
+                        let mut seen = std::collections::HashSet::new();
+                        albums.into_iter().flat_map(|id| lib.photos_in_album_tree(id).unwrap_or_default())
+                            .filter(|p| !p.is_video && seen.insert(p.id)).map(|p| p.id).collect::<Vec<i64>>()
                     });
                     cx.spawn_in(window, async move |this, cx| {
                         let ids = work.await;

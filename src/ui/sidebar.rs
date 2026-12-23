@@ -20,6 +20,8 @@ use crate::sidebar_albumtree::{file_subtree_under_album, DragKey, DraggedNode};
 use crate::sidebar_dialogs::{confirm_dialog, input_dialog};
 use crate::sidebar_nftree::{self as nftree, NfNode};
 use crate::Shared;
+mod selection;
+use selection::{mi, Selection};
 
 const ROW_H: f32 = 24.0;
 /// The settings key GTK uses for the expanded node ids.
@@ -224,7 +226,7 @@ pub enum SidebarEvent {
     /// (routed per folder). `rescan` clears the old scan state first.
     ScanFaces { album: Option<i64>, folders: Vec<i64>, rescan: bool },
     /// Quick assignment of the one-face photos in an album tree.
-    QuickAssign { album: i64, style: bool },
+    QuickAssign { albums: Vec<i64>, style: bool },
     Immich(ImmichAction),
 }
 
@@ -265,7 +267,7 @@ pub struct Sidebar {
     data: TreeData,
     expanded: HashSet<Key>,
     rows: Vec<Row>,
-    selected: Option<Key>,
+    selection: Selection,
     scroll: UniformListScrollHandle,
 }
 
@@ -280,7 +282,7 @@ impl Sidebar {
             data: TreeData::default(),
             expanded: HashSet::new(),
             rows: Vec::new(),
-            selected: None,
+            selection: Selection::default(),
             scroll: UniformListScrollHandle::new(),
         };
         s.load_expansion();
@@ -609,6 +611,7 @@ impl Sidebar {
                 }
             }
         }
+        self.selection.retain_visible(&rows);
         self.rows = rows;
     }
 
@@ -784,30 +787,26 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn click(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn click(&mut self, ix: usize, event: &ClickEvent, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix) else { return };
+        let mods = event.modifiers();
+        self.selection.select(&self.rows, ix, mods.control, mods.shift);
+        cx.notify();
+        if row.key.group().is_some() && (mods.control || mods.shift) {
+            return;
+        }
         let key = row.key.clone();
         let label = row.label.clone();
         if let Key::ImmichTimeline(sid) = key {
-            self.selected = Some(key);
             cx.emit(SidebarEvent::Immich(ImmichAction::Timeline(sid)));
-            cx.notify();
         } else if let Key::ImmichAlbum(sid, uuid) = key.clone() {
-            self.selected = Some(key);
             cx.emit(SidebarEvent::Immich(ImmichAction::Album(sid, uuid, label)));
-            cx.notify();
         } else if let Some(nav) = row.nav.clone() {
-            self.selected = Some(key);
             cx.emit(SidebarEvent::Faces(nav));
-            cx.notify();
         } else if let Some(src) = row.source.clone() {
-            self.selected = Some(key);
             cx.emit(SidebarEvent::Select(src, label));
-            cx.notify();
         } else if let Some(path) = row.dir.clone() {
-            self.selected = Some(key);
             cx.emit(SidebarEvent::ShowDir { path, unassigned_only: true, title: label });
-            cx.notify();
         } else {
             self.toggle(ix, cx);
         }
@@ -855,7 +854,7 @@ impl Sidebar {
     fn prompt_delete_album(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let sb = cx.entity().downgrade();
         let text = format!(
-            "Delete album \"{}\"? Its folders return to New folders. Sub-albums are also deleted.",
+            "Delete album \"{}\" and its sub-albums? Files on disk will remain unchanged. Folders with files return to New folders.",
             self.album_name(id)
         );
         confirm_dialog(window, cx, "Delete Album", text, "Delete", Rc::new(move |_, cx| {
@@ -1087,7 +1086,7 @@ impl Sidebar {
 
     fn prompt_delete_valbum(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let sb = cx.entity().downgrade();
-        let text = format!("Delete virtual album \"{}\"? Its sub-albums are also deleted.", self.valbum_name(id));
+        let text = format!("Delete virtual album \"{}\" and its sub-albums? Files on disk will remain unchanged.", self.valbum_name(id));
         confirm_dialog(window, cx, "Delete Album", text, "Delete", Rc::new(move |_, cx| {
             let _ = sb.update(cx, |s, cx| {
                 let _ = s.shared.lib.delete_virtual_album(id);
@@ -1102,9 +1101,7 @@ impl Sidebar {
         confirm_dialog(window, cx, "Clear New Files", text, "Clear", Rc::new(move |_, cx| {
             let _ = sb.update(cx, |s, cx| {
                 let _ = s.shared.lib.clear_new_files();
-                if s.selected == Some(Key::NewFiles) {
-                    s.selected = None;
-                }
+                s.selection.keys.remove(&Key::NewFiles);
                 s.changed(cx);
             });
         }));
@@ -1116,9 +1113,7 @@ impl Sidebar {
         confirm_dialog(window, cx, "Clear Missing Files", text, "Clear", Rc::new(move |window, cx| {
             let _ = sb.update(cx, |s, cx| {
                 let _ = s.shared.lib.delete_missing_photos();
-                if s.selected == Some(Key::Missing) {
-                    s.selected = None;
-                }
+                s.selection.keys.remove(&Key::Missing);
                 s.changed(cx);
                 s.offer_remove_empty(window, cx);
             });
@@ -1161,17 +1156,23 @@ impl Sidebar {
     }
 
     /// All albums as (id, "Parent / Child") pairs for the move menu.
-    fn album_paths(&self) -> Vec<(i64, String)> {
-        fn walk(d: &TreeData, parent: i64, prefix: &str, out: &mut Vec<(i64, String)>) {
-            for id in d.album_kids.get(&parent).into_iter().flatten() {
-                let Some(a) = d.albums.iter().find(|a| a.id == *id) else { continue };
-                let name = if prefix.is_empty() { a.name.clone() } else { format!("{prefix} / {}", a.name) };
+    fn album_paths_for(&self, virtuals: bool) -> Vec<(i64, String)> {
+        fn walk(kids: &HashMap<i64, Vec<i64>>, names: &HashMap<i64, &str>, parent: i64, prefix: &str, out: &mut Vec<(i64, String)>) {
+            for id in kids.get(&parent).into_iter().flatten() {
+                let Some(&label) = names.get(id) else { continue };
+                let name = if prefix.is_empty() { label.to_owned() } else { format!("{prefix} / {label}") };
                 out.push((*id, name.clone()));
-                walk(d, *id, &name, out);
+                walk(kids, names, *id, &name, out);
             }
         }
+        let d = &self.data;
+        let (kids, names) = if virtuals {
+            (&d.valbum_kids, d.valbums.iter().map(|a| (a.id, a.name.as_str())).collect())
+        } else {
+            (&d.album_kids, d.albums.iter().map(|a| (a.id, a.name.as_str())).collect())
+        };
         let mut out = Vec::new();
-        walk(&self.data, 0, "", &mut out);
+        walk(kids, &names, 0, "", &mut out);
         out
     }
 
@@ -1182,33 +1183,13 @@ impl Sidebar {
         self.changed(cx);
     }
 
-    fn drop_node(&mut self, target: Target, key: DragKey, cx: &mut Context<Self>) {
-        match (target, key) {
-            (Target::Album(t), DragKey::Album(s)) => {
-                if s != t {
-                    let _ = self.shared.lib.set_album_parent(s, t);
-                    self.expand(Key::Album(t));
-                    self.changed(cx);
-                }
-            }
-            (Target::AlbumsRoot, DragKey::Album(s)) => {
-                let _ = self.shared.lib.set_album_parent(s, 0);
-                self.changed(cx);
-            }
-            (Target::Album(t), k @ (DragKey::Folder(_) | DragKey::NfDir(_) | DragKey::NfParent(_))) => {
-                self.move_nodes(&[k], t, cx);
-            }
-            (Target::VAlbum(t), DragKey::VAlbum(s)) => {
-                if s != t {
-                    let _ = self.shared.lib.set_virtual_album_parent(s, t);
-                    self.expand(Key::VAlbum(t));
-                    self.changed(cx);
-                }
-            }
-            (Target::VRoot, DragKey::VAlbum(s)) => {
-                let _ = self.shared.lib.set_virtual_album_parent(s, 0);
-                self.changed(cx);
-            }
+    fn drop_nodes(&mut self, target: Target, keys: &[DragKey], cx: &mut Context<Self>) {
+        if matches!(target, Target::Album(_) | Target::AlbumsRoot | Target::VAlbum(_) | Target::VRoot) {
+            self.move_selection(keys, target, cx);
+            return;
+        }
+        let [key] = keys else { return };
+        match (target, key.clone()) {
             (Target::FaceGroup(ts, g), DragKey::Owner(s, id)) if ts == s => self.add_owner_to_group(s, id, g, cx),
             (Target::FaceGroup(ts, g), DragKey::FaceGroup(s, src)) if ts == s => self.reparent_face_group(s, src, g, cx),
             (Target::FaceRoot(ts), DragKey::FaceGroup(s, src)) if ts == s => self.reparent_face_group(s, src, 0, cx),
@@ -1293,17 +1274,11 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        type Act = dyn Fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>) + 'static;
-        fn mi(sb: &WeakEntity<Sidebar>, label: impl Into<SharedString>, f: impl Fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>) + 'static) -> PopupMenuItem {
-            let sb = sb.clone();
-            PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                if let Some(s) = sb.upgrade() {
-                    s.update(cx, |s, cx| f(s, window, cx));
-                }
-            })
-        }
-        let _: Option<&Act> = None;
         let Some(this) = sb.upgrade() else { return menu };
+        let sidebar = this.read(cx);
+        if sidebar.selection.keys.len() > 1 && sidebar.selection.keys.contains(&key) {
+            return Self::selection_menu(sb, menu, window, cx);
+        }
         let mut menu = menu;
         match key.clone() {
             Key::Header("Albums") | Key::Header("New folders") => {
@@ -1432,10 +1407,10 @@ impl Sidebar {
                         cx.emit(SidebarEvent::ScanFaces { album: Some(id), folders: Vec::new(), rescan: true })
                     }))
                     .item(mi(&sb, "Assign to Character (one-face photos)…", move |_, _, cx| {
-                        cx.emit(SidebarEvent::QuickAssign { album: id, style: true })
+                        cx.emit(SidebarEvent::QuickAssign { albums: vec![id], style: true })
                     }))
                     .item(mi(&sb, "Assign to Person (one-face photos)…", move |_, _, cx| {
-                        cx.emit(SidebarEvent::QuickAssign { album: id, style: false })
+                        cx.emit(SidebarEvent::QuickAssign { albums: vec![id], style: false })
                     }));
                 if !this.read(cx).data.immich_servers.is_empty() {
                     let name = this.read(cx).album_name(id);
@@ -1446,7 +1421,7 @@ impl Sidebar {
             }
             Key::Folder(_) | Key::NfDir(_) | Key::NfParent(_) => {
                 let drag = key.drag().unwrap();
-                let albums = this.read(cx).album_paths();
+                let albums = this.read(cx).album_paths_for(false);
                 if albums.is_empty() {
                     menu = menu.item(mi(&sb, "New Album…", |s, w, cx| s.prompt_create_album(0, w, cx)));
                 } else {
@@ -1521,10 +1496,11 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let me = cx.entity().downgrade();
+        let batch = (self.selection.keys.len() > 1).then(|| Rc::new(self.selection.roots(&self.rows)));
         range
             .map(|ix| {
                 let row = &self.rows[ix];
-                let sel = self.selected.as_ref() == Some(&row.key);
+                let sel = self.selection.keys.contains(&row.key);
                 let is_header = matches!(row.key, Key::Header(_));
                 let arrow = if !row.has_children {
                     ""
@@ -1546,7 +1522,13 @@ impl Sidebar {
                 };
                 let is_valbum = matches!(target, Some(Target::VAlbum(_)));
                 let vid = if let Some(Target::VAlbum(v)) = target { v } else { 0 };
-                let drag = row.key.drag().map(|k| DraggedNode { key: k, label: row.label.clone() });
+                let drag = row.key.drag().map(|k| {
+                    if let Some(keys) = batch.as_ref().filter(|_| sel) {
+                        DraggedNode { keys: keys.clone(), label: format!("{} selected", self.selection.keys.len()) }
+                    } else {
+                        DraggedNode { keys: Rc::new(vec![k]), label: row.label.clone() }
+                    }
+                });
                 let key = row.key.clone();
                 let me = me.clone();
                 let (scanned, unassigned) = self.face_badges(&row.key);
@@ -1567,7 +1549,7 @@ impl Sidebar {
                     .when_some(target, |d, t| {
                         d.drag_over::<DraggedNode>(|s, _, _, _| s.bg(rgb(0x3a5a8a)))
                             .on_drop(cx.listener(move |this, n: &DraggedNode, _, cx| {
-                                this.drop_node(t, n.key.clone(), cx)
+                                this.drop_nodes(t, &n.keys, cx)
                             }))
                     })
                     .when(is_valbum, |d| {
@@ -1577,7 +1559,15 @@ impl Sidebar {
                             }))
                     })
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.click(ix, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        if let Some(row) = this.rows.get(ix) {
+                            if !this.selection.keys.contains(&row.key) {
+                                this.selection.select(&this.rows, ix, false, false);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, event, _, cx| this.click(ix, event, cx)))
                     .child(
                         div()
                             .id(("arrow", ix))

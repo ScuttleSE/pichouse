@@ -23,7 +23,7 @@ pub enum DragKey {
 /// The drag payload of a sidebar row.
 #[derive(Clone)]
 pub struct DraggedNode {
-    pub key: DragKey,
+    pub keys: std::rc::Rc<Vec<DragKey>>,
     pub label: String,
 }
 

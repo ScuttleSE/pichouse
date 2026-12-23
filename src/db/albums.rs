@@ -586,6 +586,8 @@ mod tests {
         let album = lib.create_album("Trip", 0).unwrap();
         lib.add_folder_to_album(fid, album).unwrap();
         lib.delete_album(album).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"test");
+        assert!(!lib.photo_by_id(id).unwrap().unwrap().missing);
         assert_eq!(lib.sidebar_folders().unwrap()[0].1, None);
         std::fs::remove_dir_all(&folder).unwrap();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
