@@ -337,6 +337,10 @@ query files.
 
 ### Sidebar sections
 
+The GPUI root saves `sidebar.width` per profile when the user releases the divider.
+Use `Library::sidebar_folders` for the sidebar. Keep unassigned folders with no present files outside New folders.
+`src/ui/sidebar_nftree.rs` builds the album labels. Keep disk paths in node IDs and drag operations.
+
 The sidebar tree is in `src/ui/sidebar.rs`. The tree is a `TreeListModel` over
 string ids. Each id has a prefix, for example `album:<id>` or `valbum:<id>`.
 The tree persists its expansion in the DB under a settings key.

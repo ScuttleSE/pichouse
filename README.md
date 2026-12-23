@@ -40,6 +40,10 @@ a thumbnail grid in the center, and a properties panel on the right.
   shown dimmed so their tags survive a temporary unmount or move.
 - Browsing reflects the cached database state by default.
 - Thumbnails generated on first view and cached separately (`thumbs.db`).
+- Drag the right edge of the left sidebar to change its width. Each profile keeps its own width.
+- **New folders** shows the parent location in the album tree, for example `Travel → Europe → Spain`.
+  If no single album path applies, the header shows the location relative to the library root.
+  The library hides unassigned folders with no present photos or videos after a library check. It retains missing file records and tags.
 - Left sidebar tabs:
   - **Library** — a virtual organisation of scanned folders. Folders not yet
     filed appear under "New folders". Right-click to create Albums and

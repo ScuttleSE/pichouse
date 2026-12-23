@@ -82,6 +82,7 @@ pub const KEY_STYLEFACE_MIN_CLUSTER_SIZE: &str = "styleface.min_cluster_size";
 
 /// Show the "Ignored" section in the sidebar. "1" is on. Off by default.
 pub const KEY_SIDEBAR_SHOW_IGNORED: &str = "sidebar.show_ignored";
+pub const KEY_SIDEBAR_WIDTH: &str = "sidebar.width";
 
 /// The marker for the one-time reset to the stricter grouping defaults. The
 /// value "1" means the reset is done.

@@ -174,6 +174,7 @@ struct TreeData {
     folders: HashMap<i64, Folder>,
     unassigned: HashSet<i64>,
     nf_tree: Vec<NfNode>,
+    nf_labels: HashMap<String, String>,
     folder_counts: HashMap<i64, i64>,
     valbums: Vec<VirtualAlbum>,
     valbum_kids: HashMap<i64, Vec<i64>>,
@@ -326,14 +327,13 @@ impl Sidebar {
         for a in &d.albums {
             d.album_kids.entry(a.parent_id).or_default().push(a.id);
         }
-        let folder_album = lib.folder_albums().unwrap_or_default();
         let mut unassigned = Vec::new();
         let mut assigned_paths = Vec::new();
-        for f in lib.folders().unwrap_or_default() {
-            match folder_album.get(&f.id) {
+        for (f, album) in lib.sidebar_folders().unwrap_or_default() {
+            match album {
                 Some(aid) => {
                     assigned_paths.push(f.path.clone());
-                    d.album_folders.entry(*aid).or_default().push(f.clone());
+                    d.album_folders.entry(aid).or_default().push(f.clone());
                 }
                 None => {
                     unassigned.push((f.id, f.path.clone()));
@@ -347,6 +347,7 @@ impl Sidebar {
         }
         let roots: Vec<String> = lib.library_folders().unwrap_or_default().into_iter().map(|r| r.path).collect();
         d.nf_tree = nftree::build(&unassigned, &assigned_paths, &roots);
+        d.nf_labels = nftree::header_labels(&d.nf_tree, &roots, &d.albums, &d.album_folders);
         d.folder_counts = lib.folder_photo_counts().unwrap_or_default();
         d.valbums = lib.virtual_albums().unwrap_or_else(|e| {
             log::warn!("sidebar: virtual_albums failed: {e}");
@@ -693,7 +694,7 @@ impl Sidebar {
                 },
                 _ => {
                     let label = if matches!(key, Key::NfParent(_)) {
-                        n.path.clone()
+                        self.data.nf_labels.get(&n.path).cloned().unwrap_or_else(|| "Library".into())
                     } else {
                         std::path::Path::new(&n.path)
                             .file_name()

@@ -10,7 +10,7 @@
 //! - Otherwise its chain of ancestor directories that have no folder row and
 //!   are not "stopped" become synthetic `nfdir:<abs path>` container nodes.
 //!   A synthetic node has no folder row; it exists only in the view.
-//! - The chain stops at any ancestor of an assigned (filed) folder, any
+//! - The chain stops at a filed folder, any ancestor of a filed folder, any
 //!   library root, or the filesystem root. Everything below the stop point
 //!   counts as new, so a folder whose parent is already filed shows
 //!   standalone.
@@ -109,10 +109,10 @@ fn build_tree(
         .map(|(id, p)| (normalize(p), *id))
         .collect();
 
-    // Stop set: every ancestor directory of every assigned folder. A path in
-    // this set is already represented in the Library tree.
+    // The library tree already contains each filed folder and its ancestors.
     let mut stop: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in assigned_paths {
+        stop.insert(normalize(p));
         stop.extend(ancestors(p));
     }
     let root_set: std::collections::HashSet<String> =

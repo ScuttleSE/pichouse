@@ -27,8 +27,15 @@ use crate::immich::{Immich, ImmichEvent, UploadSource, UploadTarget};
 use crate::sidebar::ImmichAction;
 use crate::Shared;
 
-pub const SIDEBAR_W: f32 = 300.0;
+const DEFAULT_SIDEBAR: f32 = 300.0;
+const DIVIDER: f32 = 6.0;
 pub const PROPS_W: f32 = 300.0;
+
+fn sidebar_width(preferred: f32, available: f32) -> f32 {
+    // Reserve space for the center view. Keep the divider accessible in a narrow window.
+    let max = (available - 200.).max(160.).min(available.max(DIVIDER));
+    preferred.max(160.).min(max).round()
+}
 
 pub fn cell_for(size: i32) -> f32 {
     size as f32 + 8.0
@@ -37,6 +44,8 @@ pub fn cell_for(size: i32) -> f32 {
 pub struct Root {
     shared: Arc<Shared>,
     sidebar: Entity<Sidebar>,
+    sidebar_width: f32,
+    resize_offset: Option<f32>,
     grid: Entity<Grid>,
     viewer: Entity<Viewer>,
     search: Entity<InputState>,
@@ -446,9 +455,13 @@ impl Root {
         ];
         let active = shared.prefs().active;
         let shared_props_visible = shared.prefs().props_visible;
+        let sidebar_width = shared.lib.get_setting(pichouse::prefs::KEY_SIDEBAR_WIDTH, "")
+            .ok().and_then(|s| s.parse::<u32>().ok()).map_or(DEFAULT_SIDEBAR, |w| w as f32);
         Root {
             shared,
             sidebar,
+            sidebar_width,
+            resize_offset: None,
             grid,
             viewer,
             search,
@@ -499,6 +512,15 @@ impl Root {
             self.faces.update(cx, |v, cx| v.reload(cx));
         }
         cx.notify();
+    }
+
+    fn finish_resize(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.resize_offset.take().is_some() {
+            if let Err(e) = self.shared.lib.set_setting(pichouse::prefs::KEY_SIDEBAR_WIDTH, &self.sidebar_width.to_string()) {
+                log::warn!("Cannot save sidebar width: {e}");
+            }
+            cx.notify();
+        }
     }
 
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1059,7 +1081,9 @@ impl Render for Root {
         }
         let slideshow = self.viewer.read(cx).is_slideshow();
         let props_w = if self.props_visible { PROPS_W } else { 0.0 };
-        let grid_w = f32::from(window.viewport_size().width) - SIDEBAR_W - props_w - 20.0;
+        let available = f32::from(window.viewport_size().width) - props_w;
+        let width = sidebar_width(self.sidebar_width, available);
+        let grid_w = available - width - 20.0;
         self.grid.update(cx, |g, _| g.width = grid_w.max(100.0));
         self.newfiles.update(cx, |v, _| v.width = grid_w.max(100.0));
         self.dedup.update(cx, |v, _| v.width = grid_w.max(100.0));
@@ -1086,14 +1110,23 @@ impl Render for Root {
                     .min_h_0()
                     .child(
                         div()
-                            .w(px(SIDEBAR_W))
+                            .w(px(width - DIVIDER))
                             .flex_none()
                             .h_full()
                             .bg(rgb(0x202024))
-                            .border_r_1()
-                            .border_color(rgb(0x303036))
                             .child(self.sidebar.clone()),
                     )
+                    .child(div().id("sidebar-divider").flex_none().w(px(DIVIDER)).h_full()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .bg(rgb(if self.resize_offset.is_some() { 0x4a90e2 } else { 0x303036 }))
+                        .hover(|d| d.bg(rgb(0x4a90e2)))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.resize_offset = Some(width - f32::from(e.position.x));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_resize))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_resize)))
                     .child(div().flex_1().min_w_0().h_full().relative().map(|d| {
                         if self.viewer_open && !slideshow {
                             d.child(self.viewer.clone())
@@ -1124,7 +1157,33 @@ impl Render for Root {
             )
             .child(self.status(cx))
             .when(self.viewer_open && slideshow, |d| d.child(self.viewer.clone()))
+            .when_some(self.resize_offset, |d, offset| d.child(
+                div().absolute().inset_0().occlude().cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            this.resize_offset = None;
+                        } else {
+                            this.sidebar_width = sidebar_width(f32::from(e.position.x) + offset, available);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_resize))
+            ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::sidebar_width;
+
+    #[test]
+    fn saved_width_and_window_limits() {
+        assert_eq!(sidebar_width(300., 1200.), 300.);
+        assert_eq!(sidebar_width(32., 1200.), 160.);
+        assert_eq!(sidebar_width(620., 700.), 500.);
+        assert_eq!(sidebar_width(620., 1200.), 620.);
+        assert_eq!(sidebar_width(300., 120.), 120.);
     }
 }
 

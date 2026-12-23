@@ -22,6 +22,31 @@ const ART_FOLDERS_SQL: &str = "SELECT af.folder_id FROM album_folders af \
      JOIN album_kind ak ON ak.id = af.album_id WHERE ak.k = 2";
 
 impl Library {
+    /// Keep assigned folders. New folders need at least one present photo or video.
+    pub fn sidebar_folders(&self) -> Result<Vec<(crate::model::Folder, Option<i64>)>> {
+        let conn = self.read_lock();
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.path, f.name, f.mtime, f.year, af.album_id
+             FROM folders f LEFT JOIN album_folders af ON af.folder_id = f.id
+             WHERE af.album_id IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM photos p WHERE p.folder_id = f.id AND p.missing = 0
+             )",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                crate::model::Folder {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    name: r.get(2)?,
+                    mtime: r.get(3)?,
+                    year: r.get(4)?,
+                },
+                r.get(5)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Insert a new album. `parent_id` of 0 creates a top-level album.
     pub fn create_album(&self, name: &str, parent_id: i64) -> Result<i64> {
         let conn = self.lock();
@@ -544,6 +569,40 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         (Library::open_at(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn sidebar_hides_gone_folders_after_album_deletion() {
+        use crate::reconcile::{reconcile_all_with, reconcile_one_dir};
+        let (lib, db) = temp_lib();
+        let root = db.with_extension("files");
+        let folder = root.join("trip");
+        std::fs::create_dir_all(&folder).unwrap();
+        lib.add_library_folder(root.to_str().unwrap()).unwrap();
+        let file = folder.join("photo.jpg");
+        std::fs::write(&file, b"test").unwrap();
+        let id = reconcile_one_dir(&lib, &folder).added[0];
+        let fid = lib.photo_by_id(id).unwrap().unwrap().folder_id;
+        let album = lib.create_album("Trip", 0).unwrap();
+        lib.add_folder_to_album(fid, album).unwrap();
+        lib.delete_album(album).unwrap();
+        assert_eq!(lib.sidebar_folders().unwrap()[0].1, None);
+        std::fs::remove_dir_all(&folder).unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        reconcile_all_with(&lib, &cancel, true);
+        assert!(lib.photo_by_id(id).unwrap().unwrap().missing);
+        assert!(lib.sidebar_folders().unwrap().is_empty());
+        let album = lib.create_album("Keep", 0).unwrap();
+        lib.add_folder_to_album(fid, album).unwrap();
+        assert_eq!(lib.sidebar_folders().unwrap()[0].1, Some(album));
+        lib.delete_album(album).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, b"test").unwrap();
+        reconcile_one_dir(&lib, &folder);
+        assert_eq!(lib.sidebar_folders().unwrap()[0].0.id, fid);
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_file(db).unwrap();
     }
 
     #[test]
