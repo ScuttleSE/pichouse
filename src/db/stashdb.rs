@@ -408,15 +408,15 @@ mod tests {
     fn rerun_skips_a_scene_already_matched() {
         let (lib, folder_id) = setup();
         mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
-        let s = scene("s1", "a.mp4", 1000, 10_000);
-        let first = lib.import_stash_scenes(&[s.clone()], |_, _| None, |_, _| {}).unwrap();
+        let scenes = [scene("s1", "a.mp4", 1000, 10_000)];
+        let first = lib.import_stash_scenes(&scenes, |_, _| None, |_, _| {}).unwrap();
         assert_eq!(
             first,
             ImportStats { matched: 1, already_matched: 0, skipped_no_candidate: 0, skipped_ambiguous: 0 }
         );
         // The second run must recognize the scene is already recorded and
         // skip straight past it, instead of redoing the candidate lookup.
-        let second = lib.import_stash_scenes(&[s], |_, _| None, |_, _| {}).unwrap();
+        let second = lib.import_stash_scenes(&scenes, |_, _| None, |_, _| {}).unwrap();
         assert_eq!(
             second,
             ImportStats { matched: 0, already_matched: 1, skipped_no_candidate: 0, skipped_ambiguous: 0 }
