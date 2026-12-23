@@ -2,7 +2,9 @@
 
 ## Current state, 23 December 2026
 
-**The user confirmed [rolling build 0.3.61](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) for video milestone 5.**
+**Gitea published [rolling build 0.3.63](https://git.hemmalab.se/scuttle/pichouse/releases/tag/rolling) for video milestone 6. Desktop checks remain open.**
+[Run 2655](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2655) passed for `01bf659`. CI recorded `0.3.63` in `48aa5c9`.
+The user confirmed rolling build 0.3.61 for video milestone 5.
 Gitea [run 2652](https://git.hemmalab.se/scuttle/pichouse/actions/runs/2652) passed for `72c0555`. CI recorded `0.3.61` in `8bb3e63`.
 Video milestones 1 to 5 are complete. The sidebar checks remain separate.
 
@@ -11,19 +13,32 @@ Video milestones 1 to 5 are complete. The sidebar checks remain separate.
 1. Read `AGENTS.md`, this section and `GPUI_PORT.md`. Use ASD-STE100 Strict.
 2. Use Gitea Actions for builds and tests. Do not compile locally. Earlier commands below are historical references.
 3. Check `git status -sb` and `origin/main`. Preserve the unfinished OxideAV changes in `video-test/`, including untracked shader files.
-4. Start with issue #35. Discuss the design with the user before file changes.
+4. Check the desktop results for milestone 6 before you close issues #35 to #37. Ask for approval before file changes.
 5. Commit and push only the intended files. Check the CI run for the source commit.
 
 ### [Video milestone 6 — Legacy video formats](https://git.hemmalab.se/scuttle/pichouse/milestone/44)
 
-1. [#35](https://git.hemmalab.se/scuttle/pichouse/issues/35): Evaluate FFmpeg for containers that Alhazen cannot read. The user has not selected an implementation.
-2. [#36](https://git.hemmalab.se/scuttle/pichouse/issues/36): Add AVI and WMV (ASF).
-3. [#37](https://git.hemmalab.se/scuttle/pichouse/issues/37): Add MPG and MPEG program streams and FLV.
+1. [#35](https://git.hemmalab.se/scuttle/pichouse/issues/35): `59e182b` added a separate FFmpeg adapter inside `playback/src/alhazen/`.
+2. [#36](https://git.hemmalab.se/scuttle/pichouse/issues/36): CI checked MPEG-4, MJPEG and silent AVI files. It checked WMV2 with WMA in ASF.
+3. [#37](https://git.hemmalab.se/scuttle/pichouse/issues/37): CI checked MPEG-1 and MPEG-2 program streams, FLV1 with MP3 and H.264 with AAC in FLV.
 
-Alhazen 0.9.1 reads the container before it sends packets to FFmpeg. Its FFmpeg decoder cannot open these containers directly.
-Keep Alhazen for existing formats. Evaluate a separate FFmpeg adapter inside `playback/` behind the `Playback` interface.
-Preserve original files. Check startup and seeking on a NAS, audio synchronization, cancellation, process cleanup, CPU use and memory use.
-Keep previews separate from active playback. Test thumbnails, frame extraction, resume and existing formats in CI.
+The adapter loads the FFmpeg 7 libraries from Debian 13. FFmpeg reads the container and decodes audio and video.
+Alhazen 0.9.1 controls playback through `Player::open_with_demuxer`. Other formats retain the original playback path.
+Run 2654 lost MP2 audio after a seek. `01bf659` starts MPEG seeks 750 ms earlier and limits recovery to 16 invalid audio packets.
+Run 2655 still reported missing MP2 headers. The simulated audio device received sound after forward and backward seeks.
+
+CI passed 203 standard tests. It checked discovery, metadata, posters, previews and frame extraction with 14 files.
+CI checked resume and restart for WebM and all five new extensions. The seven audio tests used software decoding and a simulated device.
+Resident memory ranged from 41.6 to 55.9 MiB. The test process used 20 cumulative CPU ticks in 4.43 seconds.
+These measurements exclude GPUI, NAS access, hardware decoding and physical audio output.
+
+### Desktop checks for 0.3.63
+
+1. Install the matching FFmpeg libraries and `ffprobe`. Start Pichouse with `-v`.
+2. Check discovery and thumbnails in an existing NAS folder. Open each new format. Compare MP4 and MKV playback.
+3. Check synchronization before and after repeated seeks. Check mute, volume, previews, resume and restart.
+4. Save a frame and select a thumbnail. Check both images after restart.
+5. Change files during loading. Check decoder selection, startup time, seek time, CPU use and memory in the log.
 
 ### [Video milestone 5 — Additional Alhazen formats](https://git.hemmalab.se/scuttle/pichouse/milestone/43)
 
