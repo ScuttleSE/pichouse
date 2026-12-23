@@ -65,7 +65,39 @@ CREATE TABLE IF NOT EXISTS video_metadata (
     photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
     duration_ms INTEGER, width INTEGER, height INTEGER, rotation_cw INTEGER,
     fps REAL, video_codec TEXT, audio_codec TEXT,
-    failed INTEGER NOT NULL DEFAULT 0
+    failed INTEGER NOT NULL DEFAULT 0,
+    -- The stash-box-compatible perceptual video hash (see
+    -- playback/src/stashphash.rs), a signed INTEGER bit-cast from u64, the
+    -- same convention as photos.phash. 0 means not yet computed. Filled in
+    -- lazily, only for a video that reaches a Stash-match tie-break or the
+    -- stashdb.org API fallback.
+    stash_phash INTEGER NOT NULL DEFAULT 0
+);
+
+-- One matched Stash scene per video, from the "Stash metadata backfill"
+-- milestone. Read-only enrichment: never merged into pichouse's own tags or
+-- persons tables. performers/tags are JSON-encoded arrays of plain names.
+-- source is 'stash_local' (Stash's own local SQLite file already matched
+-- this scene to stashdb.org) or 'stashdb_api' (identified directly against
+-- the live stashdb.org API). distance is NULL for an exact local
+-- filename+size+duration match, else the Hamming distance of the phash
+-- tie-break (local ambiguous match or API fallback).
+CREATE TABLE IF NOT EXISTS stash_matches (
+    photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    stash_scene_id TEXT NOT NULL,
+    title TEXT,
+    studio TEXT,
+    release_date TEXT,
+    performers TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL,
+    distance INTEGER,
+    matched_at INTEGER NOT NULL,
+    -- A `stashdb_api` match is probabilistic: 1 once the user accepts it
+    -- in the review queue. A `stash_local` match never needs review (it
+    -- is exact on filename+size+duration, or a clean phash tie-break),
+    -- so this column is unused for it.
+    confirmed INTEGER NOT NULL DEFAULT 0
 );
 
 -- One file can have several independent errors. Level 2 requires a full stream check.

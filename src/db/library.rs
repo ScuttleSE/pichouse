@@ -230,6 +230,36 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE photos ADD COLUMN phash INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    // video_metadata.stash_phash: same bit-cast-u64 convention as photos.phash,
+    // for the Stash metadata backfill's perceptual-hash tie-break.
+    let mut have_vm: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(video_metadata)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for name in rows {
+            have_vm.insert(name?);
+        }
+    }
+    if !have_vm.contains("stash_phash") {
+        conn.execute_batch(
+            "ALTER TABLE video_metadata ADD COLUMN stash_phash INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    // stash_matches.confirmed: 1 once the user accepts a probabilistic
+    // stashdb_api match in the review queue. See src/ui/stashjobs.rs.
+    let mut have_sm: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(stash_matches)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for name in rows {
+            have_sm.insert(name?);
+        }
+    }
+    if !have_sm.contains("confirmed") {
+        conn.execute_batch(
+            "ALTER TABLE stash_matches ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     // albums.kind: face-recognition kind (0 inherit, 1 Photo, 2 Art).
     {
         let mut ac: std::collections::HashSet<String> = std::collections::HashSet::new();
