@@ -405,8 +405,14 @@ driver and a Wayland or X11 session.
 
 ## Local video discovery
 
-Pichouse indexes MP4 and MKV files by default. To disable discovery, clear **Settings → Library Folders → Discover MP4 and MKV videos**.
+Pichouse indexes MP4, MKV, MOV, M4V, WebM, MTS, M2TS and TS files by default.
+After the update, Pichouse checks unchanged folders once per profile if discovery is active.
+To disable discovery, clear **Settings → Library Folders → Discover videos**.
 Pichouse keeps the videos that it already indexed. When you enable discovery again, Pichouse checks existing folders for videos.
+
+Playback depends on the codecs in each file. For MTS, M2TS and TS, Alhazen reads H.264 and HEVC video.
+It cannot play MPEG-2 video in these containers. Pichouse checks TS packet boundaries to exclude TypeScript files.
+Use MP4 containers for M4V files. The player cannot read raw video streams.
 
 Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New Files.
 The filter keeps the current album and search text. Search accepts file names and tags. Use `tag:name` for an exact tag.

@@ -24,8 +24,25 @@ pub fn is_image(name: &str) -> bool {
 
 pub fn is_video(name: &str) -> bool {
     Path::new(name).extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv")
+        ["mp4", "mkv", "mov", "m4v", "webm", "mts", "m2ts", "ts"]
+            .iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
     })
+}
+
+/// TypeScript also uses .ts. Check three packet boundaries before discovery.
+pub(crate) fn video_candidate(path: &Path, name: &str) -> bool {
+    use std::io::Read;
+    if !is_video(name) {
+        return false;
+    }
+    if !path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("ts")) {
+        return true;
+    }
+    let mut head = [0; 389];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok()
+        && [(0, 188), (4, 192)].into_iter().any(|(start, stride): (usize, usize)| {
+            (0..3).all(|i| head[start + i * stride] == 0x47)
+        })
 }
 
 /// Wall-clock milliseconds since the Unix epoch.
@@ -255,7 +272,9 @@ impl<'a> Scanner<'a> {
             };
             if file_type.is_dir() {
                 subdirs.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_image(n) || (self.videos && file_type.is_file() && is_video(n))) {
+            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                is_image(n) || (self.videos && file_type.is_file() && video_candidate(&path, n))
+            }) {
                 // Capture the metadata now, from the `DirEntry` the directory
                 // listing just returned, instead of a later fresh
                 // `std::fs::metadata(path)` call. On a network mount (NFS with

@@ -229,7 +229,7 @@ impl Render for FoldersPane {
                     )),
             )
             .child(s::checkbox(
-                "videos", "Discover MP4 and MKV videos", self.videos,
+                "videos", "Discover videos (MP4, MKV, MOV, M4V, WebM, MTS, M2TS, TS)", self.videos,
                 cx.listener(|this, v: &bool, _, cx| {
                     let lib = this.shared.lib.clone();
                     let enabled = *v;

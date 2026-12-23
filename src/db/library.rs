@@ -107,6 +107,19 @@ impl Library {
 /// Each `ALTER TABLE ... ADD COLUMN` is idempotent here because we first read
 /// the existing column set.
 fn migrate(conn: &Connection) -> Result<()> {
+    // Check unchanged folders once. Enabling discovery also clears both caches.
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO settings(key,value) VALUES(?1,'1')",
+        [crate::prefs::KEY_VIDEO_FORMATS_V2],
+    )? == 1 && tx.query_row(
+        "SELECT COALESCE((SELECT value FROM settings WHERE key=?1),'1')='1'",
+        [crate::prefs::KEY_DISCOVER_VIDEOS],
+        |row| row.get::<_, bool>(0),
+    )? {
+        tx.execute_batch("DELETE FROM scan_dirs; DELETE FROM scan_state;")?;
+    }
+    tx.commit()?;
     let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
     {
         let mut stmt = conn.prepare("PRAGMA table_info(photos)")?;

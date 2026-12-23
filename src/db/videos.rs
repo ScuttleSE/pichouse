@@ -176,6 +176,83 @@ mod tests {
     }
 
     #[test]
+    fn discover_additional_formats_once() {
+        let base = std::env::temp_dir().join(format!("pichouse-formats-{}", std::process::id()));
+        let root = base.join("clips");
+        fs::create_dir_all(&root).unwrap();
+        let db = base.join("library.db");
+        let lib = Library::open_at(&db).unwrap();
+        lib.add_library_folder(root.to_str().unwrap()).unwrap();
+        for ext in ["Mov", "M4V", "webM", "mts", "M2TS", "avi", "wmv", "flv", "mpg", "mpeg"] {
+            fs::write(root.join(format!("clip.{ext}")), b"clip").unwrap();
+        }
+        fs::write(root.join("code.ts"), [b'x'; 600]).unwrap();
+        let mut packets = [0; 564];
+        for i in [0, 188, 376] {
+            packets[i] = 0x47;
+        }
+        fs::write(root.join("video.TS"), packets).unwrap();
+        lib.lock().execute("DELETE FROM settings WHERE key=?1", [crate::prefs::KEY_VIDEO_FORMATS_V2]).unwrap();
+        lib.lock().execute("INSERT INTO scan_dirs VALUES(?1,123)", [root.to_str().unwrap()]).unwrap();
+        drop(lib);
+        let lib = Library::open_at(&db).unwrap();
+        assert!(lib.scan_dirs().unwrap().is_empty());
+        let added = reconcile_all(&lib, &Arc::new(AtomicBool::new(false))).added;
+        assert_eq!(added.len(), 6);
+        for id in added {
+            assert!(lib.photo_by_id(id).unwrap().unwrap().is_video);
+        }
+        assert!(!reconcile_one_dir(&lib, &root).changed());
+        let cache = lib.scan_dirs().unwrap();
+        assert!(!cache.is_empty());
+        drop(lib);
+        let lib = Library::open_at(&db).unwrap();
+        assert_eq!(lib.scan_dirs().unwrap(), cache);
+        lib.set_discover_videos(false).unwrap();
+        fs::write(root.join("extra.mov"), b"clip").unwrap();
+        assert!(!reconcile_one_dir(&lib, &root).changed());
+        lib.set_discover_videos(true).unwrap();
+        assert_eq!(reconcile_one_dir(&lib, &root).added.len(), 1);
+        drop(lib);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Gitea generates the video samples with FFmpeg"]
+    fn additional_format_playback() {
+        use pichouse_playback as player;
+        use std::time::Duration;
+        let dir = std::path::PathBuf::from(std::env::var_os("PICHOUSE_VIDEO_TEST_DIR").unwrap());
+        let lib = Library::open_at(dir.join("library.db")).unwrap();
+        let scanner = crate::scan::Scanner::new(&lib);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let count = scanner.scan_folder(&dir, &cancel, &Default::default(), |_, _| {}, |_, _| {}).unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(lib.probe_videos().unwrap(), 6);
+        assert_eq!(lib.probe_videos().unwrap(), 0);
+        for ext in ["mov", "m4v", "webm", "mts", "m2ts", "ts"] {
+            eprintln!("Check {ext}");
+            let path = dir.join(format!("clip.{ext}"));
+            let m = player::probe(&path).unwrap();
+            assert_eq!((m.width, m.height), (Some(320), Some(192)));
+            assert!(m.duration_ms.unwrap() >= 3900);
+            assert!(m.audio_codec.is_some());
+            if ext == "mov" {
+                assert_eq!(m.rotation_cw, Some(270));
+            }
+            let poster = player::poster(&path, || false).unwrap();
+            assert_eq!(poster.bgra.len(), 320 * 192 * 4);
+            let mut preview = player::open(path.clone(), player::Config {
+                disable_audio: true, ..Default::default()
+            }).unwrap();
+            assert!(preview.status().seekable);
+            let frame = player::frame_at(preview.as_mut(), Duration::from_secs(2), || false).unwrap();
+            let selected = player::selected_frame(&path, frame.pts, None, || false).unwrap();
+            assert_eq!(selected.size(), frame.size());
+        }
+    }
+
+    #[test]
     fn migrate_twice_and_discover_existing_videos() {
         let base = std::env::temp_dir().join(format!("pichouse-video-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

@@ -310,7 +310,7 @@ impl<'a> Walk<'a> {
             if ft.is_dir() {
                 self.walk(&path);
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if is_image(name) || (self.videos && ft.is_file() && is_video(name)) {
+                if is_image(name) || (self.videos && ft.is_file() && crate::scan::video_candidate(&path, name)) {
                     progress::FILES.fetch_add(1, Ordering::Relaxed);
                     self.by_dir.entry(dir.to_path_buf()).or_default().push(path);
                 }
@@ -613,11 +613,11 @@ fn dir_has_images(dir: &Path) -> bool {
                     return true;
                 }
             }
-            Ok(_) => {
+            Ok(ft) => {
                 if path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|name| is_image(name) || is_video(name))
+                    .map(|name| is_image(name) || (ft.is_file() && crate::scan::video_candidate(&path, name)))
                     .unwrap_or(false)
                 {
                     return true;
@@ -721,7 +721,7 @@ pub fn reconcile_one_dir(lib: &Library, dir: &Path) -> Report {
             let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
             if is_file {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if is_image(name) || (videos && is_video(name)) {
+                    if is_image(name) || (videos && crate::scan::video_candidate(&path, name)) {
                         files.push(path);
                     }
                 }

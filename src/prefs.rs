@@ -24,6 +24,7 @@ pub const KEY_LAST_LIB_DIR: &str = "ui.last_lib_dir";
 /// add the folder to the DB only. Default "1".
 pub const KEY_AUTOSCAN_ON_ADD: &str = "ui.autoscan_on_add";
 pub const KEY_DISCOVER_VIDEOS: &str = "library.discover_videos";
+pub const KEY_VIDEO_FORMATS_V2: &str = "migrate.video_formats_v2";
 /// Deprecated. Enrichment no longer runs automatically, so this setting has no
 /// effect. Kept only so an old stored value does not error. Enrichment now
 /// follows the viewport, or the user runs Tools > Generate Thumbnails.
