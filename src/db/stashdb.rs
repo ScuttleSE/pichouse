@@ -450,11 +450,22 @@ impl Library {
         &self,
         scenes: &[StashScene],
         stash_phash: impl Fn(&Library, &Photo) -> Option<u64>,
+        on_progress: impl FnMut(usize, usize),
+    ) -> Result<ImportStats> {
+        self.import_stash_scenes_cancellable(scenes, stash_phash, || false, on_progress)
+    }
+
+    pub fn import_stash_scenes_cancellable(
+        &self,
+        scenes: &[StashScene],
+        stash_phash: impl Fn(&Library, &Photo) -> Option<u64>,
+        cancelled: impl Fn() -> bool,
         mut on_progress: impl FnMut(usize, usize),
     ) -> Result<ImportStats> {
         let mut stats = ImportStats::default();
         let total = scenes.len();
         for (i, scene) in scenes.iter().enumerate() {
+            if cancelled() { break; }
             if self.scene_already_matched(scene)? {
                 stats.already_matched += 1;
                 on_progress(i + 1, total);
@@ -596,6 +607,26 @@ mod tests {
         assert_eq!(lib.cached_stash_phash(a).unwrap(), Some(42));
         assert!(lib.videos_needing_stash_fingerprint(&[FingerprintScope::Library], || false).unwrap().is_empty());
         assert_eq!(lib.stash_fingerprint_stats().unwrap().cached, 2);
+    }
+
+    #[test]
+    fn repeat_import_adds_a_fingerprint_to_an_existing_scene() {
+        let (lib, folder) = setup();
+        let id = mk_video(&lib, folder, "a.mp4", 100, 1000);
+        let scenes = [scene("existing", "a.mp4", 100, 1000)];
+        let import = |stop| lib.import_stash_scenes_cancellable(
+            &scenes, |_, _| None, || stop, |_, _| {},
+        ).unwrap();
+        assert_eq!(import(true).matched, 0);
+        assert_eq!(import(false).matched, 1);
+        let before = lib.stash_match(id).unwrap().unwrap();
+        let files = [FileFingerprint { basename: "a.mp4".into(), size: 100, duration_ms: 1000, hash: 77 }];
+        let hashes = || lib.import_stash_fingerprints(&files, || false, |_, _| {}).unwrap();
+        assert_eq!(hashes().matched, 1);
+        assert_eq!(import(false).already_matched, 1);
+        assert_eq!(lib.cached_stash_phash(id).unwrap(), Some(77));
+        assert_eq!(lib.stash_match(id).unwrap().unwrap(), before);
+        assert_eq!(hashes().matched, 0);
     }
 
     #[test]

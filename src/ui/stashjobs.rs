@@ -101,11 +101,11 @@ impl StashJobs {
         });
     }
 
-    /// Both local imports use the same read-only Stash database.
-    pub fn import_local(&mut self, fingerprints: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Import file fingerprints and scene metadata from the same read-only database.
+    pub fn import_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self.shared.lib.get_setting(prefs::KEY_STASH_DB_PATH, "").unwrap_or_default();
         if !saved.trim().is_empty() && Path::new(&saved).is_file() {
-            self.run_local_import(PathBuf::from(saved), fingerprints, cx);
+            self.run_local_import(PathBuf::from(saved), cx);
             return;
         }
         let shared = self.shared.clone();
@@ -122,52 +122,51 @@ impl StashJobs {
                     return;
                 }
                 let _ = shared.lib.set_setting(prefs::KEY_STASH_DB_PATH, &path);
-                let _ = me.update(cx, |this, cx| this.run_local_import(PathBuf::from(path), fingerprints, cx));
+                let _ = me.update(cx, |this, cx| this.run_local_import(PathBuf::from(path), cx));
             }),
         );
     }
 
-    fn run_local_import(&mut self, db_path: PathBuf, fingerprints: bool, cx: &mut Context<Self>) {
+    fn run_local_import(&mut self, db_path: PathBuf, cx: &mut Context<Self>) {
         if !self.begin(cx) {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        if fingerprints {
-            self.fingerprint_cancel = Some((cancel.clone(), "Cancel fingerprint import"));
-            cx.emit(StashEvent::Status("Reading fingerprints from Stash…".into()));
-        }
+        self.fingerprint_cancel = Some((cancel.clone(), "Cancel Stash import"));
+        cx.emit(StashEvent::Status("Reading fingerprints and metadata from Stash…".into()));
         let lib = self.shared.lib.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = (|| -> Result<String, String> {
-                if fingerprints {
-                    let files = stashapp_db::read_file_fingerprints(&db_path).map_err(|e| e.to_string())?;
-                    let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
-                    let stats = lib.import_stash_fingerprints(&files, &cancelled, |done, total| {
-                        let text = if done == total {
-                            "Saving Stash fingerprints…".to_string()
-                        } else {
-                            format!("Checking Stash fingerprints: {done}/{total}")
-                        };
-                        let _ = tx.send_blocking(Msg::Status(text));
-                    }).map_err(|e| e.to_string())?;
-                    let state = if cancelled() { "cancelled" } else { "complete" };
-                    return Ok(format!(
-                        "Fingerprint import {state}: {} saved, {} unchanged, {} without a file, {} ambiguous.",
-                        stats.matched, stats.already_matched, stats.skipped_no_candidate, stats.skipped_ambiguous
-                    ));
-                }
+                let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
+                let files = stashapp_db::read_file_fingerprints(&db_path).map_err(|e| e.to_string())?;
+                if cancelled() { return Ok("Stash import cancelled.".into()); }
                 let scenes = stashapp_db::read_identified_scenes(&db_path).map_err(|e| e.to_string())?;
+                // Check files independently so earlier scene matches do not hide missing fingerprints.
+                let hashes = lib.import_stash_fingerprints(&files, &cancelled, |done, total| {
+                    let text = if done == total {
+                        "Saving Stash fingerprints…".to_string()
+                    } else {
+                        format!("Checking Stash fingerprints: {done}/{total}")
+                    };
+                    let _ = tx.send_blocking(Msg::Status(text));
+                }).map_err(|e| e.to_string())?;
                 let total = scenes.len();
-                let _ = tx.send_blocking(Msg::Status(format!("Matching 0/{total} from Stash")));
-                let stats = lib
-                    .import_stash_scenes(&scenes, tie_break_phash, |done, total| {
-                        let _ = tx.send_blocking(Msg::Status(format!("Matching {done}/{total} from Stash")));
-                    })
-                    .map_err(|e| e.to_string())?;
+                let stats = lib.import_stash_scenes_cancellable(
+                    &scenes, |lib, p| tie_break_phash(lib, p, &cancelled), &cancelled,
+                    |done, total| {
+                        if done == 1 || done % 100 == 0 || done == total {
+                            let _ = tx.send_blocking(Msg::Status(format!("Matching {done}/{total} from Stash")));
+                        }
+                    },
+                ).map_err(|e| e.to_string())?;
+                if cancelled() {
+                    return Ok(format!("Stash import cancelled. Saved {} fingerprints and {} matches.", hashes.matched, stats.matched));
+                }
                 Ok(format!(
-                    "Matched {}/{total} from Stash ({} already matched, {} no file in the library, {} ambiguous)",
-                    stats.matched, stats.already_matched, stats.skipped_no_candidate, stats.skipped_ambiguous
+                    "Stash: {} new fingerprints, {} unchanged. Scenes: {}/{total} new, {} existing, {} missing, {} ambiguous.",
+                    hashes.matched, hashes.already_matched, stats.matched, stats.already_matched,
+                    stats.skipped_no_candidate, stats.skipped_ambiguous
                 ))
             })();
             let text = r.unwrap_or_else(|e| format!("Stash import error: {e}"));
@@ -273,7 +272,7 @@ fn generate_local(
 /// A candidate's stash-box phash for [`Library::import_stash_scenes`]'s
 /// ambiguous-match tie-break: cached in `video_metadata.stash_phash` if
 /// already known, computed and cached on a miss.
-fn tie_break_phash(lib: &Library, photo: &pichouse::model::Photo) -> Option<u64> {
+fn tie_break_phash(lib: &Library, photo: &pichouse::model::Photo, cancelled: &dyn Fn() -> bool) -> Option<u64> {
     if let Ok(Some(h)) = lib.cached_stash_phash(photo.id) {
         return Some(h);
     }
@@ -283,8 +282,9 @@ fn tie_break_phash(lib: &Library, photo: &pichouse::model::Photo) -> Option<u64>
         .get(&photo.id)
         .copied()
         .unwrap_or(0);
-    let h =
-        pichouse_playback::stashphash::video_phash(Path::new(&photo.path), duration_ms).ok()?;
+    let h = pichouse_playback::stashphash::video_phash_cancellable(
+        Path::new(&photo.path), duration_ms, cancelled,
+    ).ok()?;
     let _ = lib.set_stash_phash(photo.id, h);
     Some(h)
 }

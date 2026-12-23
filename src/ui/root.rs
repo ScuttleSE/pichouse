@@ -906,10 +906,7 @@ impl Root {
             .item(item("Find Duplicates…", |r, window, cx| r.open_dedup(window, cx)))
             .separator()
             .item(item("Import Stash metadata…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.import_local(false, window, cx));
-            }))
-            .item(item("Import Stash fingerprints…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.import_local(true, window, cx));
+                r.stash.update(cx, |s, cx| s.import_local(window, cx));
             }))
             .item(item("Stash fingerprint statistics…", |r, window, cx| r.fingerprint_stats(window, cx)))
             .item(item("Generate Stash fingerprints for entire library…", |r, window, cx| {
