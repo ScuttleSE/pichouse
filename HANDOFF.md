@@ -15,7 +15,7 @@ Tell the user which files you plan to change and why. Wait for agreement as `AGE
 
 The user confirmed #15 in `b107fa7`. Gitea closed #15. The user requested the complete milestone and one test procedure.
 The combined build uses version `0.3.55` from CI commit `e981a46`. Keep `target/pichouse-video-15-1-linux-amd64` for comparison.
-Wait for the user to confirm the remaining four issues before you close them or [the milestone](https://git.hemmalab.se/scuttle/pichouse/milestone/40).
+The user confirmed the combined build. Gitea shows all five issues and [the milestone](https://git.hemmalab.se/scuttle/pichouse/milestone/40) as closed.
 
 | Issue | Requirements |
 | --- | --- |
@@ -152,22 +152,10 @@ Both clips had the same dimensions, rotation and duration. Use H.264 for the cac
   The AI command uses the first selected photo in view order. The tag dialog sends only photos with hashes to PTR.
   Keep videos outside image AI, both face scanners and perceptual duplicate comparisons.
 
-### Local test builds
+### CI/CD only
 
-The user wants a separate release binary for each test. CI is slow. Keep earlier binaries in `target/`.
-The root build needs NASM and ALSA development files. This machine has a temporary NASM installation.
-Use these commands from the repository if the temporary installation still exists:
-
-```sh
-export PATH="/tmp/opencode/pichouse-tools/usr/bin:$PATH"
-cargo test --release --locked --offline
-cargo build --release --locked --offline --bin pichouse
-install -m 755 target/release/pichouse "target/pichouse-video-${ISSUE:?}-${REVISION:?}-linux-amd64"
-"target/pichouse-video-${ISSUE}-${REVISION}-linux-amd64" --help
-rm -rf target/debug/incremental
-```
-
-Set `ISSUE` and `REVISION` before the build. Use a new suffix for each revision. Give the user the absolute path and a short test procedure.
+Use Gitea Actions for builds and tests. Do not compile locally. The commands in this document are references for CI.
+Preserve earlier binaries. Give the user a short test procedure for the rolling release.
 Check `origin/main` for a CI version commit before you start. Use a fast-forward merge when applicable. Do not change the version manually.
 
 ### Protect the working tree

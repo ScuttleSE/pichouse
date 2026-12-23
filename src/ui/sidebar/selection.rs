@@ -205,6 +205,9 @@ impl Sidebar {
         let blocked = s.data.blocked_targets(&keys, virtuals);
         let mut destinations = s.album_paths_for(virtuals);
         destinations.retain(|(id, _)| !blocked.contains(id));
+        if only_folders {
+            menu = Self::folder_album_menu(&sb, menu, folders.clone());
+        }
         if keys
             .iter()
             .all(|k| matches!(k, DragKey::Album(_) | DragKey::VAlbum(_)))

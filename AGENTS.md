@@ -129,15 +129,13 @@ code and the release to GitHub (`ScuttleSE/pichouse`).
 
 ---
 
-## RULE FOUR — CLEAN THE DEBUG BUILD CACHE
+## RULE FOUR — USE CI/CD ONLY
 
-The debug build cache fills the disk fast on this machine.
-
-- The `target/debug/incremental` directory grows to many gigabytes. It is a
-  disposable cache. Cargo rebuilds it on the next build.
-- Delete it after each test cycle. Run `rm -rf target/debug/incremental`.
-- Do not delete `target/release`. CI builds with `--release`.
-- Check free space with `df -h /` if a build fails with a disk error.
+- Do not build or compile tests locally. Use Gitea Actions for builds and tests.
+- Treat Cargo commands in project documents as reference commands for CI.
+- Preserve existing binaries. Do not create local test binaries.
+- Give the user a short test procedure for the rolling release.
+- Report CI results only after you verify them.
 
 ---
 
@@ -190,15 +188,10 @@ are constants in that file.
 
 ## Build / run / test
 
-For video work, read `HANDOFF.md` before implementation. It contains the milestone 4 tests and the local NASM path.
-Milestones 1 to 3 are complete. Milestone 4 needs user tests. Keep preview requests separate from active playback seeks.
-The user tests local release binaries while CI runs. Keep each test build under a separate name in `target/`.
-Give the user the absolute path. Preserve the unfinished OxideAV experiment in `video-test/`. Never stage those local changes.
+For video work, read `HANDOFF.md` before implementation. Video milestones 1 to 4 are complete.
+Keep preview requests separate from active playback seeks.
+Preserve the unfinished OxideAV experiment in `video-test/`. Never stage those local changes.
 Keep the playback engine inside `playback/`. Use `Photo.is_video` for photo-only actions. Videos can have an empty hash after metadata extraction.
-
-    cargo build
-    cargo run
-    cargo test
 
 ### DB benchmarks
 
@@ -342,6 +335,7 @@ Use `Library::sidebar_folders` for the sidebar. Keep unassigned folders with no 
 `src/ui/sidebar_nftree.rs` builds the album labels. Keep disk paths in node IDs and drag operations.
 `src/ui/sidebar/selection.rs` keeps the visible selection and range anchor. Keep virtual albums separate from local albums and folders.
 Use the selected top-level nodes for moves. Reject the entire move if the destination is inside a selected album.
+For album creation, use every selected folder. Create the albums and change membership in one database transaction.
 
 The sidebar tree is in `src/ui/sidebar.rs`. The tree is a `TreeListModel` over
 string ids. Each id has a prefix, for example `album:<id>` or `valbum:<id>`.

@@ -20,6 +20,7 @@ use crate::sidebar_albumtree::{file_subtree_under_album, DragKey, DraggedNode};
 use crate::sidebar_dialogs::{confirm_dialog, input_dialog};
 use crate::sidebar_nftree::{self as nftree, NfNode};
 use crate::Shared;
+mod folder_albums;
 mod selection;
 use selection::{mi, Selection};
 
@@ -207,6 +208,7 @@ struct TreeData {
 }
 
 pub enum SidebarEvent {
+    Status(String),
     Select(Source, String),
     /// Show the photos under a directory. The root loads them with
     /// `Library::photos_under_dir(path, unassigned_only)`.
@@ -1420,6 +1422,9 @@ impl Sidebar {
                 }
             }
             Key::Folder(_) | Key::NfDir(_) | Key::NfParent(_) => {
+                if let Key::Folder(fid) = &key {
+                    menu = Self::folder_album_menu(&sb, menu, vec![*fid]);
+                }
                 let drag = key.drag().unwrap();
                 let albums = this.read(cx).album_paths_for(false);
                 if albums.is_empty() {

@@ -209,6 +209,7 @@ impl Root {
                 }
             }),
             cx.subscribe_in(&sidebar, window, |this, _, ev: &SidebarEvent, window, cx| match ev {
+                SidebarEvent::Status(text) => this.set_message(text.clone(), cx),
                 SidebarEvent::Select(src, name) => {
                     this.show_dedup = false;
                     this.title = name.clone();

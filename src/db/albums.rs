@@ -49,7 +49,10 @@ impl Library {
 
     /// Insert a new album. `parent_id` of 0 creates a top-level album.
     pub fn create_album(&self, name: &str, parent_id: i64) -> Result<i64> {
-        let conn = self.lock();
+        Self::insert_album(&self.lock(), name, parent_id)
+    }
+
+    fn insert_album(conn: &rusqlite::Connection, name: &str, parent_id: i64) -> Result<i64> {
         let pos: i64 = if parent_id == 0 {
             conn.query_row(
                 "SELECT COALESCE(MAX(position), -1) FROM albums WHERE parent_id IS NULL",
@@ -73,6 +76,56 @@ impl Library {
             params![name, parent, pos + 1],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Each pair contains a folder ID and its current album ID. Zero means unassigned.
+    /// A shared name and parent request one album for the entire selection.
+    pub fn create_albums_for_folders(
+        &self,
+        folders: &[(i64, i64)],
+        shared: Option<(&str, i64)>,
+    ) -> Result<Vec<i64>> {
+        if folders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut created = Vec::new();
+        let common = if let Some((name, parent)) = shared {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Enter an album name",
+                )
+                .into());
+            }
+            let id = Self::insert_album(&tx, name, parent)?;
+            created.push(id);
+            Some(id)
+        } else {
+            None
+        };
+        for &(folder, parent) in folders {
+            // Abort if another operation moved the folder while the dialog was open.
+            let name: String = tx.query_row(
+                "SELECT f.name FROM folders f LEFT JOIN album_folders af ON af.folder_id=f.id
+                 WHERE f.id=?1 AND COALESCE(af.album_id,0)=?2",
+                params![folder, parent],
+                |r| r.get(0),
+            )?;
+            let album = match common {
+                Some(id) => id,
+                None => {
+                    let id = Self::insert_album(&tx, &name, parent)?;
+                    created.push(id);
+                    id
+                }
+            };
+            Self::place_folder(&tx, folder, album)?;
+        }
+        tx.commit()?;
+        Ok(created)
     }
 
     /// Change an album's display name.
@@ -327,6 +380,12 @@ impl Library {
     pub fn add_folder_to_album(&self, folder_id: i64, album_id: i64) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        Self::place_folder(&tx, folder_id, album_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn place_folder(tx: &rusqlite::Transaction<'_>, folder_id: i64, album_id: i64) -> Result<()> {
         tx.execute(
             "DELETE FROM album_folders WHERE folder_id = ?1",
             params![folder_id],
@@ -340,7 +399,6 @@ impl Library {
             "INSERT INTO album_folders(album_id, folder_id, position) VALUES(?1, ?2, ?3)",
             params![album_id, folder_id, pos + 1],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -569,6 +627,77 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         (Library::open_at(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn create_albums_at_folder_level_or_share_one_album() {
+        let (lib, db) = temp_lib();
+        let travel = lib.create_album("Travel", 0).unwrap();
+        let europe = lib.create_album("Europe", travel).unwrap();
+        let folder = |name: &str, parent| {
+            let id = lib
+                .upsert_folder(&Folder {
+                    path: format!("/photos/{name}"),
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            if parent != 0 {
+                lib.add_folder_to_album(id, parent).unwrap();
+            }
+            id
+        };
+        let spain = folder("Spain", europe);
+        let italy = folder("Italy", travel);
+        let new = folder("New", 0);
+        let untouched = folder("Other", europe);
+        let one = lib
+            .create_albums_for_folders(&[(spain, europe)], None)
+            .unwrap();
+        let more = lib
+            .create_albums_for_folders(&[(italy, travel), (new, 0)], None)
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(more.len(), 2);
+        let albums = lib.albums().unwrap();
+        let membership = lib.folder_albums().unwrap();
+        for (folder, id, name, parent) in [
+            (spain, one[0], "Spain", europe),
+            (italy, more[0], "Italy", travel),
+            (new, more[1], "New", 0),
+        ] {
+            let album = albums.iter().find(|a| a.id == id).unwrap();
+            assert_eq!((album.name.as_str(), album.parent_id), (name, parent));
+            assert_eq!(membership[&folder], id);
+        }
+        let shared = lib
+            .create_albums_for_folders(
+                &[(spain, one[0]), (italy, more[0])],
+                Some((" Summer ", travel)),
+            )
+            .unwrap();
+        assert_eq!(shared.len(), 1);
+        let albums = lib.albums().unwrap();
+        let album = albums.iter().find(|a| a.id == shared[0]).unwrap();
+        assert_eq!((album.name.as_str(), album.parent_id), ("Summer", travel));
+        let membership = lib.folder_albums().unwrap();
+        assert_eq!(membership[&spain], shared[0]);
+        assert_eq!(membership[&italy], shared[0]);
+        assert_eq!(membership[&untouched], europe);
+        assert_eq!(
+            lib.folder_by_id(spain).unwrap().unwrap().path,
+            "/photos/Spain"
+        );
+        // The second folder moved after the selection. Roll the first change back too.
+        for mode in [None, Some(("Stale", travel))] {
+            assert!(lib
+                .create_albums_for_folders(&[(spain, shared[0]), (italy, travel)], mode)
+                .is_err());
+            assert_eq!(lib.folder_albums().unwrap(), membership);
+            assert_eq!(lib.albums().unwrap(), albums);
+        }
+        drop(lib);
+        std::fs::remove_file(db).unwrap();
     }
 
     #[test]

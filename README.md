@@ -46,6 +46,11 @@ a thumbnail grid in the center, and a properties panel on the right.
   Drag a selected row to move the selection. A selected parent keeps its children. Right-click a selected row for shared actions.
   You can select folders from **New folders** with regular albums. Select virtual albums separately.
   **Delete Albums** removes albums and their sub-albums. It keeps all files and folders on disk.
+- Right-click a folder. Select **Create Album from Folder** to put it in a new album with the same name and parent.
+  For several folders, select **Create One Album per Folder** or **Create One Album for All Folders…**.
+  For one shared album, enter a name. The dialog shows the nearest common parent.
+  Folders in **New folders** have no parent album. Their new albums appear at the top level.
+  These actions change only album membership. They leave files and directories on disk unchanged.
 - **New folders** shows the parent location in the album tree, for example `Travel → Europe → Spain`.
   If no single album path applies, the header shows the location relative to the library root.
   The library hides unassigned folders with no present photos or videos after a library check. It retains missing file records and tags.

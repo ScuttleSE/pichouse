@@ -14,11 +14,12 @@ use gpui_kit::*;
 pub fn input_dialog(
     window: &mut Window,
     cx: &mut App,
-    title: &'static str,
+    title: impl Into<SharedString>,
     ok_label: &'static str,
     initial: String,
     done: Rc<dyn Fn(String, &mut App)>,
 ) {
+    let title = title.into();
     let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(initial));
     let handle = window.window_handle();
     {
@@ -51,7 +52,7 @@ pub fn input_dialog(
             }
         };
         dialog
-            .title(title)
+            .title(title.clone())
             .w(px(420.0))
             .child(div().py_2().child(Input::new(&input)))
             .footer(
