@@ -285,7 +285,7 @@ virtual albums when these tables are empty.
                          Use cargo test --release --locked --manifest-path alhazen-test/Cargo.toml.
     video-test/          Separate OxideAV test app. Keep decoder dependencies in this package.
                          Use cargo test --release --locked --manifest-path video-test/Cargo.toml.
-                         The Gitea rolling release includes video-test-linux-amd64.
+                         Keep this experiment outside the rolling workflow.
     src/immich/          Immich server integration (blocking HTTP client)
     src/ui/              GPUI UI. main.rs is the entry point. root.rs owns the
                          layout. See GPUI_PORT.md for the file list.
@@ -644,8 +644,8 @@ handoff.
 ## CI
 
 `.gitea/workflows/build.yaml` runs on the `debian-go` runner after a push to `main`. Rule three describes the Markdown exception.
-CI tests and builds the root package and `video-test`. It does not launch the GUI.
-The rolling release includes `pichouse-linux-amd64`, `ptr-sync-linux-amd64` and `video-test-linux-amd64`.
+CI tests the root package, the playback crate and local video formats. It does not launch the GUI.
+The rolling release includes `pichouse-linux-amd64` and `ptr-sync-linux-amd64`.
 Verify the run by its source commit. The CI version commit alone does not confirm that the build passed.
 
 `.gitea/workflows/release.yaml` is manual only (`workflow_dispatch`, run from

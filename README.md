@@ -556,7 +556,7 @@ Use `--licenses` to read the Alhazen notices and license.
 ## Video test (experimental)
 
 The separate `video-test` program uses OxideAV. It does not change the photo library.
-Download `video-test-linux-amd64` from the Gitea rolling release. Alternatively, use this command:
+The rolling release excludes this experiment. To run it from source, use this command:
 
     cargo run --release --locked --manifest-path video-test/Cargo.toml
 
