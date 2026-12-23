@@ -633,6 +633,8 @@ Use the separate test profile in README.md for desktop checks. Keep API keys and
 Use `StashJobs::generate_fingerprints` for local generation. Check cancellation before each FFmpeg operation.
 Pass explicit `FingerprintScope` values from the sidebar. An empty selection must never start a library scan.
 Only the confirmed Tools command uses `FingerprintScope::Library`. Keep saved fingerprints when the user cancels a job.
+Queue unmatched videos before matched videos across all selected scopes. Import file fingerprints independently of scene IDs.
+Use `read_file_fingerprints` and `Library::import_stash_fingerprints` for the local import. Preserve existing hashes and skip ambiguous files.
 Keep `video_metadata.stash_phash` independent of `stash_matches`. Zero means no cached fingerprint. Negative values are valid.
 Use `Library::stash_badges` for both grid badges. Refresh the grid and Pic Info when the job stops.
 

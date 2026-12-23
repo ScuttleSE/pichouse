@@ -2,12 +2,12 @@
 //! a `crate::stashapp_db::StashScene` with a pichouse video row and records
 //! the match in `stash_matches`. See issue #40 on that Gitea milestone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension};
 
 use crate::model::Photo;
-use crate::stashapp_db::StashScene;
+use crate::stashapp_db::{FileFingerprint, StashScene};
 
 use super::{library::map_photo, library::now, Library, Result};
 
@@ -311,6 +311,7 @@ impl Library {
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<(Photo, i64)>> {
         let mut videos = Vec::new();
+        let mut identified = Vec::new();
         let mut seen = HashSet::new();
         for scope in scopes {
             if cancelled() { break; }
@@ -335,32 +336,73 @@ impl Library {
             };
             let conn = self.read_lock();
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {PHOTO_COLS}, v.duration_ms AS fingerprint_duration FROM photos p
+                "SELECT {PHOTO_COLS}, v.duration_ms AS fingerprint_duration,
+                 EXISTS(SELECT 1 FROM stash_matches m WHERE m.photo_id = p.id) AS identified FROM photos p
                  JOIN video_metadata v ON v.photo_id = p.id
                  WHERE p.media_type = 1 AND p.missing = 0 AND v.stash_phash = 0 AND v.duration_ms > 0
                  AND ({filter}) ORDER BY p.id"
             ))?;
             let rows = stmt.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
-                Ok((map_photo(r)?, r.get::<_, i64>("fingerprint_duration")?))
+                Ok((map_photo(r)?, r.get::<_, i64>("fingerprint_duration")?, r.get::<_, bool>("identified")?))
             })?;
             for row in rows {
                 if cancelled() { break; }
-                let item = row?;
-                if seen.insert(item.0.id) { videos.push(item); }
+                let (photo, duration, matched) = row?;
+                if !seen.insert(photo.id) { continue; }
+                let queue = if matched { &mut identified } else { &mut videos };
+                queue.push((photo, duration));
             }
         }
+        // Apply the priority across the full selection, including overlapping scopes.
+        videos.append(&mut identified);
         Ok(videos)
+    }
+
+    /// Check both sides of the match before the first write. Never replace a saved hash.
+    pub fn import_stash_fingerprints(
+        &self,
+        files: &[FileFingerprint],
+        cancelled: impl Fn() -> bool,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<ImportStats> {
+        let mut stats = ImportStats::default();
+        let mut candidates: HashMap<i64, (Photo, Option<u64>)> = HashMap::new();
+        for (i, file) in files.iter().enumerate() {
+            if cancelled() { return Ok(stats); }
+            let mut found = self.videos_by_filename_size_duration(&file.basename, file.size, file.duration_ms)?;
+            match found.len() {
+                0 => stats.skipped_no_candidate += 1,
+                1 => {
+                    let photo = found.pop().unwrap();
+                    let entry = candidates.entry(photo.id).or_insert((photo, Some(file.hash)));
+                    if entry.1 != Some(file.hash) || file.hash == 0 {
+                        entry.1 = None;
+                    }
+                }
+                _ => stats.skipped_ambiguous += 1,
+            }
+            if i % 100 == 0 || i + 1 == files.len() { progress(i + 1, files.len()); }
+        }
+        let candidates: Vec<_> = candidates.into_values().collect();
+        for batch in candidates.chunks(200) {
+            if cancelled() { break; }
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            for (photo, hash) in batch {
+                match hash {
+                    None => stats.skipped_ambiguous += 1,
+                    Some(h) if save_fingerprint(&tx, photo, *h)? => stats.matched += 1,
+                    Some(_) => stats.already_matched += 1,
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(stats)
     }
 
     /// Discard the result if the library changed while FFmpeg read the video.
     pub fn save_stash_fingerprint(&self, photo: &Photo, hash: u64) -> Result<bool> {
-        if hash == 0 { return Ok(false); }
-        Ok(self.lock().execute(
-            "UPDATE video_metadata SET stash_phash = ?1 WHERE photo_id = ?2 AND stash_phash = 0
-             AND EXISTS (SELECT 1 FROM photos WHERE id = ?2 AND size = ?3 AND mod_time = ?4
-                         AND path = ?5 AND media_type = 1 AND missing = 0)",
-            params![hash as i64, photo.id, photo.size, photo.mod_time, photo.path],
-        )? == 1)
+        save_fingerprint(&self.lock(), photo, hash)
     }
 
     /// The cached stash-box phash for one video, or `None` if never computed.
@@ -457,6 +499,15 @@ impl Library {
     }
 }
 
+fn save_fingerprint(conn: &rusqlite::Connection, photo: &Photo, hash: u64) -> Result<bool> {
+    if hash == 0 { return Ok(false); }
+    Ok(conn.prepare_cached(
+        "UPDATE video_metadata SET stash_phash = ?1 WHERE photo_id = ?2 AND stash_phash = 0
+         AND EXISTS (SELECT 1 FROM photos WHERE id = ?2 AND size = ?3 AND mod_time = ?4
+                     AND path = ?5 AND media_type = 1 AND missing = 0)",
+    )?.execute(params![hash as i64, photo.id, photo.size, photo.mod_time, photo.path])? == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +599,33 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_import_preserves_existing_hashes_and_skips_conflicts() {
+        let (lib, folder) = setup();
+        let a = mk_video(&lib, folder, "a.mp4", 100, 1000);
+        let b = mk_video(&lib, folder, "b.mp4", 100, 1000);
+        let c = mk_video(&lib, folder, "c.mp4", 100, 1000);
+        let d = mk_video(&lib, folder, "d.mp4", 100, 1000);
+        mk_video(&lib, folder, "d.mp4", 100, 1000);
+        lib.set_stash_phash(b, 17).unwrap();
+        let file = |name: &str, hash| FileFingerprint {
+            basename: name.into(), size: 100, duration_ms: 1240, hash,
+        };
+        let files = [file("a.mp4", u64::MAX), file("b.mp4", 42), file("c.mp4", 3),
+            file("c.mp4", 4), file("d.mp4", 5), file("absent.mp4", 6)];
+        let run = |cancel| lib.import_stash_fingerprints(&files, || cancel, |_, _| {}).unwrap();
+        assert_eq!(run(true).matched, 0);
+        assert_eq!(run(false), ImportStats {
+            matched: 1, already_matched: 1, skipped_no_candidate: 1, skipped_ambiguous: 2,
+        });
+        assert_eq!(lib.cached_stash_phash(a).unwrap(), Some(u64::MAX));
+        assert!(lib.stash_match(a).unwrap().is_none());
+        assert_eq!(lib.cached_stash_phash(b).unwrap(), Some(17));
+        assert_eq!(lib.cached_stash_phash(c).unwrap(), None);
+        assert_eq!(lib.cached_stash_phash(d).unwrap(), None);
+        assert_eq!(run(false).matched, 0);
+    }
+
+    #[test]
     fn fingerprint_selection_limits_work_and_removes_duplicates() {
         use FingerprintScope as Scope;
         let (lib, first) = setup();
@@ -571,6 +649,9 @@ mod tests {
         assert_eq!(ids(&[Scope::VirtualAlbum(virtual_id)]), [a, c]);
         assert_eq!(ids(&[Scope::UnassignedDirectory("/lib".into())]), [c]);
         assert!(lib.videos_needing_stash_fingerprint(&[Scope::Library], || true).unwrap().is_empty());
+        lib.insert_stash_match(a, &scene("s1", "a.mp4", 100, 1000), "stash_local", None).unwrap();
+        assert_eq!(ids(&[Scope::Folder(first), Scope::Album(parent), Scope::Folder(third)]), [b, c, a]);
+        assert_eq!(ids(&[Scope::Library]), [b, c, a]);
         lib.set_stash_phash(a, 42).unwrap();
         assert_eq!(ids(&[Scope::Album(parent)]), [b]);
     }

@@ -16,6 +16,32 @@ use rusqlite::{Connection, OpenFlags, Result};
 /// this milestone, and is not returned.
 const STASHDB_ENDPOINT: &str = "https://stashdb.org/graphql";
 
+pub struct FileFingerprint {
+    pub basename: String,
+    pub size: i64,
+    pub duration_ms: i64,
+    pub hash: u64,
+}
+
+/// Read file fingerprints even when Stash has no scene ID for the file.
+pub fn read_file_fingerprints(path: &Path) -> Result<Vec<FileFingerprint>> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT f.basename, f.size, v.duration, ff.fingerprint
+         FROM files_fingerprints ff JOIN files f ON f.id = ff.file_id
+         JOIN video_files v ON v.file_id = f.id
+         WHERE ff.type = 'phash' AND typeof(ff.fingerprint) = 'integer' AND ff.fingerprint <> 0
+         AND f.size > 0 AND v.duration > 0 AND f.basename <> ''",
+    )?;
+    let rows = stmt.query_map([], |r| Ok(FileFingerprint {
+        basename: r.get(0)?,
+        size: r.get(1)?,
+        duration_ms: (r.get::<_, f64>(2)? * 1000.0).round() as i64,
+        hash: r.get::<_, i64>(3)? as u64,
+    }))?;
+    rows.collect()
+}
+
 /// One Stash scene that Stash already matched to a stashdb.org stash-box
 /// scene, with its primary video file's identifying facts and the scraped
 /// metadata.
@@ -182,6 +208,8 @@ mod tests {
                  INSERT INTO scenes_files VALUES(2, 20, 1);
                  INSERT INTO scenes_files VALUES(3, 30, 1);
                  INSERT INTO files_fingerprints VALUES(10, 'phash', -42);
+                 INSERT INTO files_fingerprints VALUES(20, 'phash', -17);
+                 INSERT INTO files_fingerprints VALUES(30, 'phash', 0);
                  INSERT INTO files_fingerprints VALUES(10, 'md5', 'deadbeef');
                  INSERT INTO scene_stash_ids VALUES(1, 'https://stashdb.org/graphql', 'stash-1');
                  INSERT INTO scene_stash_ids VALUES(3, 'https://fansdb.cc/graphql', 'fans-1');
@@ -196,6 +224,10 @@ mod tests {
         }
 
         let mut scenes = read_identified_scenes(&path).unwrap();
+        let files = read_file_fingerprints(&path).unwrap();
+        assert_eq!(files.len(), 2);
+        let b = files.iter().find(|f| f.basename == "b.mp4").unwrap();
+        assert_eq!((b.hash, b.size, b.duration_ms), ((-17i64) as u64, 2000, 30_000));
         let _ = std::fs::remove_file(&path);
 
         // Scene 2 (no scene_stash_ids row) and scene 3 (fansdb.cc, not

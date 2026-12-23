@@ -4,7 +4,7 @@
 //! as `src/ui/ptrjobs.rs`. See issue #42 on the "Stash metadata backfill"
 //! Gitea milestone.
 //!
-//! Local fingerprint generation and online identification support cancellation.
+//! Fingerprint import, generation and online identification support cancellation.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -101,13 +101,11 @@ impl StashJobs {
         });
     }
 
-    /// "Import Stash metadata…": read Stash's local SQLite database and
-    /// match it against the library. Prompts for the database path on
-    /// first use (or whenever the saved path no longer exists).
-    pub fn import_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Both local imports use the same read-only Stash database.
+    pub fn import_local(&mut self, fingerprints: bool, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self.shared.lib.get_setting(prefs::KEY_STASH_DB_PATH, "").unwrap_or_default();
         if !saved.trim().is_empty() && Path::new(&saved).is_file() {
-            self.run_local_import(PathBuf::from(saved), cx);
+            self.run_local_import(PathBuf::from(saved), fingerprints, cx);
             return;
         }
         let shared = self.shared.clone();
@@ -124,19 +122,41 @@ impl StashJobs {
                     return;
                 }
                 let _ = shared.lib.set_setting(prefs::KEY_STASH_DB_PATH, &path);
-                let _ = me.update(cx, |this, cx| this.run_local_import(PathBuf::from(path), cx));
+                let _ = me.update(cx, |this, cx| this.run_local_import(PathBuf::from(path), fingerprints, cx));
             }),
         );
     }
 
-    fn run_local_import(&mut self, db_path: PathBuf, cx: &mut Context<Self>) {
+    fn run_local_import(&mut self, db_path: PathBuf, fingerprints: bool, cx: &mut Context<Self>) {
         if !self.begin(cx) {
             return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if fingerprints {
+            self.fingerprint_cancel = Some((cancel.clone(), "Cancel fingerprint import"));
+            cx.emit(StashEvent::Status("Reading fingerprints from Stash…".into()));
         }
         let lib = self.shared.lib.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = (|| -> Result<String, String> {
+                if fingerprints {
+                    let files = stashapp_db::read_file_fingerprints(&db_path).map_err(|e| e.to_string())?;
+                    let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
+                    let stats = lib.import_stash_fingerprints(&files, &cancelled, |done, total| {
+                        let text = if done == total {
+                            "Saving Stash fingerprints…".to_string()
+                        } else {
+                            format!("Checking Stash fingerprints: {done}/{total}")
+                        };
+                        let _ = tx.send_blocking(Msg::Status(text));
+                    }).map_err(|e| e.to_string())?;
+                    let state = if cancelled() { "cancelled" } else { "complete" };
+                    return Ok(format!(
+                        "Fingerprint import {state}: {} saved, {} unchanged, {} without a file, {} ambiguous.",
+                        stats.matched, stats.already_matched, stats.skipped_no_candidate, stats.skipped_ambiguous
+                    ));
+                }
                 let scenes = stashapp_db::read_identified_scenes(&db_path).map_err(|e| e.to_string())?;
                 let total = scenes.len();
                 let _ = tx.send_blocking(Msg::Status(format!("Matching 0/{total} from Stash")));
