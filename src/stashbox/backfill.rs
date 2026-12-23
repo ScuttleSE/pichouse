@@ -2,7 +2,7 @@
 //! Stash's own local database never matched. See issue #41 on the "Stash
 //! metadata backfill" Gitea milestone.
 
-use crate::db::{FingerprintScope, Library, LookupMode, LookupResult};
+use crate::db::{FingerprintScope, Library, LookupMode, LookupResult, StashCandidate};
 use crate::model::Photo;
 use crate::stashapp_db::StashScene;
 
@@ -84,19 +84,10 @@ pub fn run(
         };
         // Save the complete response. Cancellation stops the next batch.
         for ((photo, hash, duration_ms), candidates) in chunk.iter().zip(results) {
-            match best_match(*hash, *duration_ms, &candidates) {
-                Some((candidate, distance, fingerprint_ms)) => {
-                    let scene = to_stash_scene(candidate, fingerprint_ms);
-                    if lib.record_stash_lookup(photo, *hash, LookupResult::Matched(&scene, distance, candidate.duration_ms))
-                        .map_err(|e| e.to_string())? {
-                        stats.matched += 1;
-                    }
-                }
-                None => {
-                    if lib.record_stash_lookup(photo, *hash, LookupResult::NoMatch).map_err(|e| e.to_string())? {
-                        stats.unmatched += 1;
-                    }
-                }
+            let choices = best_candidates(*hash, *duration_ms, &candidates);
+            let result = if choices.is_empty() { LookupResult::NoMatch } else { LookupResult::Candidates(&choices) };
+            if lib.record_stash_lookup(photo, *hash, result).map_err(|e| e.to_string())? {
+                if choices.is_empty() { stats.unmatched += 1; } else { stats.matched += 1; }
             }
             done += 1;
             on_progress(BackfillPhase::Matching, done, matching_total);
@@ -130,19 +121,19 @@ pub fn matching_fingerprint(hash: u64, local_ms: i64, scene: &ScrapedScene) -> O
         .min_by_key(|(distance, ms)| (*distance, local_ms.abs_diff(*ms)))
 }
 
-pub fn best_match(hash: u64, local_ms: i64, candidates: &[ScrapedScene]) -> Option<(&ScrapedScene, u32, i64)> {
-    let mut best = None;
-    let mut lowest = HAMMING_THRESHOLD + 1;
-    for scene in candidates {
-        let Some((distance, ms)) = matching_fingerprint(hash, local_ms, scene) else { continue };
-        if distance < lowest {
-            lowest = distance;
-            best = Some((scene, distance, ms));
-        } else if distance == lowest && best.is_some_and(|(other, _, _)| other.id != scene.id) {
-            best = None;
-        }
-    }
-    best
+/// Keep one entry per scene at the lowest valid distance. API order can change.
+pub fn best_candidates(hash: u64, local_ms: i64, candidates: &[ScrapedScene]) -> Vec<StashCandidate> {
+    let mut valid: Vec<_> = candidates.iter().filter_map(|scene| {
+        let (distance, ms) = matching_fingerprint(hash, local_ms, scene)?;
+        Some((scene, distance, ms))
+    }).collect();
+    let Some(lowest) = valid.iter().map(|(_, d, _)| *d).min() else { return Vec::new() };
+    valid.retain(|(_, d, _)| *d == lowest);
+    valid.sort_by(|a, b| a.0.id.cmp(&b.0.id).then_with(|| local_ms.abs_diff(a.2).cmp(&local_ms.abs_diff(b.2))));
+    valid.dedup_by(|a, b| a.0.id == b.0.id);
+    valid.into_iter().map(|(scene, distance, ms)| StashCandidate {
+        scene: to_stash_scene(scene, ms), distance, scene_ms: scene.duration_ms,
+    }).collect()
 }
 
 /// Keep the duration of the selected fingerprint separate from the scene duration.
@@ -184,21 +175,22 @@ mod tests {
     }
 
     #[test]
-    fn three_exact_hits_with_two_plausible_scenes_do_not_select_a_winner() {
+    fn three_exact_hits_keep_only_the_two_with_valid_durations() {
         let candidates = [2301, 1573, 1573].into_iter().enumerate().map(|(i, seconds)| {
             let mut scene = scraped(&i.to_string(), vec![42]);
             scene.phashes[0].duration_ms = 1_573_000;
             scene.duration_ms = Some(seconds * 1000);
             scene
         }).collect::<Vec<_>>();
-        assert!(best_match(42, 1_573_890, &candidates).is_none());
-        assert_eq!(best_match(42, 1_573_890, &candidates[..2]).unwrap().0.id, "1");
+        let choices = best_candidates(42, 1_573_890, &candidates);
+        assert_eq!(choices.iter().map(|c| c.scene.stash_id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+        assert_eq!(best_candidates(42, 1_573_890, &candidates[..2])[0].scene.stash_id, "1");
     }
 
     #[test]
     fn duration_boundary_and_ambiguous_scenes() {
         let candidates = [scraped("a", vec![1]), scraped("b", vec![1])];
-        assert!(best_match(1, 120_000, &candidates).is_none());
+        assert_eq!(best_candidates(1, 120_000, &candidates).len(), 2);
         let scene = &candidates[0];
         assert!(matching_fingerprint(1, 0, scene).is_none());
         assert!(matching_fingerprint(1, 122_000, scene).is_some());
@@ -208,26 +200,27 @@ mod tests {
 
     #[test]
     fn accepts_eight_different_bits_and_rejects_nine() {
-        assert_eq!(best_match(0, 120_000, &[scraped("eight", vec![0xff])]).unwrap().1, 8);
-        assert!(best_match(0, 120_000, &[scraped("nine", vec![0x1ff])]).is_none());
+        assert_eq!(best_candidates(0, 120_000, &[scraped("eight", vec![0xff])])[0].distance, 8);
+        assert!(best_candidates(0, 120_000, &[scraped("nine", vec![0x1ff])]).is_empty());
     }
 
     #[test]
     fn picks_the_closest_candidate_within_the_threshold() {
-        let candidates = vec![scraped("far", vec![u64::MAX]), scraped("close", vec![0b1])];
-        let (scene, distance, _) = best_match(0, 120_000, &candidates).unwrap();
-        assert_eq!(scene.id, "close");
-        assert_eq!(distance, 1);
+        let candidates = vec![scraped("far", vec![3]), scraped("close", vec![1, 2]), scraped("close", vec![1])];
+        let choices = best_candidates(0, 120_000, &candidates);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].scene.stash_id, "close");
+        assert_eq!(choices[0].distance, 1);
     }
 
     #[test]
     fn no_candidate_within_the_threshold_is_none() {
         let candidates = vec![scraped("far", vec![u64::MAX])];
-        assert!(best_match(0, 120_000, &candidates).is_none());
+        assert!(best_candidates(0, 120_000, &candidates).is_empty());
     }
 
     #[test]
     fn empty_candidates_is_none() {
-        assert!(best_match(0, 120_000, &[]).is_none());
+        assert!(best_candidates(0, 120_000, &[]).is_empty());
     }
 }

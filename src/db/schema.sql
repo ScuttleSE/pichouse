@@ -113,6 +113,26 @@ CREATE TABLE IF NOT EXISTS stash_lookups (
     result TEXT NOT NULL CHECK(result IN ('Matched', 'No match', 'Rejected', 'API error'))
 );
 
+-- A tie has no selected scene. Keep all choices until the user decides.
+CREATE TABLE IF NOT EXISTS stash_candidates (
+    photo_id INTEGER NOT NULL REFERENCES stash_lookups(photo_id) ON DELETE CASCADE,
+    stash_scene_id TEXT NOT NULL,
+    title TEXT,
+    studio TEXT,
+    release_date TEXT,
+    performers TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    distance INTEGER NOT NULL,
+    fingerprint_duration_ms INTEGER NOT NULL,
+    scene_duration_ms INTEGER,
+    PRIMARY KEY (photo_id, stash_scene_id)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS stash_clear_candidates AFTER INSERT ON stash_matches
+BEGIN
+    DELETE FROM stash_candidates WHERE photo_id = NEW.photo_id;
+END;
+
 CREATE TRIGGER IF NOT EXISTS stash_lookup_matched AFTER INSERT ON stash_matches
 WHEN NEW.source = 'stashdb_api'
 BEGIN

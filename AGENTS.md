@@ -645,7 +645,8 @@ Do not record a local fingerprint or a cancelled request as a failed lookup. Dis
 Use the poster worker for the local video. Request the remote cover only when the user selects **Load preview**.
 Keep the API key on the GraphQL request. Check the scene ID before each decision.
 Use `stashbox::durations_match` even for distance zero. Keep each PHASH with its file duration. Check the scene duration when available.
-Reject ties between different scenes. Check older pending matches with **Load preview** before acceptance.
+Keep distinct scenes at the lowest valid distance. Store ties in `stash_candidates` until the user accepts one scene or rejects all choices.
+Keep the original lookup time when the user makes a decision. Check older pending matches with **Check candidates** before acceptance.
 
 ## PTR tag database
 
