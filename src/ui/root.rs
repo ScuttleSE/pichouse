@@ -1027,7 +1027,7 @@ impl Root {
         let me = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let pending = lib.unconfirmed_stashdb_api_matches().unwrap_or_default();
-            let mut body = div().flex().flex_col().gap_2().py_2().max_h(px(420.0)).overflow_y_scroll();
+            let mut body = div().id("stash-review-scroll").flex().flex_col().gap_2().py_2().max_h(px(420.0)).overflow_y_scroll();
             if pending.is_empty() {
                 body = body.child(
                     div().text_color(rgb(0x888888)).child("No pending stashdb.org matches to review."),
@@ -1059,7 +1059,7 @@ impl Root {
                                 )),
                             ),
                         )
-                        .child(Button::new(("stash-accept", photo_id)).label("Accept").on_click(
+                        .child(Button::new(("stash-accept", photo_id as usize)).label("Accept").on_click(
                             move |_, window, cx| {
                                 let _ = lib.confirm_stash_match(photo_id);
                                 let _ = me.update(cx, |r, cx| {
@@ -1068,7 +1068,7 @@ impl Root {
                                 window.refresh();
                             },
                         ))
-                        .child(Button::new(("stash-reject", photo_id)).danger().label("Reject").on_click(
+                        .child(Button::new(("stash-reject", photo_id as usize)).danger().label("Reject").on_click(
                             move |_, window, cx| {
                                 let _ = lib2.reject_stash_match(photo_id);
                                 let _ = me2.update(cx, |r, cx| {
