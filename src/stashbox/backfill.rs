@@ -44,6 +44,7 @@ pub enum BackfillPhase {
 pub fn run(
     lib: &Library,
     client: &Client,
+    cancelled: &dyn Fn() -> bool,
     mut on_progress: impl FnMut(BackfillPhase, usize, usize),
 ) -> std::result::Result<BackfillStats, String> {
     let videos = lib.videos_without_stash_match().map_err(|e| e.to_string())?;
@@ -52,7 +53,8 @@ pub fn run(
 
     let mut hashed: Vec<(Photo, u64)> = Vec::new();
     for (i, photo) in videos.iter().enumerate() {
-        match phash_for(lib, photo) {
+        if cancelled() { return Err("Identification cancelled".into()); }
+        match phash_for(lib, photo, cancelled) {
             Some(h) => hashed.push((photo.clone(), h)),
             None => stats.hash_errors += 1,
         }
@@ -63,8 +65,9 @@ pub fn run(
     let mut done = 0usize;
     for chunk in hashed.chunks(BATCH_SIZE) {
         let hashes: Vec<u64> = chunk.iter().map(|(_, h)| *h).collect();
-        let results = client.find_by_fingerprints(&hashes).map_err(|e| e.to_string())?;
+        let results = client.find_cancellable(&hashes, cancelled).map_err(|e| e.to_string())?;
         for ((photo, hash), candidates) in chunk.iter().zip(results) {
+            if cancelled() { return Err("Identification cancelled".into()); }
             match best_match(*hash, &candidates) {
                 Some((scene, distance)) => {
                     lib.insert_stash_match(photo.id, &scene, "stashdb_api", Some(distance))
@@ -82,7 +85,7 @@ pub fn run(
 
 /// Compute (and cache) one video's stash-box phash. Logs and returns
 /// `None` on failure, rather than failing the whole run.
-fn phash_for(lib: &Library, photo: &Photo) -> Option<u64> {
+fn phash_for(lib: &Library, photo: &Photo, cancelled: &dyn Fn() -> bool) -> Option<u64> {
     if let Ok(Some(h)) = lib.cached_stash_phash(photo.id) {
         return Some(h);
     }
@@ -92,11 +95,12 @@ fn phash_for(lib: &Library, photo: &Photo) -> Option<u64> {
         .get(&photo.id)
         .copied()
         .unwrap_or(0);
-    match pichouse_playback::stashphash::video_phash(std::path::Path::new(&photo.path), duration_ms) {
+    match pichouse_playback::stashphash::video_phash_cancellable(std::path::Path::new(&photo.path), duration_ms, cancelled) {
         Ok(h) => {
             let _ = lib.set_stash_phash(photo.id, h);
             Some(h)
         }
+        Err(_) if cancelled() => None,
         Err(e) => {
             log::warn!("stash phash for {}: {e:#}", photo.path);
             None

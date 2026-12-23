@@ -494,14 +494,20 @@ Select **Tools → Stash fingerprint statistics…** to check the current profil
 The teal fingerprint on a video thumbnail indicates a saved Stash fingerprint. The purple **S** indicates a metadata match.
 A video can have either badge or both. **Pic Info** shows the fingerprint in hexadecimal.
 
-Select **Tools → Generate Stash fingerprints…** to process videos locally with FFmpeg. This command makes no StashDB requests.
-It includes matched videos and skips saved fingerprints. Videos without a positive duration must wait for metadata extraction.
+Right-click a folder, album or virtual album in the sidebar. Select **Generate Stash fingerprints**.
+You can select multiple items. A folder includes its own files. An album includes its subalbums.
+Virtual albums use their current membership. Each video runs once, even if several selected items contain it.
+For the full profile, select **Tools → Generate Stash fingerprints for entire library…**. Confirm the operation.
+
+FFmpeg processes videos locally. This command makes no StashDB requests.
+It includes videos with local Stash metadata and skips saved fingerprints. Videos without a positive duration must wait for metadata extraction.
 The status bar shows progress. Select **Cancel fingerprints** to stop after the current FFmpeg operation.
 The next run keeps completed results. The grid refreshes when the job ends.
 
 The virtual album rule **Has Stash fingerprint** applies only to videos.
 To find videos ready for identification, require both **Has Stash fingerprint → Yes** and **Has Stash metadata → No**.
 The online action below applies to the full profile, regardless of the selected album.
+Select **Cancel identification** in the status bar to stop hashing or online identification. An active HTTP request can finish first.
 
 ### Import and verification
 

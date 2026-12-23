@@ -307,7 +307,7 @@ impl Library {
     }
 
     /// The member-id SQL of a virtual album and its bound values.
-    fn virtual_album_member_sql(
+    pub(super) fn virtual_album_member_sql(
         &self,
         album_id: i64,
     ) -> Result<(String, Vec<Box<dyn rusqlite::ToSql>>)> {

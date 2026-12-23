@@ -237,6 +237,9 @@ impl Root {
             }),
             cx.subscribe_in(&sidebar, window, |this, _, ev: &SidebarEvent, window, cx| match ev {
                 SidebarEvent::Status(text) => this.set_message(text.clone(), cx),
+                SidebarEvent::GenerateFingerprints(scopes) => {
+                    this.stash.update(cx, |s, cx| s.generate_fingerprints(scopes.clone(), cx));
+                }
                 SidebarEvent::Select(src, name) => {
                     this.show_dedup = false;
                     this.title = name.clone();
@@ -906,8 +909,13 @@ impl Root {
                 r.stash.update(cx, |s, cx| s.import_local(window, cx));
             }))
             .item(item("Stash fingerprint statistics…", |r, window, cx| r.fingerprint_stats(window, cx)))
-            .item(item("Generate Stash fingerprints…", |r, _, cx| {
-                r.stash.update(cx, |s, cx| s.generate_fingerprints(cx));
+            .item(item("Generate Stash fingerprints for entire library…", |r, window, cx| {
+                let stash = r.stash.downgrade();
+                crate::sidebar_dialogs::confirm_dialog(window, cx, "Generate fingerprints for the entire library?",
+                    "This processes all eligible videos in this profile. For a smaller job, right-click a folder or album instead.".into(),
+                    "Generate", std::rc::Rc::new(move |_, cx| {
+                        let _ = stash.update(cx, |s, cx| s.generate_fingerprints(vec![pichouse::db::FingerprintScope::Library], cx));
+                    }));
             }))
             .item(item("Identify remaining via stashdb.org…", |r, window, cx| {
                 r.stash.update(cx, |s, cx| s.backfill_remaining(window, cx));
@@ -1265,13 +1273,13 @@ impl Root {
             .border_color(rgb(0x303036))
             .child(div().flex_1().child(text))
             .child(if self.media_cancel.is_some() { self.media_progress.clone() } else { self.message.clone() })
-            .when_some(self.stash.read(cx).fingerprint_cancel(), |d, cancel| {
+            .when_some(self.stash.read(cx).fingerprint_cancel(), |d, (cancel, label)| {
                 d.child(div().id("cancel-stash-fingerprints").ml_2().px_2().rounded_sm().cursor_pointer()
                     .bg(rgb(0x2c2c33)).hover(|d| d.bg(rgb(0x3a3a44)))
                     .on_click(cx.listener(move |r, _, _, cx| {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                        r.set_message("Cancelling Stash fingerprints…".into(), cx);
-                    })).child("Cancel fingerprints"))
+                        r.set_message("Cancelling the Stash job…".into(), cx);
+                    })).child(label))
             })
             .when_some(self.media_cancel.clone(), |d, cancel| {
                 d.child(div().id("cancel-media-check").ml_2().px_2().rounded_sm().cursor_pointer()

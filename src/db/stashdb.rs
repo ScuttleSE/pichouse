@@ -50,6 +50,15 @@ pub struct StashBadges {
     pub fingerprinted: HashSet<i64>,
 }
 
+#[derive(Clone, Debug)]
+pub enum FingerprintScope {
+    Library,
+    Folder(i64),
+    Album(i64),
+    VirtualAlbum(i64),
+    UnassignedDirectory(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct FingerprintStats {
     pub total: usize,
@@ -296,16 +305,51 @@ impl Library {
     }
 
     /// Include matched videos. A video with no duration must wait for the metadata worker.
-    pub fn videos_needing_stash_fingerprint(&self) -> Result<Vec<(Photo, i64)>> {
-        let conn = self.read_lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PHOTO_COLS}, v.duration_ms AS fingerprint_duration FROM photos p
-             JOIN video_metadata v ON v.photo_id = p.id
-             WHERE p.media_type = 1 AND p.missing = 0 AND v.stash_phash = 0 AND v.duration_ms > 0
-             ORDER BY p.id"
-        ))?;
-        let rows = stmt.query_map([], |r| Ok((map_photo(r)?, r.get("fingerprint_duration")?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    pub fn videos_needing_stash_fingerprint(
+        &self,
+        scopes: &[FingerprintScope],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<(Photo, i64)>> {
+        let mut videos = Vec::new();
+        let mut seen = HashSet::new();
+        for scope in scopes {
+            if cancelled() { break; }
+            let (filter, args): (String, Vec<Box<dyn rusqlite::ToSql>>) = match scope {
+                FingerprintScope::Library => ("1".into(), vec![]),
+                FingerprintScope::Folder(id) => ("p.folder_id = ?".into(), vec![Box::new(*id)]),
+                FingerprintScope::Album(id) => (
+                    "p.folder_id IN (WITH RECURSIVE tree(id) AS (
+                        SELECT ? UNION SELECT a.id FROM albums a JOIN tree t ON a.parent_id = t.id
+                     ) SELECT folder_id FROM album_folders WHERE album_id IN (SELECT id FROM tree))".into(),
+                    vec![Box::new(*id)],
+                ),
+                FingerprintScope::VirtualAlbum(id) => {
+                    let (sql, params) = self.virtual_album_member_sql(*id)?;
+                    (format!("p.id IN ({sql})"), params)
+                }
+                FingerprintScope::UnassignedDirectory(path) => (
+                    "p.folder_id IN (SELECT f.id FROM folders f WHERE (f.path = ? OR instr(f.path, ?) = 1)
+                     AND NOT EXISTS (SELECT 1 FROM album_folders af WHERE af.folder_id = f.id))".into(),
+                    vec![Box::new(path.clone()), Box::new(super::library::descendant_prefix(path))],
+                ),
+            };
+            let conn = self.read_lock();
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {PHOTO_COLS}, v.duration_ms AS fingerprint_duration FROM photos p
+                 JOIN video_metadata v ON v.photo_id = p.id
+                 WHERE p.media_type = 1 AND p.missing = 0 AND v.stash_phash = 0 AND v.duration_ms > 0
+                 AND ({filter}) ORDER BY p.id"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
+                Ok((map_photo(r)?, r.get::<_, i64>("fingerprint_duration")?))
+            })?;
+            for row in rows {
+                if cancelled() { break; }
+                let item = row?;
+                if seen.insert(item.0.id) { videos.push(item); }
+            }
+        }
+        Ok(videos)
     }
 
     /// Discard the result if the library changed while FFmpeg read the video.
@@ -489,7 +533,7 @@ mod tests {
         assert_eq!(lib.stash_fingerprint_stats().unwrap(), FingerprintStats {
             total: 3, cached: 1, matched: 1, ready: 1, no_duration: 1,
         });
-        let queue = lib.videos_needing_stash_fingerprint().unwrap();
+        let queue = lib.videos_needing_stash_fingerprint(&[FingerprintScope::Library], || false).unwrap();
         assert_eq!(queue.len(), 1);
         let (photo, duration) = &queue[0];
         assert_eq!((photo.id, *duration), (a, 1000));
@@ -499,8 +543,36 @@ mod tests {
         assert!(lib.save_stash_fingerprint(photo, 42).unwrap());
         assert!(!lib.save_stash_fingerprint(photo, 43).unwrap());
         assert_eq!(lib.cached_stash_phash(a).unwrap(), Some(42));
-        assert!(lib.videos_needing_stash_fingerprint().unwrap().is_empty());
+        assert!(lib.videos_needing_stash_fingerprint(&[FingerprintScope::Library], || false).unwrap().is_empty());
         assert_eq!(lib.stash_fingerprint_stats().unwrap().cached, 2);
+    }
+
+    #[test]
+    fn fingerprint_selection_limits_work_and_removes_duplicates() {
+        use FingerprintScope as Scope;
+        let (lib, first) = setup();
+        let second = lib.upsert_folder(&Folder { path: "/lib/second".into(), ..Default::default() }).unwrap();
+        let third = lib.upsert_folder(&Folder { path: "/lib/third".into(), ..Default::default() }).unwrap();
+        let a = mk_video(&lib, first, "a.mp4", 100, 1000);
+        let b = mk_video(&lib, second, "b.mp4", 100, 1000);
+        let c = mk_video(&lib, third, "c.mp4", 100, 1000);
+        let parent = lib.create_album("Parent", 0).unwrap();
+        let child = lib.create_album("Child", parent).unwrap();
+        lib.add_folder_to_album(first, parent).unwrap();
+        lib.add_folder_to_album(second, child).unwrap();
+        let virtual_id = lib.create_virtual_album("Pinned", 0).unwrap();
+        lib.add_photos_to_virtual_album(virtual_id, &[a, c]).unwrap();
+        let ids = |scopes: &[Scope]| lib.videos_needing_stash_fingerprint(scopes, || false).unwrap()
+            .into_iter().map(|(p, _)| p.id).collect::<Vec<_>>();
+        assert!(ids(&[]).is_empty());
+        assert_eq!(ids(&[Scope::Folder(first)]), [a]);
+        assert_eq!(ids(&[Scope::Album(child)]), [b]);
+        assert_eq!(ids(&[Scope::Album(parent), Scope::Folder(second)]), [a, b]);
+        assert_eq!(ids(&[Scope::VirtualAlbum(virtual_id)]), [a, c]);
+        assert_eq!(ids(&[Scope::UnassignedDirectory("/lib".into())]), [c]);
+        assert!(lib.videos_needing_stash_fingerprint(&[Scope::Library], || true).unwrap().is_empty());
+        lib.set_stash_phash(a, 42).unwrap();
+        assert_eq!(ids(&[Scope::Album(parent)]), [b]);
     }
 
     #[test]

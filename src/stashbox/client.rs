@@ -29,6 +29,7 @@ fn request_delay(last: Option<Instant>, now: Instant) -> Duration {
 /// A stashdb.org client error.
 #[derive(Debug)]
 pub enum Error {
+    Cancelled,
     Http(reqwest::Error),
     /// A non-2xx HTTP status, with a short excerpt of the body.
     Status(u16, String),
@@ -40,6 +41,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Error::Cancelled => f.write_str("Identification cancelled"),
             Error::Http(e) => write!(f, "http: {e}"),
             Error::Status(code, body) => write!(f, "stashdb.org http {code}: {body}"),
             Error::GraphQl(msg) => write!(f, "stashdb.org: {msg}"),
@@ -98,7 +100,11 @@ impl Client {
     /// Batched `findScenesBySceneFingerprints`: one 64-bit phash per video
     /// in, one candidate-scene list per video out, in the same order.
     pub fn find_by_fingerprints(&self, hashes: &[u64]) -> Result<Vec<Vec<ScrapedScene>>> {
-        Self::query_batches(hashes, |batch| self.find_batch(batch))
+        self.find_cancellable(hashes, &|| false)
+    }
+
+    pub(super) fn find_cancellable(&self, hashes: &[u64], cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<ScrapedScene>>> {
+        Self::query_batches(hashes, |batch| self.find_batch(batch, cancelled))
     }
 
     fn query_batches(
@@ -112,7 +118,7 @@ impl Client {
         Ok(results)
     }
 
-    fn find_batch(&self, hashes: &[u64]) -> Result<Vec<Vec<ScrapedScene>>> {
+    fn find_batch(&self, hashes: &[u64], cancelled: &dyn Fn() -> bool) -> Result<Vec<Vec<ScrapedScene>>> {
         // One single-element inner list per video: this milestone only
         // ever queries by one algorithm (PHASH), one hash per video.
         let fingerprints: Vec<_> = hashes
@@ -128,6 +134,7 @@ impl Client {
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
+        if cancelled() { return Err(Error::Cancelled); }
         *last = Some(Instant::now());
         let resp = request.send()?;
         let status = resp.status();
@@ -246,6 +253,12 @@ impl From<RawScene> for ScrapedScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_lookup_stops_before_the_request() {
+        let client = Client::new("").unwrap();
+        assert!(matches!(client.find_cancellable(&[1], &|| true), Err(Error::Cancelled)));
+    }
 
     #[test]
     fn fingerprint_batches_keep_the_final_partial_batch() {

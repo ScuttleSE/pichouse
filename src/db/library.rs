@@ -1809,7 +1809,7 @@ impl Library {
 }
 
 /// The text that starts the path of every descendant of `dir`.
-fn descendant_prefix(dir: &str) -> String {
+pub(super) fn descendant_prefix(dir: &str) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     format!("{}{sep}", dir.trim_end_matches(sep))
 }

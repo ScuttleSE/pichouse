@@ -4,7 +4,7 @@
 //! as `src/ui/ptrjobs.rs`. See issue #42 on the "Stash metadata backfill"
 //! Gitea milestone.
 //!
-//! Only the local fingerprint job supports cancellation.
+//! Local fingerprint generation and online identification support cancellation.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::*;
-use pichouse::db::Library;
+use pichouse::db::{FingerprintScope, Library};
 use pichouse::prefs;
 use pichouse::stashapp_db;
 use pichouse::stashbox::backfill::{self, BackfillPhase};
@@ -37,7 +37,7 @@ pub struct StashJobs {
     shared: Arc<Shared>,
     tx: async_channel::Sender<Msg>,
     running: bool,
-    fingerprint_cancel: Option<Arc<AtomicBool>>,
+    fingerprint_cancel: Option<(Arc<AtomicBool>, &'static str)>,
     _reader: Task<()>,
 }
 
@@ -82,19 +82,19 @@ impl StashJobs {
         true
     }
 
-    pub fn fingerprint_cancel(&self) -> Option<Arc<AtomicBool>> {
+    pub fn fingerprint_cancel(&self) -> Option<(Arc<AtomicBool>, &'static str)> {
         self.fingerprint_cancel.clone()
     }
 
-    pub fn generate_fingerprints(&mut self, cx: &mut Context<Self>) {
+    pub fn generate_fingerprints(&mut self, scopes: Vec<FingerprintScope>, cx: &mut Context<Self>) {
         if !self.begin(cx) { return; }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fingerprint_cancel = Some(cancel.clone());
+        self.fingerprint_cancel = Some((cancel.clone(), "Cancel fingerprints"));
         cx.emit(StashEvent::Status("Finding videos without Stash fingerprints…".into()));
         let lib = self.shared.lib.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = generate_local(&lib, &cancel, &tx);
+            let result = generate_local(&lib, &scopes, &cancel, &tx);
             let text = result.unwrap_or_else(|e| format!("Fingerprint generation stopped: {e}"));
             let _ = tx.send_blocking(Msg::Status(text));
             let _ = tx.send_blocking(Msg::Finished);
@@ -187,18 +187,26 @@ impl StashJobs {
         if !self.begin(cx) {
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.fingerprint_cancel = Some((cancel.clone(), "Cancel identification"));
+        cx.emit(StashEvent::Status("Finding unmatched videos in the library…".into()));
         let lib = self.shared.lib.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = (|| -> Result<String, String> {
                 let client = Client::new(&api_key).map_err(|e| e.to_string())?;
-                let stats = backfill::run(&lib, &client, |phase, done, total| {
+                let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
+                let stats = backfill::run(&lib, &client, &cancelled, |phase, done, total| {
                     let label = match phase {
                         BackfillPhase::Hashing => "Hashing",
                         BackfillPhase::Matching => "Matching",
                     };
                     let _ = tx.send_blocking(Msg::Status(format!("{label} {done}/{total}")));
-                })?;
+                });
+                if cancelled() {
+                    return Ok("Identification cancelled. Saved fingerprints and matches remain available.".into());
+                }
+                let stats = stats?;
                 Ok(format!(
                     "stashdb.org: matched {} (pending review), {} unmatched, {} could not be hashed.",
                     stats.matched, stats.unmatched, stats.hash_errors
@@ -213,14 +221,15 @@ impl StashJobs {
 
 fn generate_local(
     lib: &Library,
+    scopes: &[FingerprintScope],
     cancel: &AtomicBool,
     tx: &async_channel::Sender<Msg>,
 ) -> pichouse::db::Result<String> {
-    let videos = lib.videos_needing_stash_fingerprint()?;
+    let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
+    let videos = lib.videos_needing_stash_fingerprint(scopes, &cancelled)?;
     let total = videos.len();
     let mut saved = 0;
     let mut skipped = 0;
-    let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
     for (i, (photo, duration)) in videos.into_iter().enumerate() {
         if cancelled() { break; }
         let _ = tx.send_blocking(Msg::Status(format!("Stash fingerprints: {i}/{total} complete, {skipped} skipped")));
@@ -238,9 +247,7 @@ fn generate_local(
         }
     }
     let state = if cancelled() { "cancelled" } else { "complete" };
-    let stats = lib.stash_fingerprint_stats()?;
-    Ok(format!("Stash fingerprints {state}: {saved} saved, {skipped} skipped, {} still missing.",
-        stats.total - stats.cached))
+    Ok(format!("Stash fingerprints {state}: {saved} saved, {skipped} skipped out of {total} eligible videos."))
 }
 
 /// A candidate's stash-box phash for [`Library::import_stash_scenes`]'s

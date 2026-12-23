@@ -12,6 +12,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use pichouse::db::FingerprintScope;
 use pichouse::model::{Album, AlbumKind, Folder, VirtualAlbum};
 
 use crate::dnd::DraggedPhotos;
@@ -51,6 +52,16 @@ enum Key {
 }
 
 impl Key {
+    fn fingerprint_scope(&self) -> Option<FingerprintScope> {
+        match self {
+            Key::Folder(id) => Some(FingerprintScope::Folder(*id)),
+            Key::Album(id) => Some(FingerprintScope::Album(*id)),
+            Key::VAlbum(id) => Some(FingerprintScope::VirtualAlbum(*id)),
+            Key::NfDir(path) => Some(FingerprintScope::UnassignedDirectory(path.clone())),
+            _ => None,
+        }
+    }
+
     /// The node id. It matches the GTK sidebar ids.
     fn id(&self) -> String {
         match self {
@@ -212,6 +223,7 @@ struct TreeData {
 
 pub enum SidebarEvent {
     Status(String),
+    GenerateFingerprints(Vec<FingerprintScope>),
     Select(Source, String),
     /// Show the photos under a directory. The root loads them with
     /// `Library::photos_under_dir(path, unassigned_only)`.
@@ -1328,6 +1340,11 @@ impl Sidebar {
             return Self::selection_menu(sb, menu, window, cx);
         }
         let mut menu = menu;
+        if let Some(scope) = key.fingerprint_scope() {
+            menu = menu.item(mi(&sb, "Generate Stash fingerprints", move |_, _, cx| {
+                cx.emit(SidebarEvent::GenerateFingerprints(vec![scope.clone()]));
+            }));
+        }
         match key.clone() {
             Key::Header("Albums") | Key::Header("New folders") => {
                 menu = menu.item(mi(&sb, "New Album…", |s, w, cx| s.prompt_create_album(0, w, cx)));
