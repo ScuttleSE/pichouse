@@ -419,6 +419,8 @@ The toolbar **Full check** checks the library against the disk. Use the **Tools*
 Expand the arrow to filter by video playback, image decoding, metadata, thumbnail or read errors.
 The total counts each file once. A file can appear in several categories. **Missing Files** remains separate.
 Use **Photos** or **Videos** to narrow the results. Select one file to see its errors in **Pic Info**.
+Select **Copy errors** to copy all messages for that file. Each **Pic Info** field also has a copy button.
+To copy part of a value or tag, select the text and press **Ctrl+C**. Use **Ctrl+V** in an editable field.
 
 Pichouse also records errors during normal use. A missing decoder or a temporary read error can prevent playback of a valid file.
 A successful retry clears the corresponding error. Only a full check clears a stream error from a previous full check.
@@ -440,6 +442,9 @@ For AVI, WMV, MPG, MPEG and FLV, Pichouse loads the system FFmpeg libraries when
 The rolling build requires the FFmpeg 7 library versions from Debian 13. Install the `ffmpeg` package for these libraries and `ffprobe`.
 Pichouse reads the original file directly. It uses VA-API when available and supports software decoding.
 Alhazen controls playback and audio synchronization. A missing index can slow seeks on a NAS.
+For other video formats, Pichouse tries Alhazen first. If Alhazen rejects the container at open, Pichouse tries the FFmpeg libraries once.
+The viewer, thumbnails, timeline previews and frame extraction use this rule. If both readers fail, Pichouse reports both errors.
+The retry does not change the file. It cannot restore missing video data.
 For builds, install `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev` and `libswresample-dev`.
 
 Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New Files.

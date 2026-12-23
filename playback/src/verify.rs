@@ -108,7 +108,7 @@ fn decode_all(path: &Path, cancelled: impl Fn() -> bool) -> Result<Option<String
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,avi,asf,mpeg,flv",
+            crate::metadata::LOCAL_FORMATS,
             "-threads",
             "2",
             "-i",
