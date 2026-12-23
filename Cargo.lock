@@ -5708,6 +5708,8 @@ version = "0.1.0"
 dependencies = [
  "alhazen-core",
  "anyhow",
+ "fast_image_resize 4.2.3",
+ "image",
  "serde_json",
 ]
 

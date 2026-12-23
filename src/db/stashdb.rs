@@ -9,8 +9,9 @@ use crate::stashapp_db::StashScene;
 
 use super::{library::map_photo, library::now, Library, Result};
 
-const PHOTO_COLS: &str = "id, folder_id, path, filename, size, mod_time, taken_at, \
-     width, height, hash, thumb_ready, orientation, ai_status, scan_state, missing, added_at, phash, skip_face_scan, media_type";
+const PHOTO_COLS: &str = "p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, \
+     p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, \
+     p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type";
 
 const STASH_MATCH_COLS: &str = "SELECT stash_scene_id, title, studio, release_date, performers, \
      tags, source, distance, confirmed";
