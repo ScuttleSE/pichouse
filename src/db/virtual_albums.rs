@@ -480,6 +480,14 @@ fn rule_clause(rule: &VirtualRule, params: &mut Vec<Box<dyn rusqlite::ToSql>>) -
              WHERE c.name = ? COLLATE NOCASE)"
                 .to_string()
         }
+        RuleField::StashFingerprint => {
+            let has = "id IN (SELECT photo_id FROM video_metadata WHERE stash_phash <> 0)";
+            match rule.value.as_str() {
+                "Yes" => format!("(media_type = 1 AND {has})"),
+                "No" => format!("(media_type = 1 AND NOT ({has}))"),
+                _ => "0".into(),
+            }
+        }
         RuleField::StashMatched => {
             let exists = "id IN (SELECT photo_id FROM stash_matches)";
             match rule.value.as_str() {
@@ -781,9 +789,17 @@ mod tests {
             [photo, missing]
         );
         let ids = [photo, video, missing];
-        assert_eq!(lib.stash_matched_ids(&ids).unwrap(), std::collections::HashSet::from([video]));
+        assert_eq!(matches(&[rule(RuleField::StashFingerprint, RuleOp::Eq, "No")]), [video, missing]);
+        lib.set_stash_phash(video, u64::MAX).unwrap();
+        assert_eq!(matches(&[rule(RuleField::StashFingerprint, RuleOp::Eq, "Yes")]), [video]);
+        assert_eq!(matches(&[rule(RuleField::StashFingerprint, RuleOp::Eq, "No")]), [missing]);
+        let badges = lib.stash_badges(&ids).unwrap();
+        assert_eq!(badges.matched, std::collections::HashSet::from([video]));
+        assert_eq!(badges.fingerprinted, badges.matched);
         lib.reject_stash_match(video).unwrap();
-        assert!(lib.stash_matched_ids(&ids).unwrap().is_empty());
+        let badges = lib.stash_badges(&ids).unwrap();
+        assert!(badges.matched.is_empty());
+        assert!(badges.fingerprinted.contains(&video));
         assert!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]).is_empty());
         assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]), ids);
         let rules = [

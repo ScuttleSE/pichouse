@@ -25,9 +25,14 @@ const SPAN_FRAC: f64 = 0.9;
 /// Compute the stash-box-compatible perceptual hash of the video at `path`.
 /// `duration_ms` is the video's duration, used to place the 25 screenshots.
 pub fn video_phash(path: &Path, duration_ms: i64) -> Result<u64> {
+    video_phash_cancellable(path, duration_ms, || false)
+}
+
+/// Check for cancellation before each FFmpeg operation.
+pub fn video_phash_cancellable(path: &Path, duration_ms: i64, cancelled: impl Fn() -> bool) -> Result<u64> {
     ensure!(duration_ms > 0, "Video has no known duration");
     let duration_s = duration_ms as f64 / 1000.0;
-    let tiles = grab_screenshots(path, duration_s)?;
+    let tiles = grab_screenshots(path, duration_s, cancelled)?;
     let sprite = assemble_sprite(&tiles)?;
     let resized = resize_rgb(&sprite, SPRITE_SIDE, SPRITE_SIDE)?;
     let gray = to_grayscale(&resized, SPRITE_SIDE as usize);
@@ -50,10 +55,11 @@ fn screenshot_time(i: u32, duration_s: f64) -> f64 {
 
 /// Grab [`SCREENSHOT_COUNT`] screenshots, each scaled to width [`TILE_WIDTH`]
 /// with the aspect ratio kept. All tiles must decode to the same size.
-fn grab_screenshots(path: &Path, duration_s: f64) -> Result<Vec<RgbImage>> {
+fn grab_screenshots(path: &Path, duration_s: f64, cancelled: impl Fn() -> bool) -> Result<Vec<RgbImage>> {
     let mut tiles = Vec::with_capacity(SCREENSHOT_COUNT as usize);
     let mut tile_size = None;
     for i in 0..SCREENSHOT_COUNT {
+        ensure!(!cancelled(), "Fingerprint generation cancelled");
         let t = screenshot_time(i, duration_s);
         let tile = grab_one_screenshot(path, t, i)?;
         match tile_size {
@@ -72,7 +78,7 @@ fn grab_one_screenshot(path: &Path, t: f64, i: u32) -> Result<RgbImage> {
     let output = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-ss"])
         .arg(format!("{t:.3}"))
-        .arg("-i")
+        .args(["-protocol_whitelist", "file", "-i"])
         .arg(path)
         .args([
             "-frames:v",
@@ -227,6 +233,12 @@ fn pack_bits(flat: &[f64], median: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_precedes_the_first_frame() {
+        let err = video_phash_cancellable(Path::new("unused.mp4"), 1000, || true).unwrap_err();
+        assert_eq!(err.to_string(), "Fingerprint generation cancelled");
+    }
 
     const EPS: f64 = 1e-6;
 

@@ -905,6 +905,10 @@ impl Root {
             .item(item("Import Stash metadata…", |r, window, cx| {
                 r.stash.update(cx, |s, cx| s.import_local(window, cx));
             }))
+            .item(item("Stash fingerprint statistics…", |r, window, cx| r.fingerprint_stats(window, cx)))
+            .item(item("Generate Stash fingerprints…", |r, _, cx| {
+                r.stash.update(cx, |s, cx| s.generate_fingerprints(cx));
+            }))
             .item(item("Identify remaining via stashdb.org…", |r, window, cx| {
                 r.stash.update(cx, |s, cx| s.backfill_remaining(window, cx));
             }))
@@ -915,6 +919,42 @@ impl Root {
                     .item(item("Full check", |r, _, cx| r.check_media(Mode::Full, cx)))
             })
         })
+    }
+
+    fn fingerprint_stats(&self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::button::Button;
+        use gpui_kit::component::WindowExt;
+        let lib = self.shared.lib.clone();
+        let work = cx.background_executor().spawn(async move { lib.stash_fingerprint_stats() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |r, window, cx| {
+                let s = match result {
+                    Ok(s) => s,
+                    Err(e) => {
+                        r.set_message(format!("Cannot count Stash fingerprints: {e}"), cx);
+                        return;
+                    }
+                };
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let mut body = div().flex().flex_col().gap_2();
+                    for (label, count) in [
+                        ("Videos in this profile (excluding missing files)", s.total),
+                        ("With a fingerprint", s.cached),
+                        ("Without a fingerprint", s.total - s.cached),
+                        ("Awaiting a usable duration", s.no_duration),
+                        ("With Stash metadata", s.matched),
+                        ("With a fingerprint and no match", s.ready),
+                    ] {
+                        body = body.child(div().flex().justify_between().child(label).child(count.to_string()));
+                    }
+                    dialog.title("Stash fingerprint statistics").w(px(460.0)).child(body).footer(
+                        div().flex().justify_end().child(Button::new("close-fingerprint-stats").label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx))),
+                    )
+                });
+            });
+        }).detach();
     }
 
     fn check_media(&mut self, mode: pichouse::media_check::Mode, cx: &mut Context<Self>) {
@@ -1225,6 +1265,14 @@ impl Root {
             .border_color(rgb(0x303036))
             .child(div().flex_1().child(text))
             .child(if self.media_cancel.is_some() { self.media_progress.clone() } else { self.message.clone() })
+            .when_some(self.stash.read(cx).fingerprint_cancel(), |d, cancel| {
+                d.child(div().id("cancel-stash-fingerprints").ml_2().px_2().rounded_sm().cursor_pointer()
+                    .bg(rgb(0x2c2c33)).hover(|d| d.bg(rgb(0x3a3a44)))
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        r.set_message("Cancelling Stash fingerprints…".into(), cx);
+                    })).child("Cancel fingerprints"))
+            })
             .when_some(self.media_cancel.clone(), |d, cancel| {
                 d.child(div().id("cancel-media-check").ml_2().px_2().rounded_sm().cursor_pointer()
                     .bg(rgb(0x2c2c33)).hover(|d| d.bg(rgb(0x3a3a44)))

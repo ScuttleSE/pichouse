@@ -35,6 +35,7 @@ const FIELDS: &[(RuleField, &str)] = &[
     (RuleField::Resolution, "Video resolution is"),
     (RuleField::VideoCodec, "Video codec is"),
     (RuleField::StashMatched, "Has Stash metadata"),
+    (RuleField::StashFingerprint, "Has Stash fingerprint"),
 ];
 
 /// Everything the editor needs, read in the background.
@@ -139,7 +140,7 @@ impl RulesEditor {
             RuleField::Person => Some(&self.persons),
             RuleField::MediaType => Some(&self.media_types),
             RuleField::Character => Some(&self.characters),
-            RuleField::StashMatched => Some(&self.stash_matched_options),
+            RuleField::StashMatched | RuleField::StashFingerprint => Some(&self.stash_matched_options),
             _ => None,
         }
     }
@@ -222,7 +223,8 @@ impl RulesEditor {
             RuleField::Folder => (RuleOp::Eq, raw.parse::<i64>().ok()?.to_string()),
             RuleField::Person => (RuleOp::Has, raw.clone()),
             RuleField::Character => (RuleOp::Has, raw.clone()),
-            RuleField::MediaType | RuleField::VideoCodec | RuleField::StashMatched => (RuleOp::Eq, raw),
+            RuleField::MediaType | RuleField::VideoCodec | RuleField::StashMatched
+            | RuleField::StashFingerprint => (RuleOp::Eq, raw),
             RuleField::Resolution => {
                 let (w,h) = raw.split_once(['x','X','×'])?;
                 let (w,h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);

@@ -44,6 +44,21 @@ const DURATION_TOLERANCE_MS: i64 = 500;
 /// (`pkg/utils/phash.go::FindDuplicates`).
 const HAMMING_THRESHOLD: u32 = 8;
 
+#[derive(Default)]
+pub struct StashBadges {
+    pub matched: HashSet<i64>,
+    pub fingerprinted: HashSet<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FingerprintStats {
+    pub total: usize,
+    pub cached: usize,
+    pub matched: usize,
+    pub ready: usize,
+    pub no_duration: usize,
+}
+
 /// The result of matching a batch of `StashScene`s against the library.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ImportStats {
@@ -242,27 +257,66 @@ impl Library {
         Ok(v)
     }
 
-    /// Which of `photo_ids` have a `stash_matches` row. Feeds the grid's
-    /// Stash badge.
-    pub fn stash_matched_ids(&self, photo_ids: &[i64]) -> Result<HashSet<i64>> {
-        let mut out = HashSet::new();
-        if photo_ids.is_empty() {
-            return Ok(out);
-        }
-        let conn = self.read_lock();
-        // Keep each query below the SQLite bound-parameter limit.
-        for chunk in photo_ids.chunks(900) {
-            let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT photo_id FROM stash_matches WHERE photo_id IN ({ph})");
-            let mut stmt = conn.prepare(&sql)?;
-            let ps: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-            let rows = stmt.query_map(ps.as_slice(), |r| r.get::<_, i64>(0))?;
+    pub fn stash_badges(&self, video_ids: &[i64]) -> Result<StashBadges> {
+        let mut out = StashBadges::default();
+        for chunk in video_ids.chunks(900) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let conn = self.read_lock();
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT p.id, m.photo_id IS NOT NULL, COALESCE(v.stash_phash, 0) <> 0
+                 FROM photos p LEFT JOIN stash_matches m ON m.photo_id = p.id
+                 LEFT JOIN video_metadata v ON v.photo_id = p.id
+                 WHERE p.media_type = 1 AND p.id IN ({ph})"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))
+            })?;
             for row in rows {
-                out.insert(row?);
+                let (id, matched, fingerprinted) = row?;
+                if matched { out.matched.insert(id); }
+                if fingerprinted { out.fingerprinted.insert(id); }
             }
         }
         Ok(out)
+    }
+
+    pub fn stash_fingerprint_stats(&self) -> Result<FingerprintStats> {
+        let conn = self.read_lock();
+        Ok(conn.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE v.stash_phash <> 0), count(m.photo_id),
+                    count(*) FILTER (WHERE v.stash_phash <> 0 AND m.photo_id IS NULL),
+                    count(*) FILTER (WHERE COALESCE(v.stash_phash, 0) = 0 AND COALESCE(v.duration_ms, 0) <= 0)
+             FROM photos p LEFT JOIN video_metadata v ON v.photo_id = p.id
+             LEFT JOIN stash_matches m ON m.photo_id = p.id
+             WHERE p.media_type = 1 AND p.missing = 0",
+            [], |r| Ok(FingerprintStats {
+                total: r.get(0)?, cached: r.get(1)?, matched: r.get(2)?, ready: r.get(3)?, no_duration: r.get(4)?,
+            }),
+        )?)
+    }
+
+    /// Include matched videos. A video with no duration must wait for the metadata worker.
+    pub fn videos_needing_stash_fingerprint(&self) -> Result<Vec<(Photo, i64)>> {
+        let conn = self.read_lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PHOTO_COLS}, v.duration_ms AS fingerprint_duration FROM photos p
+             JOIN video_metadata v ON v.photo_id = p.id
+             WHERE p.media_type = 1 AND p.missing = 0 AND v.stash_phash = 0 AND v.duration_ms > 0
+             ORDER BY p.id"
+        ))?;
+        let rows = stmt.query_map([], |r| Ok((map_photo(r)?, r.get("fingerprint_duration")?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Discard the result if the library changed while FFmpeg read the video.
+    pub fn save_stash_fingerprint(&self, photo: &Photo, hash: u64) -> Result<bool> {
+        if hash == 0 { return Ok(false); }
+        Ok(self.lock().execute(
+            "UPDATE video_metadata SET stash_phash = ?1 WHERE photo_id = ?2 AND stash_phash = 0
+             AND EXISTS (SELECT 1 FROM photos WHERE id = ?2 AND size = ?3 AND mod_time = ?4
+                         AND path = ?5 AND media_type = 1 AND missing = 0)",
+            params![hash as i64, photo.id, photo.size, photo.mod_time, photo.path],
+        )? == 1)
     }
 
     /// The cached stash-box phash for one video, or `None` if never computed.
@@ -420,6 +474,33 @@ mod tests {
             .upsert_folder(&Folder { path: "/lib".into(), name: "lib".into(), ..Default::default() })
             .unwrap();
         (lib, folder_id)
+    }
+
+    #[test]
+    fn fingerprint_queue_resumes_and_counts_matches_independently() {
+        let (lib, folder) = setup();
+        let a = mk_video(&lib, folder, "a.mp4", 100, 1000);
+        let b = mk_video(&lib, folder, "b.mp4", 100, 1000);
+        let gone = mk_video(&lib, folder, "gone.mp4", 100, 1000);
+        mk_video(&lib, folder, "short.mp4", 100, 0);
+        lib.lock().execute("UPDATE photos SET missing = 1 WHERE id = ?1", [gone]).unwrap();
+        lib.insert_stash_match(a, &scene("s1", "a.mp4", 100, 1000), "stash_local", None).unwrap();
+        lib.set_stash_phash(b, u64::MAX).unwrap();
+        assert_eq!(lib.stash_fingerprint_stats().unwrap(), FingerprintStats {
+            total: 3, cached: 1, matched: 1, ready: 1, no_duration: 1,
+        });
+        let queue = lib.videos_needing_stash_fingerprint().unwrap();
+        assert_eq!(queue.len(), 1);
+        let (photo, duration) = &queue[0];
+        assert_eq!((photo.id, *duration), (a, 1000));
+        let mut stale = photo.clone();
+        stale.size += 1;
+        assert!(!lib.save_stash_fingerprint(&stale, 1).unwrap());
+        assert!(lib.save_stash_fingerprint(photo, 42).unwrap());
+        assert!(!lib.save_stash_fingerprint(photo, 43).unwrap());
+        assert_eq!(lib.cached_stash_phash(a).unwrap(), Some(42));
+        assert!(lib.videos_needing_stash_fingerprint().unwrap().is_empty());
+        assert_eq!(lib.stash_fingerprint_stats().unwrap().cached, 2);
     }
 
     #[test]

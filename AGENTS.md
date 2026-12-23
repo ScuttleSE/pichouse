@@ -630,6 +630,9 @@ Different files can share a scene ID. Check the filename, size and duration befo
 Only a unique lowest distance of 8 or less can resolve multiple local candidates.
 Keep the order and count of API responses in `src/stashbox/client.rs`. Review online matches in the Tools menu.
 Use the separate test profile in README.md for desktop checks. Keep API keys and private filenames outside issue reports.
+Use `StashJobs::generate_fingerprints` for local generation. Check cancellation before each FFmpeg operation.
+Keep `video_metadata.stash_phash` independent of `stash_matches`. Zero means no cached fingerprint. Negative values are valid.
+Use `Library::stash_badges` for both grid badges. Refresh the grid and Pic Info when the job stops.
 
 ## PTR tag database
 

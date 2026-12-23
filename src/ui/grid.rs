@@ -134,8 +134,7 @@ pub struct Grid {
     crops: HashMap<i64, (usize, Arc<RenderImage>)>,
     /// The photos with a finished face or character scan.
     face_scanned: HashSet<i64>,
-    /// The videos matched to Stash metadata.
-    stash_matched: HashSet<i64>,
+    stash_badges: pichouse::db::StashBadges,
     /// True while the cells show the face boxes.
     pub show_faces: bool,
     face_boxes: HashMap<i64, Vec<crate::faceboxes::FaceBox>>,
@@ -189,7 +188,7 @@ impl Grid {
             crop_focus: HashMap::new(),
             crops: HashMap::new(),
             face_scanned: HashSet::new(),
-            stash_matched: HashSet::new(),
+            stash_badges: Default::default(),
             show_faces: false,
             face_boxes: HashMap::new(),
             remote: Arc::new(Vec::new()),
@@ -280,13 +279,14 @@ impl Grid {
             let tag_state = lib.tag_state_for_photos(&ids).unwrap_or_default();
             let focus = lib.crop_focus_for_photos(&ids).unwrap_or_default();
             let scanned = lib.face_scanned_ids(&ids).unwrap_or_default();
-            let stash_matched = lib.stash_matched_ids(&ids).unwrap_or_default();
+            let video_ids: Vec<_> = photos.iter().filter(|p| p.is_video && p.id > 0).map(|p| p.id).collect();
+            let stash_badges = lib.stash_badges(&video_ids).unwrap_or_default();
             let boxes = face_kind.map(|k| crate::faceboxes::load(&lib, &ids, k)).unwrap_or_default();
             let durations = lib.video_durations(photos.iter()).unwrap_or_default();
-            (photos, edits, edits_failed, tag_state, focus, scanned, stash_matched, boxes, durations, t.elapsed().as_millis())
+            (photos, edits, edits_failed, tag_state, focus, scanned, stash_badges, boxes, durations, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, edits_failed, tag_state, focus, scanned, stash_matched, boxes, durations, ms) = work.await;
+            let (photos, edits, edits_failed, tag_state, focus, scanned, stash_badges, boxes, durations, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
@@ -339,7 +339,7 @@ impl Grid {
                 this.tag_state = tag_state;
                 this.crop_focus = focus;
                 this.face_scanned = scanned;
-                this.stash_matched = stash_matched;
+                this.stash_badges = stash_badges;
                 this.face_boxes = boxes;
                 this.refilter();
                 if !keep {
@@ -812,8 +812,12 @@ impl Grid {
                         inner = inner.child(crate::video_thumbs::placeholder());
                     }
                     inner = inner.child(grid_cell::video_badges(self.durations.get(&pid).copied(), inner_side));
-                    if self.stash_matched.contains(&pid) {
+                    let matched = self.stash_badges.matched.contains(&pid);
+                    if matched {
                         inner = inner.child(grid_cell::stash_badge());
+                    }
+                    if self.stash_badges.fingerprinted.contains(&pid) {
+                        inner = inner.child(grid_cell::fingerprint_badge(matched));
                     }
                 } else if let (true, Some(image)) = (self.show_faces, self.thumbs.get(pid).cloned()) {
                     let size = image.size(0);

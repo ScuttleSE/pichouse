@@ -36,7 +36,7 @@ pub use immich_thumbs::{
     remove_all_immich_thumb_databases, remove_immich_thumbs_for_server, ImmichThumbs,
 };
 pub use library::Library;
-pub use stashdb::{ImportStats, PendingMatch, StashMatch};
+pub use stashdb::{FingerprintStats, ImportStats, PendingMatch, StashBadges, StashMatch};
 pub use style_face_thumbs::{open_style_face_thumbs, remove_style_face_thumbs_database};
 pub use thumbs::{remove_all_thumb_databases, Thumbs};
 

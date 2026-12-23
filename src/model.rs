@@ -415,6 +415,7 @@ pub enum RuleField {
     /// Whether the video has a Stash metadata match (see the "Stash
     /// metadata backfill" milestone). `value` is "Yes" or "No".
     StashMatched,
+    StashFingerprint,
 }
 
 impl RuleField {
@@ -434,6 +435,7 @@ impl RuleField {
             RuleField::Person => "person",
             RuleField::Character => "character",
             RuleField::StashMatched => "stash_matched",
+            RuleField::StashFingerprint => "stash_fingerprint",
         }
     }
 
@@ -453,6 +455,7 @@ impl RuleField {
             "person" => RuleField::Person,
             "character" => RuleField::Character,
             "stash_matched" => RuleField::StashMatched,
+            "stash_fingerprint" => RuleField::StashFingerprint,
             _ => RuleField::Tag,
         }
     }

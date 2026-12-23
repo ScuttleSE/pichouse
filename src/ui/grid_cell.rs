@@ -287,3 +287,37 @@ pub fn stash_badge() -> Div {
         .text_color(rgb(0xffffff))
         .child("S")
 }
+
+/// Share the small fingerprint image across all visible videos.
+pub fn fingerprint_badge(matched: bool) -> Div {
+    thread_local! {
+        static PRINT: Arc<RenderImage> = {
+            let ridges = [
+                "...#####...",
+                "..#.....#..",
+                ".#..###..#.",
+                "#..#...#..#",
+                "#.#..#..#.#",
+                "..#.#.#.#.#",
+                "#.#.#.#.#..",
+                "#...#.#..#.",
+                ".###..#..#.",
+                ".....#.#...",
+                "...##...#..",
+            ];
+            let pixels = image::RgbaImage::from_fn(11, 11, |x, y| {
+                if ridges[y as usize].as_bytes()[x as usize] == b'#' {
+                    image::Rgba([255; 4])
+                } else {
+                    image::Rgba([0; 4])
+                }
+            });
+            Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)]))
+        };
+    }
+    div().absolute().top(px(3.0)).left(px(if matched { 19.0 } else { 3.0 }))
+        .size(px(15.0)).rounded_full().bg(rgb(0x006f78))
+        .border_1().border_color(rgba(0x00000099))
+        .flex().items_center().justify_center()
+        .child(img(PRINT.with(Arc::clone)).size(px(11.0)))
+}

@@ -55,6 +55,7 @@ pub struct Properties {
     image_index: Option<usize>,
     tags: Vec<GroupTag>,
     stash_match: Option<StashMatch>,
+    stash_fingerprint: Option<u64>,
     tab: Tab,
     input: Entity<TagEntry>,
     pub editor: Entity<crate::editor::EditPanel>,
@@ -80,6 +81,7 @@ impl Properties {
             image_index: None,
             tags: Vec::new(),
             stash_match: None,
+            stash_fingerprint: None,
             tab: Tab::Info,
             input,
             _subs: vec![sub],
@@ -98,6 +100,10 @@ impl Properties {
     }
 
     fn reload_stash_match(&mut self) {
+        self.stash_fingerprint = match self.photos.as_slice() {
+            [p] if p.is_video && p.id > 0 => self.shared.lib.cached_stash_phash(p.id).ok().flatten(),
+            _ => None,
+        };
         self.stash_match = match self.photos.as_slice() {
             [p] if p.is_video && p.id != 0 => self.shared.lib.stash_match(p.id).ok().flatten(),
             _ => None,
@@ -227,6 +233,9 @@ impl Properties {
                     "—".to_string()
                 };
                 col.child(field("File Name", p.filename.clone()))
+                    .when(p.is_video && p.id > 0, |d| d.child(field("Stash fingerprint",
+                        self.stash_fingerprint.map(|h| format!("{h:x}")).unwrap_or_else(|| "None".into())
+                    )))
                     .when(!self.problems.is_empty(), |d| d.child(field("Problems", self.problems.join("\n"))))
                     .child(field("Location", dir))
                     .child(field("Dimensions", dims))

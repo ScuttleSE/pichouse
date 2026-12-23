@@ -1,18 +1,15 @@
-//! Two one-shot Stash metadata backfill actions: import from Stash's local
-//! database (Phase 2 + 3), and identify remaining videos via the live
+//! Import local metadata, generate fingerprints, or identify videos via the live
 //! stashdb.org API (Phase 4). A worker thread sends `Msg` values. A GPUI
 //! task reads them and emits `StashEvent` values, the same bridge pattern
 //! as `src/ui/ptrjobs.rs`. See issue #42 on the "Stash metadata backfill"
 //! Gitea milestone.
 //!
-//! This is a migration aid, not a permanent feature: the Stash app will be
-//! retired once its data is pulled into pichouse. Unlike `PtrJobs`, there
-//! is deliberately no cancel support -- both actions are meant to run to
-//! completion once started.
+//! Only the local fingerprint job supports cancellation.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::*;
 use pichouse::db::Library;
@@ -40,6 +37,7 @@ pub struct StashJobs {
     shared: Arc<Shared>,
     tx: async_channel::Sender<Msg>,
     running: bool,
+    fingerprint_cancel: Option<Arc<AtomicBool>>,
     _reader: Task<()>,
 }
 
@@ -55,7 +53,7 @@ impl StashJobs {
                 }
             }
         });
-        StashJobs { shared, tx, running: false, _reader: reader }
+        StashJobs { shared, tx, running: false, fingerprint_cancel: None, _reader: reader }
     }
 
     pub fn is_running(&self) -> bool {
@@ -67,6 +65,7 @@ impl StashJobs {
             Msg::Status(t) => cx.emit(StashEvent::Status(t)),
             Msg::Finished => {
                 self.running = false;
+                self.fingerprint_cancel = None;
                 cx.emit(StashEvent::Done);
             }
         }
@@ -81,6 +80,25 @@ impl StashJobs {
         }
         self.running = true;
         true
+    }
+
+    pub fn fingerprint_cancel(&self) -> Option<Arc<AtomicBool>> {
+        self.fingerprint_cancel.clone()
+    }
+
+    pub fn generate_fingerprints(&mut self, cx: &mut Context<Self>) {
+        if !self.begin(cx) { return; }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.fingerprint_cancel = Some(cancel.clone());
+        cx.emit(StashEvent::Status("Finding videos without Stash fingerprints…".into()));
+        let lib = self.shared.lib.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = generate_local(&lib, &cancel, &tx);
+            let text = result.unwrap_or_else(|e| format!("Fingerprint generation stopped: {e}"));
+            let _ = tx.send_blocking(Msg::Status(text));
+            let _ = tx.send_blocking(Msg::Finished);
+        });
     }
 
     /// "Import Stash metadata…": read Stash's local SQLite database and
@@ -191,6 +209,38 @@ impl StashJobs {
             let _ = tx.send_blocking(Msg::Finished);
         });
     }
+}
+
+fn generate_local(
+    lib: &Library,
+    cancel: &AtomicBool,
+    tx: &async_channel::Sender<Msg>,
+) -> pichouse::db::Result<String> {
+    let videos = lib.videos_needing_stash_fingerprint()?;
+    let total = videos.len();
+    let mut saved = 0;
+    let mut skipped = 0;
+    let cancelled = || cancel.load(Ordering::Relaxed) || tx.is_closed();
+    for (i, (photo, duration)) in videos.into_iter().enumerate() {
+        if cancelled() { break; }
+        let _ = tx.send_blocking(Msg::Status(format!("Stash fingerprints: {i}/{total} complete, {skipped} skipped")));
+        let result = pichouse_playback::stashphash::video_phash_cancellable(
+            Path::new(&photo.path), duration, &cancelled,
+        );
+        if cancelled() { break; }
+        match result {
+            Ok(hash) if lib.save_stash_fingerprint(&photo, hash)? => saved += 1,
+            Ok(_) => skipped += 1,
+            Err(e) => {
+                log::warn!("Stash fingerprint for video {}: {e:#}", photo.id);
+                skipped += 1;
+            }
+        }
+    }
+    let state = if cancelled() { "cancelled" } else { "complete" };
+    let stats = lib.stash_fingerprint_stats()?;
+    Ok(format!("Stash fingerprints {state}: {saved} saved, {skipped} skipped, {} still missing.",
+        stats.total - stats.cached))
 }
 
 /// A candidate's stash-box phash for [`Library::import_stash_scenes`]'s

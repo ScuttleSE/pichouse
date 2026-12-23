@@ -488,6 +488,23 @@ Use **Settings → Thumbnails → Show Video Cache Size** to see the count and J
 
 ## Stash metadata import
 
+### Local fingerprints
+
+Select **Tools → Stash fingerprint statistics…** to check the current profile. The counts exclude missing files.
+The teal fingerprint on a video thumbnail indicates a saved Stash fingerprint. The purple **S** indicates a metadata match.
+A video can have either badge or both. **Pic Info** shows the fingerprint in hexadecimal.
+
+Select **Tools → Generate Stash fingerprints…** to process videos locally with FFmpeg. This command makes no StashDB requests.
+It includes matched videos and skips saved fingerprints. Videos without a positive duration must wait for metadata extraction.
+The status bar shows progress. Select **Cancel fingerprints** to stop after the current FFmpeg operation.
+The next run keeps completed results. The grid refreshes when the job ends.
+
+The virtual album rule **Has Stash fingerprint** applies only to videos.
+To find videos ready for identification, require both **Has Stash fingerprint → Yes** and **Has Stash metadata → No**.
+The online action below applies to the full profile, regardless of the selected album.
+
+### Import and verification
+
 1. Start `pichouse --profile stash-check` for a separate test library.
 2. Add a small folder with known Stash matches and a few identifiable videos without local matches.
 3. Wait for video metadata extraction to finish.
