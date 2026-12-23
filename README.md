@@ -419,6 +419,8 @@ The toolbar **Full check** checks the library against the disk. Use the **Tools*
 Expand the arrow to filter by video playback, image decoding, metadata, thumbnail or read errors.
 The total counts each file once. A file can appear in several categories. **Missing Files** remains separate.
 Use **Photos** or **Videos** to narrow the results. Select one file to see its errors in **Pic Info**.
+Select **Copy errors** to copy all messages for that file. Each **Pic Info** field also has a copy button.
+To copy part of a value or tag, select the text and press **Ctrl+C**. Use **Ctrl+V** in an editable field.
 
 Pichouse also records errors during normal use. A missing decoder or a temporary read error can prevent playback of a valid file.
 A successful retry clears the corresponding error. Only a full check clears a stream error from a previous full check.

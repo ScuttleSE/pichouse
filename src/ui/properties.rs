@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use crate::tagentry::{TagEntry, TagEntryEvent};
+use gpui_kit::component::{clipboard::Clipboard, label::Label};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pichouse::db::tags::GroupTag;
@@ -204,8 +205,7 @@ impl Properties {
                     "—".to_string()
                 };
                 col.child(field("File Name", p.filename.clone()))
-                    .when(!self.problems.is_empty(), |d| d.child(
-                        field("Problems", self.problems.join("\n")).text_color(rgb(0xffbf80))))
+                    .when(!self.problems.is_empty(), |d| d.child(field("Problems", self.problems.join("\n"))))
                     .child(field("Location", dir))
                     .child(field("Dimensions", dims))
                     .child(field("File Size", human_size(p.size)))
@@ -249,10 +249,11 @@ impl Properties {
                 if t.ai_only { "◆" } else { "•" },
             ));
             row = row.child(
-                div()
+                Label::new(label)
+                    .id(("property-tag", i))
+                    .selectable(true)
                     .flex_1()
-                    .text_color(if t.ai_only { rgb(0x6fa0e8) } else { rgb(0xdddddd) })
-                    .child(label),
+                    .text_color(if t.ai_only { rgb(0x6fa0e8) } else { rgb(0xdddddd) }),
             );
             if t.ai_only {
                 let nm = name.clone();
@@ -293,7 +294,8 @@ impl Render for Properties {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let video_only = self.video_only();
         let body = match self.active_tab() {
-            Tab::Info => self.info_view(),
+            Tab::Info => div().flex_1().min_h_0().child(
+                div().id("pic-info-scroll").size_full().overflow_y_scroll().child(self.info_view())),
             Tab::Tags => self.tags_view(cx),
             Tab::Edit => div().flex_1().min_h_0().child(self.editor.clone()),
         };
@@ -316,17 +318,24 @@ impl Render for Properties {
 }
 
 fn field(caption: &'static str, value: String) -> Div {
+    let problems = caption == "Problems";
+    let text = SharedString::from(value);
+    let action = if problems { "Copy errors".to_string() } else { format!("Copy {caption}") };
+    let copy = Clipboard::new(SharedString::from(format!("copy-{caption}")))
+        .value(text.clone())
+        .tooltip(action.clone())
+        .accessibility_label(action);
     div()
         .flex()
         .flex_col()
         .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x888888))
-                .child(caption),
+            div().flex().items_center().justify_between()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x888888)).child(caption))
+                .child(if problems { copy.label("Copy errors") } else { copy }),
         )
-        .child(div().child(value))
+        .child(Label::new(text).id(caption).selectable(true)
+            .text_color(if problems { rgb(0xffbf80) } else { rgb(0xdddddd) }))
 }
 
 fn human_size(n: i64) -> String {
