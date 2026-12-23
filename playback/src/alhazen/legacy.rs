@@ -412,7 +412,7 @@ pub(super) fn open(path: &Path, options: Config) -> anyhow::Result<Box<dyn Playb
     open_config(path, options, super::config(options))
 }
 
-fn open_config(
+pub(super) fn open_config(
     path: &Path,
     options: Config,
     mut config: alhazen_core::PlayerConfig,

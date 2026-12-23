@@ -76,6 +76,7 @@ fn recover_oversized_audio_box() {
     assert_eq!(crate::poster(&path, || false).unwrap().size(), exact.size());
     assert!(fs::read(&path).unwrap() == bytes);
     drop(player);
+    check_audio(&path);
     fs::remove_file(&path).unwrap();
 
     let broken = dir.join("missing-moov.mp4");
@@ -89,4 +90,26 @@ fn recover_oversized_audio_box() {
         "{message}"
     );
     fs::remove_file(broken).unwrap();
+}
+
+fn check_audio(path: &std::path::Path) {
+    use alhazen_core::audio::NullOutput;
+    use std::time::Instant;
+
+    let options = Config { software_only: true, ..Config::default() };
+    let device = NullOutput::new(48_000, 2);
+    let mut cfg = config(options);
+    cfg.audio_output = AudioOutputConfig::Null(device.clone());
+    let mut player = legacy::open_config(path, options, cfg).unwrap();
+    assert!(player.status().audio_active);
+    player.command(Command::Play);
+    let start = Instant::now();
+    loop {
+        player.poll().unwrap();
+        if device.pull(480).iter().any(|sample| sample.abs() > 0.001) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "No AAC samples");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
