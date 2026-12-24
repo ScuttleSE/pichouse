@@ -400,7 +400,8 @@ To add a section, do these steps:
 
 Use `src/ui/grid_sort.rs` for photo order. Apply the order on the grid worker before filtering.
 Use `grid.sort_order` for the profile default. Append the source type and ID for individual preferences.
-Keep cluster IDs outside saved preferences. Keep group order separate from photo order.
+Use one photo order for unidentified people and another for unidentified characters. Do not save cluster IDs.
+Keep group order separate from photo order.
 Keep library commands, tagging, viewing and Stash commands in separate sections of `Root::tools_menu`.
 
 The grid is in `src/ui/grid.rs`. The `Grid` holds a `Source` enum. The variants

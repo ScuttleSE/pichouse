@@ -130,7 +130,8 @@ model. Nothing leaves your machine and no models are downloaded automatically.
   Each folder, person, character, virtual album and squashed album keeps its own order.
   Select **Sort by → Use global default** to remove the individual preference.
   Set the default in **Settings → Thumbnails → Global sort order**. **Original order** restores the order for each view.
-  Unidentified groups use the global default for their photos. The group menu controls the order of the groups.
+  Open an unidentified group to sort its photos. All unidentified character groups share one photo order.
+  Unidentified people share a separate photo order. The group menu controls the order of the groups.
 - **Viewing:** Use **Tools → Show faces** for face boxes. Use **Tools → Slideshow** to start a slideshow.
 - **Search:** the toolbar search box matches filenames **and** tags (via a
   full-text index), so typing `beach` finds every photo tagged `beach`.

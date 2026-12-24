@@ -57,6 +57,11 @@ pub fn key(source: &Source) -> Option<String> {
         Source::Character(id) => ("character", id),
         Source::VirtualAlbum(id) => ("virtual", id),
         Source::SquashedAlbum(id) => ("album", id),
+        // Regrouping can change cluster IDs. Keep one order for each kind.
+        Source::Cluster(_) => return Some(format!("{KEY_SORT_ORDER}.unidentified.people")),
+        Source::StyleCluster(_) => {
+            return Some(format!("{KEY_SORT_ORDER}.unidentified.characters"))
+        }
         _ => return None,
     };
     Some(format!("{KEY_SORT_ORDER}.{kind}.{id}"))
@@ -99,11 +104,7 @@ pub struct Preference {
 impl Preference {
     pub fn load(lib: &Library, source: &Source) -> Self {
         let local_key = key(source);
-        if !matches!(
-            source,
-            Source::Cluster(_) | Source::StyleCluster(_) | Source::Ignored(_)
-        ) && local_key.is_none()
-        {
+        if local_key.is_none() && !matches!(source, Source::Ignored(_)) {
             return Self::default();
         }
         let local = local_key.and_then(|k| parse(&lib.get_setting(&k, "").unwrap_or_default()));
@@ -235,6 +236,8 @@ mod tests {
             Source::Character(1),
             Source::VirtualAlbum(1),
             Source::SquashedAlbum(1),
+            Source::Cluster(1),
+            Source::StyleCluster(1),
         ];
         let lib = Library::open_at(&path).unwrap();
         assert_eq!(Preference::load(&lib, &views[0]).order, None);
@@ -244,6 +247,11 @@ mod tests {
         drop(lib);
         let lib = Library::open_at(&path).unwrap();
         lib.set_setting(KEY_SORT_ORDER, "date").unwrap();
+        assert_eq!(key(&Source::Cluster(42)), key(&Source::Cluster(1)));
+        assert_eq!(
+            key(&Source::StyleCluster(42)),
+            key(&Source::StyleCluster(1))
+        );
         for (source, &(_, _, asc, _)) in views.iter().zip(&FIELDS) {
             let pref = Preference::load(&lib, source);
             assert!(!pref.inherited);
