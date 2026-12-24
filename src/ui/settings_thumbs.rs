@@ -15,6 +15,7 @@ use crate::Shared;
 const SIZE_LABELS: [&str; 4] = ["Smallest", "Small", "Large", "Largest"];
 
 pub struct ThumbsPane {
+    sort: Option<crate::grid_sort::Order>,
     video_stats: String,
     shared: Arc<Shared>,
     sizes: Vec<Entity<InputState>>,
@@ -100,6 +101,7 @@ impl ThumbsPane {
         );
         subs.push(sub);
         ThumbsPane {
+            sort: crate::grid_sort::global(&shared.lib),
             video_stats: "".into(),
             clip_jpeg: s::get_bool(&shared, prefs::KEY_CLIP_JPEG, false),
             clip_side,
@@ -310,7 +312,21 @@ impl ThumbsPane {
 
 impl Render for ThumbsPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut p = s::pane().child(s::hint("Thumbnail slider preset sizes (pixels)."));
+        let pref = crate::grid_sort::Preference { order: self.sort, inherited: self.sort.is_none() };
+        let mut p = s::pane()
+            .child(s::section("Global sort order"))
+            .child(crate::grid_sort::controls(cx, pref, true, |this, order, cx| {
+                if let Err(e) = this.shared.lib.set_setting(prefs::KEY_SORT_ORDER, crate::grid_sort::value(order)) {
+                    cx.emit(SettingsEvent::Status(format!("Cannot save the sort order: {e}")));
+                    return;
+                }
+                this.sort = order;
+                cx.emit(SettingsEvent::SortChanged);
+                cx.notify();
+            }))
+            .child(s::hint("Individual folders, albums, people and characters can use a different order."))
+            .child(s::section("Thumbnail sizes"))
+            .child(s::hint("Thumbnail slider preset sizes (pixels)."));
         for (i, label) in SIZE_LABELS.iter().enumerate() {
             p = p.child(s::row(*label, s::field(&self.sizes[i], 90.0)));
         }

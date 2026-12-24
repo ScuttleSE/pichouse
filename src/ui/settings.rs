@@ -16,6 +16,7 @@ use crate::Shared;
 pub enum SettingsEvent {
     /// A grid display key changed (`grid.*`, `tag.*`, `scroll.*`).
     GridChanged,
+    SortChanged,
     /// A key that `Prefs` holds changed (thumbnail sizes, New Files age).
     PrefsChanged,
     /// Library folders or the data location changed.

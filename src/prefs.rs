@@ -30,8 +30,7 @@ pub const KEY_VIDEO_FORMATS_V3: &str = "migrate.video_formats_v3";
 /// follows the viewport, or the user runs Tools > Generate Thumbnails.
 #[allow(dead_code)]
 pub const KEY_POSTPONE_THUMBS: &str = "ui.postpone_thumbs";
-/// The grid sort order. Value "date" sorts by capture time then filename.
-/// Value "filename" sorts by filename only. Default "date".
+/// An empty value keeps the query order. Individual views add a type and ID to this key.
 pub const KEY_SORT_ORDER: &str = "grid.sort_order";
 
 /// Whether the grid shows a filename caption under each thumbnail.

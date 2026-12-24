@@ -26,8 +26,8 @@ a thumbnail grid in the center, and a properties panel on the right.
   *Scan Thumbnails Now* button in the same pane runs the postponed work for
   one library folder on demand.
 - **Library freshness.** pichouse keeps the library in step with disk. It
-  reconciles disk against the database on startup, on demand (the Refresh
-  Library toolbar button), and on a periodic timer: files added on disk appear,
+  reconciles disk against the database on startup, on demand (**Tools → Refresh library**),
+  and on a periodic timer: files added on disk appear,
   and files removed are marked "missing" (shown dimmed) so their tags survive a
   temporary unmount or move. A file that reappears — including under a new name
   (a move) — reuses its existing row. On local folders an inotify watcher reacts
@@ -119,12 +119,19 @@ model. Nothing leaves your machine and no models are downloaded automatically.
 - **Enable it** in *Settings → Tagging → AI*: toggle it on, choose the model, and
   optionally let pichouse start Ollama automatically. Use *Test Connection* to
   verify the server and model are available.
-- **Run tagging** from the toolbar AI button: *Tag Current Folder* or *Tag
-  Entire Library*. Progress shows in the status bar and can be stopped. You can
+- **Run tagging** from **Tools → AI tagging**. Select the current folder, the entire library or a selected photo.
+  The status bar shows progress. You can stop the job. You can
   also tag a single selected photo from the *Tags* tab of the properties panel.
 - **Tag management:** the *Tags* tab lets you add user tags, confirm or remove
-  AI tags per photo. The *Tag Manager* (toolbar AI menu) renames, merges, and
+  AI tags per photo. **Tools → Tag Manager** renames, merges, and
   deletes tags across the whole library.
+- **Sort by:** Select a filename, folder, date taken, date added, date modified, file size, resolution or unassigned faces.
+  The arrow reverses the order. For unassigned faces, select **First** or **Last**.
+  Each folder, person, character, virtual album and squashed album keeps its own order.
+  Select **Sort by → Use global default** to remove the individual preference.
+  Set the default in **Settings → Thumbnails → Global sort order**. **Original order** restores the order for each view.
+  Unidentified groups use the global default for their photos. The group menu controls the order of the groups.
+- **Viewing:** Use **Tools → Show faces** for face boxes. Use **Tools → Slideshow** to start a slideshow.
 - **Search:** the toolbar search box matches filenames **and** tags (via a
   full-text index), so typing `beach` finds every photo tagged `beach`.
 
@@ -413,7 +420,7 @@ Both checks require `ffprobe` for videos. The checks do not change your media fi
 
 The status bar shows progress. Select **Cancel media check** to stop. An active file read or decoder operation can delay cancellation.
 Pichouse keeps completed results. It skips unchanged files that passed the requested check. It retries failures.
-The toolbar **Full check** checks the library against the disk. Use the **Tools** menu for media decoding.
+**Tools → Full library check** compares the library with the disk. **Tools → Check Media Files** checks media decoding.
 
 **Problem Files** appears in the sidebar when Pichouse records a problem. Select it to see all affected files.
 Expand the arrow to filter by video playback, image decoding, metadata, thumbnail or read errors.
@@ -424,7 +431,7 @@ To copy part of a value or tag, select the text and press **Ctrl+C**. Use **Ctrl
 
 Pichouse also records errors during normal use. A missing decoder or a temporary read error can prevent playback of a valid file.
 A successful retry clears the corresponding error. Only a full check clears a stream error from a previous full check.
-If you replace a file, use the toolbar **Full check** to detect changes in size or modification time.
+If you replace a file, use **Tools → Full library check** to detect changes in size or modification time.
 
 ## Local video discovery
 
@@ -502,7 +509,7 @@ For online identification, right-click a folder or album. Select **Identify via 
 Only the selected service receives fingerprints. The Tools menu has separate commands for the full profile.
 
 One video can have one active scene. A match from the other service waits for your decision.
-Open **Tools → Review FansDB Matches…** or **Tools → Review Stash Matches…** for the incoming service.
+Select **Tools → FansDB → Review matches…** or **Tools → StashDB → Review matches…** for the incoming service.
 Check the warning. Select **Replace metadata…** and confirm to replace the current title, studio, date, performers and scene tags.
 Rejection keeps the current metadata. Neither action changes your library tags or the shared fingerprint.
 
@@ -510,7 +517,7 @@ Pic Info shows both lookup histories. Virtual albums have separate metadata and 
 
 ### Local fingerprints
 
-Select **Tools → Stash fingerprint statistics…** to check the current profile. The counts exclude missing files.
+Select **Tools → Stash fingerprints → Statistics…** to check the current profile. The counts exclude missing files.
 The teal fingerprint on a video thumbnail indicates a saved Stash fingerprint.
 A video can have either badge or both. **Pic Info** shows the fingerprint in hexadecimal.
 
@@ -523,7 +530,7 @@ Select **Cancel Stash import** to stop. The library keeps completed batches.
 Right-click a folder, album or virtual album in the sidebar. Select **Generate Stash fingerprints**.
 You can select multiple items. A folder includes its own files. An album includes its subalbums.
 Virtual albums use their current membership. Each video runs once, even if several selected items contain it.
-For the full profile, select **Tools → Generate Stash fingerprints for entire library…**. Confirm the operation.
+For the full profile, select **Tools → Stash fingerprints → Generate for entire library…**. Confirm the operation.
 
 FFmpeg processes videos locally. This command makes no StashDB requests.
 It processes videos without a Stash match first across the entire selection. Videos with a Stash match come last.
@@ -538,7 +545,7 @@ To find videos without metadata, require **Has StashDB metadata → No** and **H
 
 Right-click a folder, album or virtual album. Select **Identify via StashDB…** to check only the sidebar selection.
 Pichouse generates missing fingerprints for eligible videos. It skips existing matches and pending candidates from the selected service.
-For the full profile, select **Tools → Identify remaining videos in entire library via StashDB…**.
+For the full profile, select **Tools → StashDB → Identify remaining videos in entire library…**.
 Select **Cancel identification** in the status bar to stop hashing or online identification. An active HTTP request can finish first.
 
 Pichouse checks the duration even when the fingerprint distance is zero. Each fingerprint must have a positive duration within two seconds of the local video.
@@ -569,7 +576,7 @@ Pichouse clears the result when the file size or modification time changes. Loca
 5. Check the counts in the status bar. Compare the **Scene** tab for several videos with Stash.
 6. Repeat the import. The count of new matches should be zero if the library did not change.
 7. Right-click the test folder. Select **Identify via StashDB…**. Enter the API key in the application.
-8. Check the hashing and matching counts. Open **Tools → Review Stash Matches…**.
+8. Check the hashing and matching counts. Select **Tools → StashDB → Review matches…**.
 9. Compare the local poster and file details with the proposed scene. Use **Previous video** and **Next video** to skip a decision.
 10. Select **Load preview** to request the scene cover and check the durations. Some scenes have no cover.
 11. Use **Play local video** for the system player. Use **Open scene** for the StashDB page in your browser.

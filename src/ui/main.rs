@@ -17,6 +17,7 @@ mod faceboxes;
 mod facescan;
 mod stylefacescan;
 mod grid;
+mod grid_sort;
 mod immich;
 mod immich_media;
 mod grid_cell;

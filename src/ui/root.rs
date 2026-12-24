@@ -189,7 +189,7 @@ impl Root {
             cx.subscribe(&stash, |this, _, ev: &StashEvent, cx| match ev {
                 StashEvent::Status(m) => this.set_message(m.clone(), cx),
                 StashEvent::Done => {
-                    this.grid.update(cx, |g, cx| g.refresh_stash_matches(cx));
+                    this.grid.update(cx, |g, cx| g.request_reload(cx));
                     this.props.update(cx, |p, cx| p.refresh_stash_match(cx));
                     cx.notify();
                 }
@@ -660,6 +660,9 @@ impl Root {
     fn on_settings(&mut self, ev: &SettingsEvent, window: &mut Window, cx: &mut Context<Self>) {
         log::debug!("root: settings event {ev:?}");
         match ev {
+            SettingsEvent::SortChanged => {
+                self.grid.update(cx, |g, cx| g.request_reload(cx));
+            }
             SettingsEvent::GridChanged => {
                 crate::smoothscroll::load(&self.shared.lib);
                 self.newfiles.update(cx, |_, cx| cx.notify());
@@ -872,6 +875,8 @@ impl Root {
             let root = root.read(cx);
             let can_tag = !root.show_dedup && root.face_view.is_none()
                 && root.props.read(cx).selected_image().is_some();
+            let faces = if root.grid.read(cx).show_faces { "Hide faces" } else { "Show faces" };
+            let providers = me.clone();
             let me = me.clone();
             let item = move |label: &'static str, f: fn(&mut Root, &mut Window, &mut Context<Root>)| {
                 let me = me.clone();
@@ -879,25 +884,19 @@ impl Root {
                     let _ = me.update(cx, |r, cx| f(r, window, cx));
                 })
             };
-            let menu = menu.item(item("AI tag current folder", |r, _, cx| {
-                if r.show_newfiles {
-                    r.set_message("Open a folder first.".into(), cx);
-                    return;
-                }
-                match r.grid.read(cx).source.clone() {
-                    Some(Source::Folder(fid)) => r.ai.update(cx, |a, cx| a.tag_folder(fid, cx)),
-                    _ => r.set_message("Open a folder first.".into(), cx),
-                }
-            }))
-            .item(item("AI tag library", |r, _, cx| r.ai.update(cx, |a, cx| a.tag_library(cx))));
-            let menu = if can_tag {
-                menu.item(item("AI tag selected photo", |r, _, cx| {
-                    if let Some(p) = r.props.read(cx).selected_image().cloned() {
-                        r.ai.update(cx, |a, cx| a.tag_photo(p, cx));
-                    }
-                }))
-            } else { menu };
-            menu.separator()
+            let checks = item.clone();
+            let ai = item.clone();
+            let fingerprints = item.clone();
+            let mut menu = menu.item(item("Refresh library", |r, _, cx| r.bg.update(cx, |b, cx| b.reconcile(true, false, cx))))
+            .item(item("Full library check", |r, _, cx| r.bg.update(cx, |b, cx| b.reconcile(true, true, cx))))
+            .item(item("Generate thumbnails", |r, _, cx| r.bg.update(cx, |b, _| b.generate_all())))
+            .item(item("Find Duplicates…", |r, window, cx| r.open_dedup(window, cx)))
+            .submenu("Check Media Files", window, cx, move |sub, _, _| {
+                use pichouse::media_check::Mode;
+                sub.item(checks("Quick check", |r, _, cx| r.check_media(Mode::Quick, cx)))
+                    .item(checks("Full check", |r, _, cx| r.check_media(Mode::Full, cx)))
+            })
+            .separator()
             .item(item("Tag Manager…", |r, window, cx| {
                 let me = cx.entity().downgrade();
                 crate::tagmanager::open_tag_manager(
@@ -909,39 +908,66 @@ impl Root {
                     cx,
                 );
             }))
-            .item(item("Find Duplicates…", |r, window, cx| r.open_dedup(window, cx)))
+            .submenu("AI tagging", window, cx, move |sub, _, _| {
+                let sub = if can_tag {
+                    sub.item(ai("Selected photo", |r, _, cx| {
+                        if let Some(p) = r.props.read(cx).selected_image().cloned() {
+                            r.ai.update(cx, |a, cx| a.tag_photo(p, cx));
+                        }
+                    }))
+                } else { sub };
+                sub.item(ai("Current folder", |r, _, cx| {
+                    match r.grid.read(cx).source.clone() {
+                        Some(Source::Folder(fid)) if !r.show_newfiles && !r.show_dedup && r.face_view.is_none() => {
+                            r.ai.update(cx, |a, cx| a.tag_folder(fid, cx));
+                        }
+                        _ => r.set_message("Open a folder first.".into(), cx),
+                    }
+                }))
+                .item(ai("Entire library", |r, _, cx| r.ai.update(cx, |a, cx| a.tag_library(cx))))
+            })
+            .separator()
+            .item(item(faces, |r, _, cx| {
+                r.grid.update(cx, |g, cx| g.toggle_faces(cx));
+                cx.notify();
+            }))
+            .item(item("Slideshow", |r, window, cx| r.play_slideshow(window, cx)))
             .separator()
             .item(item("Import Stash metadata…", |r, window, cx| {
                 r.stash.update(cx, |s, cx| s.import_local(window, cx));
             }))
-            .item(item("Stash fingerprint statistics…", |r, window, cx| r.fingerprint_stats(window, cx)))
-            .item(item("Generate Stash fingerprints for entire library…", |r, window, cx| {
-                let stash = r.stash.downgrade();
-                crate::sidebar_dialogs::confirm_dialog(window, cx, "Generate fingerprints for the entire library?",
-                    "This processes all eligible videos in this profile. For a smaller job, right-click a folder or album instead.".into(),
-                    "Generate", std::rc::Rc::new(move |_, cx| {
-                        let _ = stash.update(cx, |s, cx| s.generate_fingerprints(vec![pichouse::db::FingerprintScope::Library], cx));
-                    }));
-            }))
-            .item(item("Identify remaining videos in entire library via StashDB…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::StashDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Normal, window, cx));
-            }))
-            .item(item("Retry StashDB lookups in entire library…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::StashDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Retry, window, cx));
-            }))
-            .item(item("Review Stash Matches…", |r, window, cx| r.open_stash_review(Provider::StashDb, window, cx)))
-            .item(item("Identify remaining videos in entire library via FansDB…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::FansDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Normal, window, cx));
-            }))
-            .item(item("Retry FansDB lookups in entire library…", |r, window, cx| {
-                r.stash.update(cx, |s, cx| s.backfill_remaining(Provider::FansDb, vec![pichouse::db::FingerprintScope::Library], pichouse::db::LookupMode::Retry, window, cx));
-            }))
-            .item(item("Review FansDB Matches…", |r, window, cx| r.open_stash_review(Provider::FansDb, window, cx)))
-            .submenu("Check Media Files", window, cx, move |sub, _, _| {
-                use pichouse::media_check::Mode;
-                sub.item(item("Quick check", |r, _, cx| r.check_media(Mode::Quick, cx)))
-                    .item(item("Full check", |r, _, cx| r.check_media(Mode::Full, cx)))
-            })
+            .submenu("Stash fingerprints", window, cx, move |sub, _, _| {
+                sub.item(fingerprints("Statistics…", |r, window, cx| r.fingerprint_stats(window, cx)))
+                .item(fingerprints("Generate for entire library…", |r, window, cx| {
+                    let stash = r.stash.downgrade();
+                    crate::sidebar_dialogs::confirm_dialog(window, cx, "Generate fingerprints for the entire library?",
+                        "This processes all eligible videos in this profile. For a smaller job, right-click a folder or album instead.".into(),
+                        "Generate", std::rc::Rc::new(move |_, cx| {
+                            let _ = stash.update(cx, |s, cx| s.generate_fingerprints(vec![pichouse::db::FingerprintScope::Library], cx));
+                        }));
+                }))
+            });
+            for provider in [Provider::StashDb, Provider::FansDb] {
+                let root = providers.clone();
+                menu = menu.submenu(provider.name(), window, cx, move |sub, _, _| {
+                    use pichouse::db::{FingerprintScope, LookupMode};
+                    let lookup = |label: &'static str, mode: LookupMode| {
+                        let root = root.clone();
+                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            let _ = root.update(cx, |r, cx| r.stash.update(cx, |s, cx| {
+                                s.backfill_remaining(provider, vec![FingerprintScope::Library], mode, window, cx);
+                            }));
+                        })
+                    };
+                    let review = root.clone();
+                    sub.item(lookup("Identify remaining videos in entire library…", LookupMode::Normal))
+                        .item(lookup("Retry lookups in entire library…", LookupMode::Retry))
+                        .item(PopupMenuItem::new("Review matches…").on_click(move |_, window, cx| {
+                            let _ = review.update(cx, |r, cx| r.open_stash_review(provider, window, cx));
+                        }))
+                });
+            }
+            menu
         })
     }
 
@@ -1097,7 +1123,11 @@ impl Root {
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use pichouse::model::MediaFilter::{All, Photos, Videos};
-        let active = self.grid.read(cx).filter.media;
+        let grid = self.grid.read(cx);
+        let active = grid.filter.media;
+        let sort = grid.sort;
+        let sort_key = grid.source.as_ref().and_then(crate::grid_sort::key)
+            .filter(|_| !self.show_newfiles && !self.show_dedup && self.face_view.is_none());
         let mut media = div().flex().flex_none().gap_1().items_center();
         for (mode, label) in [(All, "All"), (Photos, "Photos"), (Videos, "Videos")] {
             media = media.child(
@@ -1143,27 +1173,25 @@ impl Root {
                 d.child(tool_button("back", "← Back", cx.listener(|this, _, window, cx| this.go_back(window, cx))))
             })
             .child(div().flex_1().min_w_0().truncate().text_color(rgb(0xaaaaaa)).child(self.title.clone()))
-            .child(tool_button("refresh", "Refresh library", cx.listener(|this, _, _, cx| {
-                this.bg.update(cx, |b, cx| b.reconcile(true, false, cx));
-            })))
-            .child(tool_button("fullcheck", "Full check", cx.listener(|this, _, _, cx| {
-                this.bg.update(cx, |b, cx| b.reconcile(true, true, cx));
-            })))
-            .child(tool_button("genthumbs", "Generate thumbnails", cx.listener(|this, _, _, cx| {
-                this.bg.update(cx, |b, _| b.generate_all());
-            })))
+            .child(div().w(px(210.0)).child(Input::new(&self.search).cleanable(true)))
+            .child(media)
+            .when_some(sort_key, |d, key| {
+                d.child(crate::grid_sort::controls(cx, sort, false, move |this, order, cx| {
+                    if this.grid.read(cx).source.as_ref().and_then(crate::grid_sort::key).as_ref() != Some(&key) {
+                        return;
+                    }
+                    if let Err(e) = this.shared.lib.set_setting(&key, crate::grid_sort::value(order)) {
+                        this.set_message(format!("Cannot save the sort order: {e}"), cx);
+                        return;
+                    }
+                    this.grid.update(cx, |g, cx| g.request_reload(cx));
+                }))
+            })
             .child(tool_button("props", "Properties", cx.listener(|this, _, _, cx| {
                 this.props_visible = !this.props_visible;
                 let v = if this.props_visible { "1" } else { "0" };
                 let _ = this.shared.lib.set_setting(pichouse::prefs::KEY_PROPS_VISIBLE, v);
                 cx.notify();
-            })))
-            .child(tool_button("faces", if self.grid.read(cx).show_faces { "Hide faces" } else { "Show faces" }, cx.listener(|this, _, _, cx| {
-                this.grid.update(cx, |g, cx| g.toggle_faces(cx));
-                cx.notify();
-            })))
-            .child(tool_button("slideshow", "Slideshow", cx.listener(|this, _, window, cx| {
-                this.play_slideshow(window, cx);
             })))
             .child(self.tools_menu(cx))
             .child(tool_button("settings", "Settings", cx.listener(|this, _, window, cx| {
@@ -1171,8 +1199,6 @@ impl Root {
             })))
             .child(div().text_xs().text_color(rgb(0x888888)).child("Size"))
             .child(sizes)
-            .child(media)
-            .child(div().w(px(210.0)).child(Input::new(&self.search).cleanable(true)))
     }
 
     fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {

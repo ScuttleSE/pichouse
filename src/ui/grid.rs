@@ -109,6 +109,7 @@ pub struct Grid {
     motion: crate::smoothscroll::MotionRef,
     pub shared: Arc<Shared>,
     pub source: Option<Source>,
+    pub sort: crate::grid_sort::Preference,
     photos: Arc<Vec<Photo>>,
     edits: HashMap<i64, PhotoEdit>,
     pub filter: Filter,
@@ -124,7 +125,7 @@ pub struct Grid {
     pub focus: FocusHandle,
     pub load_ms: u128,
     loading: bool,
-    stash_reload_pending: bool,
+    reload_pending: bool,
     generation: u64,
     enrich_asked: HashSet<i64>,
     cfg: CellCfg,
@@ -165,6 +166,7 @@ impl Grid {
             motion: Default::default(),
             shared,
             source: None,
+            sort: Default::default(),
             photos: Arc::new(Vec::new()),
             edits: HashMap::new(),
             filter: Filter::default(),
@@ -180,7 +182,7 @@ impl Grid {
             focus: cx.focus_handle(),
             load_ms: 0,
             loading: false,
-            stash_reload_pending: false,
+            reload_pending: false,
             generation: 0,
             enrich_asked: HashSet::new(),
             cfg,
@@ -224,9 +226,9 @@ impl Grid {
         }
     }
 
-    pub fn refresh_stash_matches(&mut self, cx: &mut Context<Self>) {
+    pub fn request_reload(&mut self, cx: &mut Context<Self>) {
         if self.loading {
-            self.stash_reload_pending = true;
+            self.reload_pending = true;
         } else {
             self.reload(cx);
         }
@@ -238,7 +240,7 @@ impl Grid {
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
-        self.stash_reload_pending = false;
+        self.reload_pending = false;
         cx.notify();
         let lib = self.shared.lib.clone();
         let max_age = self.shared.prefs().new_max_age_secs();
@@ -246,7 +248,8 @@ impl Grid {
         let remote = self.remote.clone();
         let work = cx.background_executor().spawn(async move {
             let t = Instant::now();
-            let photos = match source {
+            let sort = crate::grid_sort::Preference::load(&lib, &source);
+            let mut photos = match source {
                 Source::Folder(id) => lib.photos_in_folder(id),
                 Source::SquashedAlbum(id) => lib.photos_in_album_tree(id),
                 Source::VirtualAlbum(id) => lib.photos_in_virtual_album(id),
@@ -269,6 +272,7 @@ impl Grid {
                 Vec::new()
             });
             let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
+            sort.apply(&lib, &mut photos, &ids);
             let (edits, edits_failed) = match lib.photo_edits_for_photos(&ids) {
                 Ok(edits) => (edits, false),
                 Err(e) => {
@@ -283,10 +287,10 @@ impl Grid {
             let stash_badges = lib.stash_badges(&video_ids).unwrap_or_default();
             let boxes = face_kind.map(|k| crate::faceboxes::load(&lib, &ids, k)).unwrap_or_default();
             let durations = lib.video_durations(photos.iter()).unwrap_or_default();
-            (photos, edits, edits_failed, tag_state, focus, scanned, stash_badges, boxes, durations, t.elapsed().as_millis())
+            (photos, sort, edits, edits_failed, tag_state, focus, scanned, stash_badges, boxes, durations, t.elapsed().as_millis())
         });
         cx.spawn(async move |this, cx| {
-            let (photos, edits, edits_failed, tag_state, focus, scanned, stash_badges, boxes, durations, ms) = work.await;
+            let (photos, sort, edits, edits_failed, tag_state, focus, scanned, stash_badges, boxes, durations, ms) = work.await;
             log::debug!(
                 "grid: query done, {} photos, {} with a focus face, in {ms} ms",
                 photos.len(),
@@ -298,7 +302,7 @@ impl Grid {
                     return;
                 }
                 // Repeat the query with the original selection and scroll policy.
-                if this.stash_reload_pending {
+                if this.reload_pending {
                     if let Some(src) = this.source.clone() {
                         this.load(src, keep, cx);
                         return;
@@ -333,6 +337,10 @@ impl Grid {
                     this.cursor = None;
                     this.enrich_asked.clear();
                 }
+                let photo_id = |pos: Option<usize>| pos.and_then(|i| this.visible.get(i)).map(|&i| this.photos[i].id);
+                let anchor = photo_id(this.anchor);
+                let cursor = photo_id(this.cursor);
+                this.sort = sort;
                 this.photos = Arc::new(photos);
                 this.edits = edits;
                 this.durations = durations;
@@ -342,6 +350,9 @@ impl Grid {
                 this.stash_badges = stash_badges;
                 this.face_boxes = boxes;
                 this.refilter();
+                let position = |id: Option<i64>| id.and_then(|id| this.visible.iter().position(|&i| this.photos[i].id == id));
+                this.anchor = position(anchor);
+                this.cursor = position(cursor);
                 if !keep {
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }

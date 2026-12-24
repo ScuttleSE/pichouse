@@ -270,7 +270,7 @@ impl Review {
 
     fn refresh_library(&self, cx: &mut Context<Self>) {
         let _ = self.root.update(cx, |r, cx| {
-            r.grid.update(cx, |g, cx| g.refresh_stash_matches(cx));
+            r.grid.update(cx, |g, cx| g.request_reload(cx));
             r.props.update(cx, |p, cx| p.refresh_stash_match(cx));
         });
     }
