@@ -479,13 +479,14 @@ impl Library {
             let albums: Vec<(i64, i64)> = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            // Direct folder count and photo count per album.
-            let mut stmt = conn.prepare(
-                "SELECT af.album_id, COUNT(DISTINCT af.folder_id), \
-                    COUNT(CASE WHEN p.missing = 0 THEN 1 END) \
-             FROM album_folders af LEFT JOIN photos p ON p.folder_id = af.folder_id \
-             GROUP BY af.album_id",
-            )?;
+            // A folder disqualifies a never-filled album even if the folder is empty.
+            let mut stmt = conn.prepare(if emptied {
+                "SELECT af.album_id, COUNT(*), MAX(EXISTS (
+                     SELECT 1 FROM photos p WHERE p.folder_id = af.folder_id AND p.missing = 0
+                 )) FROM album_folders af GROUP BY af.album_id"
+            } else {
+                "SELECT album_id, COUNT(*), 0 FROM album_folders GROUP BY album_id"
+            })?;
             let own: HashMap<i64, (i64, i64)> = stmt
                 .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
                 .collect::<rusqlite::Result<_>>()?;
@@ -496,7 +497,7 @@ impl Library {
         for &(id, parent) in &albums {
             children.entry(parent).or_default().push(id);
         }
-        // Post-order walk from the roots. Returns (folders, photos, all_selected).
+        // Return the folder count, the number of albums with files and the selection state.
         fn walk(
             id: i64,
             children: &HashMap<i64, Vec<i64>>,

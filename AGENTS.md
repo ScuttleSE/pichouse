@@ -344,6 +344,9 @@ query files.
 
 The GPUI root saves `sidebar.width` per profile when the user releases the divider.
 Use `Library::sidebar_folders` for the sidebar. Keep unassigned folders with no present files outside New folders.
+Keep folders first in `photos_under_dir` and the pending photo count. SQLite must check paths before it reads photos.
+Use `any_pending_enrichment_in` while a face scan waits for thumbnails. Load the sorted IDs only for the initial queue.
+Create the character group index after the migration adds `ignored`.
 `src/ui/sidebar_nftree.rs` builds the album labels. Keep disk paths in node IDs and drag operations.
 `src/ui/sidebar/selection.rs` keeps the visible selection and range anchor. Keep virtual albums separate from local albums and folders.
 Use the selected top-level nodes for moves. Reject the entire move if the destination is inside a selected album.

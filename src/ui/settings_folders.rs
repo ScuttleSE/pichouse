@@ -71,7 +71,7 @@ impl FoldersPane {
             let p = path.clone();
             let n = bg
                 .spawn(async move {
-                    lib.photos_needing_enrichment_under(&p).map(|v| v.len()).unwrap_or(0)
+                    lib.pending_enrichment_count_under(&p).unwrap_or(0)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

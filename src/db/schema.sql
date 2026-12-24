@@ -170,6 +170,7 @@ END;
 -- Folder lookups. scan_state lets the "folder needs enrichment" check
 -- read the index only.
 CREATE INDEX IF NOT EXISTS idx_photos_folder_state ON photos(folder_id, scan_state);
+CREATE INDEX IF NOT EXISTS idx_photos_folder_taken ON photos(folder_id, taken_at) WHERE taken_at > 0;
 -- idx_photos_scan_added (created in migrate) serves the scan_state filters.
 -- Fast selection of recently added photos for the New Files view.
 CREATE INDEX IF NOT EXISTS idx_photos_added_at ON photos(added_at);

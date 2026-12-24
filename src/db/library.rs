@@ -418,7 +418,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     // reload. The `ignored` column comes from migrate, so the index is here.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_faces_ignored ON faces(photo_id) WHERE ignored = 1;
-         CREATE INDEX IF NOT EXISTS idx_style_faces_ignored ON style_faces(photo_id) WHERE ignored = 1;",
+         CREATE INDEX IF NOT EXISTS idx_style_faces_ignored ON style_faces(photo_id) WHERE ignored = 1;
+         CREATE INDEX IF NOT EXISTS idx_style_faces_unnamed_photos
+             ON style_faces(character_id, cluster_id, photo_id, ignored, created_at)
+             WHERE character_id IS NULL AND cluster_id IS NOT NULL;",
     )?;
     // The composite indexes in SCHEMA replace these single-column indexes.
     conn.execute_batch(
@@ -459,6 +462,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             DELETE FROM stash_candidates WHERE photo_id = NEW.id;
         END;
         CREATE INDEX IF NOT EXISTS idx_photos_video ON photos(media_type) WHERE media_type = 1;
+        CREATE INDEX IF NOT EXISTS idx_photos_pending_folder ON photos(folder_id)
+            WHERE media_type = 0 AND scan_state <> 2 AND missing = 0;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
     let tx = conn.unchecked_transaction()?;
     if tx.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('stash_lookups.v1','1')", [])? == 1 {
@@ -1333,22 +1338,31 @@ impl Library {
         let conn = self.read_lock();
         let b: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM photos \
-             WHERE media_type = 0 AND folder_id = ?1 AND (scan_state < 2 OR scan_state > 2) AND missing = 0)",
+             WHERE media_type = 0 AND folder_id = ?1 AND scan_state <> 2 AND missing = 0)",
             params![folder_id],
             |r| r.get(0),
         )?;
         Ok(b)
     }
 
-    /// Ids of photos still needing Phase 2 enrichment under one library root
-    /// (matched by path prefix, like `remove_library_folder`). Backs the
-    /// "Scan Thumbnails Now" action and its pending count when bulk
-    /// enrichment is postponed.
+    /// Count pending photos without sorting or loading their IDs.
+    pub fn pending_enrichment_count_under(&self, root_path: &str) -> Result<usize> {
+        let prefix = format!("{}{}%", root_path, std::path::MAIN_SEPARATOR);
+        Ok(self.read_lock().query_row(
+            "SELECT COUNT(*) FROM folders f CROSS JOIN photos p ON p.folder_id = f.id
+             WHERE (f.path = ?1 OR f.path LIKE ?2)
+               AND p.media_type = 0 AND p.scan_state <> 2 AND p.missing = 0",
+            params![root_path, prefix],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Return the IDs of pending photos under one library root.
     pub fn photos_needing_enrichment_under(&self, root_path: &str) -> Result<Vec<i64>> {
         let conn = self.lock();
         let prefix = format!("{}{}%", root_path, std::path::MAIN_SEPARATOR);
         let mut stmt = conn.prepare(
-            "SELECT p.id FROM photos p JOIN folders f ON f.id = p.folder_id
+            "SELECT p.id FROM folders f CROSS JOIN photos p ON f.id = p.folder_id
              WHERE p.media_type = 0 AND p.scan_state <> 2 AND p.missing = 0 AND (f.path = ?1 OR f.path LIKE ?2)
              ORDER BY f.path ASC, p.filename ASC",
         )?;
@@ -1358,6 +1372,19 @@ impl Library {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Stop at the first pending photo while a face scan waits for thumbnails.
+    pub fn any_pending_enrichment_in(&self, folder_ids: &[i64]) -> Result<bool> {
+        if folder_ids.is_empty() {
+            return Ok(false);
+        }
+        let placeholders = vec!["?"; folder_ids.len()].join(",");
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM photos WHERE media_type = 0 AND scan_state <> 2
+             AND missing = 0 AND folder_id IN ({placeholders}))"
+        );
+        Ok(self.read_lock().query_row(&sql, rusqlite::params_from_iter(folder_ids), |r| r.get(0))?)
     }
 
     /// Ids of photos still needing Phase 2 enrichment, scoped to a folder set.
@@ -1630,9 +1657,10 @@ impl Library {
             ""
         };
         let conn = self.read_lock();
+        // CROSS JOIN makes SQLite check the folder path before it reads the photos.
         let mut stmt = conn.prepare(&format!(
             "SELECT p.id, p.folder_id, p.path, p.filename, p.size, p.mod_time, p.taken_at, p.width, p.height, p.hash, p.thumb_ready, p.orientation, p.ai_status, p.scan_state, p.missing, p.added_at, p.phash, p.skip_face_scan, p.media_type
-             FROM photos p JOIN folders f ON f.id = p.folder_id
+             FROM folders f CROSS JOIN photos p ON f.id = p.folder_id
              WHERE (f.path = ?1 OR instr(f.path, ?2) = 1) AND p.missing = 0{filter}
              ORDER BY p.taken_at ASC, p.filename ASC"
         ))?;
@@ -1942,6 +1970,10 @@ mod tests {
         let under = lib.photos_under_dir("/pics/Trip_2025", false).unwrap();
         assert_eq!(under.iter().map(|p| p.id).collect::<Vec<_>>(), vec![ids[0]]);
         assert_eq!(lib.photos_under_dir("/pics/Trip%2025", false).unwrap().len(), 1);
+        let album = lib.create_album("Trip", 0).unwrap();
+        lib.add_folder_to_album(under[0].folder_id, album).unwrap();
+        assert!(lib.photos_under_dir("/pics/Trip_2025", true).unwrap().is_empty());
+        assert_eq!(lib.photos_under_dir("/pics", true).unwrap().len(), 4);
 
         lib.remove_library_folder("/pics/Trip_2025").unwrap();
         assert!(lib.photo_by_id(ids[0]).unwrap().is_none());
@@ -2070,6 +2102,7 @@ mod tests {
         // shares the same string prefix; it must not leak into root_a's list.
         let under_a = lib.photos_needing_enrichment_under(root_a).unwrap();
         assert_eq!(under_a, vec![a1]);
+        assert_eq!(lib.pending_enrichment_count_under(root_a).unwrap(), under_a.len());
 
         let under_b = lib.photos_needing_enrichment_under(root_b).unwrap();
         assert_eq!(under_b, vec![b1]);
@@ -2077,6 +2110,8 @@ mod tests {
         // Enriching a's photo removes it from the pending list.
         lib.enrich_photo(a1, 0, 1, 1, "hash", 0).unwrap();
         assert!(lib.photos_needing_enrichment_under(root_a).unwrap().is_empty());
+        assert_eq!(lib.pending_enrichment_count_under(root_a).unwrap(), 0);
+        assert_eq!(lib.pending_enrichment_count_under(root_b).unwrap(), 1);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
@@ -2118,6 +2153,8 @@ mod tests {
 
         // An empty folder set never needs enrichment.
         assert!(lib.photos_needing_enrichment_in(&[]).unwrap().is_empty());
+        assert!(!lib.any_pending_enrichment_in(&[]).unwrap());
+        assert!(lib.any_pending_enrichment_in(&[f1, f2]).unwrap());
 
         // Only photos in the requested folders come back, not f3's.
         let mut got = lib.photos_needing_enrichment_in(&[f1, f2]).unwrap();
@@ -2130,6 +2167,14 @@ mod tests {
         lib.enrich_photo(p1, 0, 1, 1, "hash", 0).unwrap();
         assert_eq!(lib.photos_needing_enrichment_in(&[f1]).unwrap(), Vec::<i64>::new());
         assert_eq!(lib.photos_needing_enrichment_in(&[f1, f2]).unwrap(), vec![p2]);
+        assert!(!lib.any_pending_enrichment_in(&[f1]).unwrap());
+        assert!(lib.any_pending_enrichment_in(&[f1, f2]).unwrap());
+        lib.set_photo_missing(p2, true).unwrap();
+        assert!(!lib.any_pending_enrichment_in(&[f1, f2]).unwrap());
+        assert_eq!(lib.pending_enrichment_count_under(root).unwrap(), 1);
+        assert_eq!(lib.earliest_taken_at(f1).unwrap(), None);
+        lib.enrich_photo(p1, 123, 1, 1, "hash", 0).unwrap();
+        assert_eq!(lib.earliest_taken_at(f1).unwrap(), Some(123));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));

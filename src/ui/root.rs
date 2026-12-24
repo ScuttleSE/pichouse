@@ -794,11 +794,11 @@ impl Root {
                         cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                         let lib2 = lib.clone();
                         let f2 = folders.clone();
-                        let left = cx
+                        let pending = cx
                             .background_executor()
-                            .spawn(async move { lib2.photos_needing_enrichment_in(&f2).map(|v| v.len()).unwrap_or(0) })
+                            .spawn(async move { lib2.any_pending_enrichment_in(&f2).unwrap_or(false) })
                             .await;
-                        if left == 0 {
+                        if !pending {
                             break;
                         }
                     }

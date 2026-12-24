@@ -25,6 +25,8 @@ a thumbnail grid in the center, and a properties panel on the right.
   but photo details and thumbnails are read only for a folder you open. A
   *Scan Thumbnails Now* button in the same pane runs the postponed work for
   one library folder on demand.
+  The pending count includes only present photos that still need enrichment in the selected folder and its subfolders.
+  The first start after an update can take longer while SQLite creates new indexes.
 - **Library freshness.** pichouse keeps the library in step with disk. It
   reconciles disk against the database on startup, on demand (**Tools → Refresh library**),
   and on a periodic timer: files added on disk appear,
