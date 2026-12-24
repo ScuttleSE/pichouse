@@ -220,7 +220,10 @@ pub fn controls<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        key, parse, value, HashSet, Library, Modified, Name, Photo, Preference, Resolution, Source,
+        Taken, FIELDS, KEY_SORT_ORDER,
+    };
 
     #[test]
     fn individual_orders_survive_a_restart_and_reset_to_the_current_default() {
