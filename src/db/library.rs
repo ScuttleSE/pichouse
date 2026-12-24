@@ -458,6 +458,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             DELETE FROM stash_lookups WHERE photo_id = NEW.id;
             DELETE FROM stash_candidates WHERE photo_id = NEW.id;
         END;
+        CREATE INDEX IF NOT EXISTS idx_photos_video ON photos(media_type) WHERE media_type = 1;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;
     let tx = conn.unchecked_transaction()?;
     if tx.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('stash_lookups.v1','1')", [])? == 1 {

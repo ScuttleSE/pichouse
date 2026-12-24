@@ -342,15 +342,12 @@ fn build_membership_sql(
 ) -> String {
     // Rule matches: each top-level rule is one term; each non-empty group is
     // one parenthesized term combining its own rules by its own match mode.
-    let mut clauses: Vec<String> = Vec::new();
-    for rule in rules {
-        clauses.push(rule_clause(rule, params));
-    }
+    let mut clauses = rule_clauses(rule_match, rules, params);
     for group in groups {
         if group.rules.is_empty() {
             continue;
         }
-        let sub: Vec<String> = group.rules.iter().map(|r| rule_clause(r, params)).collect();
+        let sub = rule_clauses(group.rule_match, &group.rules, params);
         let sub_joiner = match group.rule_match {
             RuleMatch::And => " AND ",
             RuleMatch::Or => " OR ",
@@ -385,6 +382,35 @@ fn build_membership_sql(
     let exclusions = "SELECT photo_id FROM virtual_album_photos WHERE album_id = ? AND kind = 1";
 
     format!("SELECT id FROM ({included}) EXCEPT {exclusions}")
+}
+
+fn rule_clauses(
+    mode: RuleMatch,
+    rules: &[VirtualRule],
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) -> Vec<String> {
+    // Combine exclusions only within the same AND group.
+    let excludes = |field| rules.iter().any(|r| r.field == field && r.value == "No");
+    let combine = matches!(mode, RuleMatch::And)
+        && excludes(RuleField::StashMatched)
+        && excludes(RuleField::FansMatched);
+    let mut clauses = Vec::new();
+    for rule in rules {
+        if combine
+            && rule.value == "No"
+            && matches!(rule.field, RuleField::StashMatched | RuleField::FansMatched)
+        {
+            continue;
+        }
+        clauses.push(rule_clause(rule, params));
+    }
+    if combine {
+        clauses.push(
+            "NOT EXISTS (SELECT 1 FROM stash_matches WHERE photo_id = photos.id AND provider IN (0, 1))"
+                .into(),
+        );
+    }
+    clauses
 }
 
 /// Map one row of `virtual_album_rules` (`id, album_id, field, op, value`) to
@@ -794,6 +820,14 @@ mod tests {
              VALUES(?1,'s1','stashdb_api',0)",
             [video],
         ).unwrap();
+        let unmatched = [
+            rule(RuleField::MediaType, RuleOp::Eq, "Video"),
+            rule(RuleField::StashMatched, RuleOp::Eq, "No"),
+            rule(RuleField::FansMatched, RuleOp::Eq, "No"),
+        ];
+        assert_eq!(matches(&unmatched), [missing]);
+        let sql = lib.virtual_album_member_sql(album).unwrap().0;
+        assert_eq!(sql.matches("FROM stash_matches").count(), 1);
         assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "Matched")]), [video]);
         assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]), [video]);
         assert_eq!(
@@ -809,6 +843,7 @@ mod tests {
         assert_eq!(badges.matched, std::collections::HashSet::from([video]));
         assert_eq!(badges.fingerprinted, badges.matched);
         assert!(lib.review_stash_match(video, "s1", false).unwrap());
+        assert_eq!(matches(&unmatched), [video, missing]);
         assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "Rejected")]), [video]);
         assert_eq!(matches(&[rule(RuleField::StashLookup, RuleOp::Eq, "No lookup recorded")]), [missing]);
         let badges = lib.stash_badges(&ids).unwrap();
@@ -818,6 +853,9 @@ mod tests {
         assert_eq!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "No")]), ids);
         lib.lock().execute("INSERT INTO stash_matches(photo_id,provider,stash_scene_id,source,matched_at)
             VALUES(?1,1,'fans-1','fansdb_api',42)", [video]).unwrap();
+        assert_eq!(matches(&unmatched), [missing]);
+        lib.set_virtual_album_rules(album, RuleMatch::Or, &unmatched[1..]).unwrap();
+        assert_eq!(lib.photos_in_virtual_album(album).unwrap().len(), 3);
         assert_eq!(matches(&[rule(RuleField::FansMatched, RuleOp::Eq, "Yes")]), [video]);
         assert!(matches(&[rule(RuleField::StashMatched, RuleOp::Eq, "Yes")]).is_empty());
         assert_eq!(matches(&[rule(RuleField::FansLookup, RuleOp::Eq, "Matched")]), [video]);

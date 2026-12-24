@@ -500,6 +500,12 @@ Use **Settings → Thumbnails → Show Video Cache Size** to see the count and J
 
 ### StashDB and FansDB
 
+To list videos without metadata from either service, require all three conditions in a virtual album:
+
+- The media type is **Video**.
+- The StashDB match is **No**.
+- The FansDB match is **No**.
+
 The purple **S** identifies StashDB metadata. The orange **F** identifies FansDB metadata. The teal fingerprint works with both services.
 Each service uses its own API key, lookup history, retry period and review queue. The services share the request limit.
 The endpoints are `https://stashdb.org/graphql` and `https://fansdb.cc/graphql`.
