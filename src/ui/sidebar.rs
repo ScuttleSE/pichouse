@@ -1629,7 +1629,7 @@ impl Sidebar {
                     .flex_row()
                     .items_center()
                     .pl(px(4.0 + row.depth as f32 * 14.0))
-                    .pr_2()
+                    .pr(gpui_kit::component::scroll::Scrollbar::width() + px(4.0))
                     .text_sm()
                     .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD).mt_1())
                     .when(sel, |d| d.bg(rgb(0x2f4f7f)))
