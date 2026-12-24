@@ -8,6 +8,11 @@
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
+#include "adapter.h"
+
+#ifdef PH_MAJOR
+_Static_assert(LIBAVFORMAT_VERSION_MAJOR == PH_MAJOR, "Incorrect FFmpeg headers");
+#endif
 
 #define FORMAT(X) X(avformat_alloc_context) X(avformat_open_input) X(avformat_find_stream_info) \
     X(av_find_best_stream) X(avformat_close_input) X(av_read_frame) X(av_seek_frame)
@@ -24,51 +29,55 @@ static struct { FORMAT(DECLARE) CODEC(DECLARE) UTIL(DECLARE) SCALE(DECLARE) RESA
 
 #define STR1(x) #x
 #define STR(x) STR1(x)
-#define LOAD(name) if (!(api.name = dlsym(handle, #name))) return #name;
+#define LOAD(name) if (!(api.name = dlsym(handle, #name))) { missing = #name; goto fail; }
 #define LIB(name, version, symbols) do { \
     const char *soname = "lib" name ".so." STR(version); \
     void *handle = dlopen(soname, RTLD_NOW | RTLD_LOCAL); \
-    if (!handle) return soname; \
+    if (!handle) { missing = soname; goto fail; } \
+    handles[count++] = handle; \
+    unsigned (*version_fn)(void) = dlsym(handle, name "_version"); \
+    if (!version_fn || (version_fn() >> 16) != (version)) { missing = soname; goto fail; } \
     symbols(LOAD) \
 } while (0)
 
 // Rust calls this once. Decoder threads share the function table for the life of the process.
-const char *ph_load(void) {
+static const char *ph_load(void) {
+    void *handles[5];
+    int count = 0;
+    const char *missing;
     LIB("avformat", LIBAVFORMAT_VERSION_MAJOR, FORMAT);
     LIB("avcodec", LIBAVCODEC_VERSION_MAJOR, CODEC);
     LIB("avutil", LIBAVUTIL_VERSION_MAJOR, UTIL);
     LIB("swscale", LIBSWSCALE_VERSION_MAJOR, SCALE);
     LIB("swresample", LIBSWRESAMPLE_VERSION_MAJOR, RESAMPLE);
     return NULL;
+fail:
+    while (count) dlclose(handles[--count]);
+    return missing;
 }
 
-typedef struct {
+struct Input {
     AVFormatContext *fmt;
     AVPacket *packet;
     int video, audio;
     int64_t start, deadline;
     int (*cancelled)(const void *);
     const void *token;
-} Input;
-
-typedef struct {
-    int64_t duration;
-    int width, height, rate, seekable;
-} Info;
+};
 
 static int interrupt(void *opaque) {
     Input *in = opaque;
     return in->cancelled(in->token) || api.av_gettime_relative() >= in->deadline;
 }
 
-void ph_close(Input *in) {
+static void ph_close(Input *in) {
     if (!in) return;
     api.avformat_close_input(&in->fmt);
     api.av_packet_free(&in->packet);
     free(in);
 }
 
-Input *ph_open(const char *path, const char *formats, int audio, Info *info, int (*cancelled)(const void *), const void *token) {
+static Input *ph_open(const char *path, const char *formats, int audio, Info *info, Cancel cancelled, const void *token) {
     Input *in = calloc(1, sizeof(*in));
     if (!in) return NULL;
     in->fmt = api.avformat_alloc_context();
@@ -105,7 +114,7 @@ fail:
     return NULL;
 }
 
-int ph_seek(Input *in, int64_t target) {
+static int ph_seek(Input *in, int64_t target) {
     in->deadline = api.av_gettime_relative() + 8000000;
     AVStream *v = in->fmt->streams[in->video];
     // Program streams can start a packet between audio frames. Decode some earlier data for synchronization.
@@ -117,17 +126,11 @@ int ph_seek(Input *in, int64_t target) {
     return rc;
 }
 
-typedef struct {
-    int64_t pts, dts;
-    const uint8_t *data;
-    int size, key, audio;
-} Encoded;
-
 static int64_t timestamp(Input *in, int64_t ts, AVRational base) {
     return ts == AV_NOPTS_VALUE ? ts : av_sat_sub64(api.av_rescale_q(ts, base, AV_TIME_BASE_Q), in->start);
 }
 
-int ph_read(Input *in, Encoded *out) {
+static int ph_read(Input *in, Encoded *out) {
     AVPacket *p = in->packet;
     in->deadline = api.av_gettime_relative() + 8000000;
     for (;;) {
@@ -145,7 +148,7 @@ int ph_read(Input *in, Encoded *out) {
     }
 }
 
-typedef struct {
+struct Decoder {
     AVCodecContext *ctx;
     AVFrame *frame, *cpu;
     AVPacket *packet;
@@ -153,9 +156,9 @@ typedef struct {
     SwrContext *resample;
     int64_t next, step;
     int audio, rate, format, channels, resync;
-} Decoder;
+};
 
-void ph_free(Decoder *d) {
+static void ph_free(Decoder *d) {
     if (!d) return;
     api.sws_freeContext(d->scale);
     api.swr_free(&d->resample);
@@ -172,7 +175,7 @@ static enum AVPixelFormat choose_format(AVCodecContext *ctx, const enum AVPixelF
     return api.avcodec_default_get_format(ctx, formats);
 }
 
-Decoder *ph_decoder(Input *in, int audio, int hardware) {
+static Decoder *ph_decoder(Input *in, int audio, int hardware) {
     int index = audio ? in->audio : in->video;
     if (index < 0) return NULL;
     AVStream *stream = in->fmt->streams[index];
@@ -210,7 +213,7 @@ fail:
     return NULL;
 }
 
-void ph_flush(Decoder *d) {
+static void ph_flush(Decoder *d) {
     api.avcodec_flush_buffers(d->ctx);
     api.swr_free(&d->resample);
     d->next = 0;
@@ -226,7 +229,7 @@ static int decode_result(Decoder *d, int rc) {
     return rc;
 }
 
-int ph_send(Decoder *d, const uint8_t *data, int size, int key, int64_t pts, int64_t dts) {
+static int ph_send(Decoder *d, const uint8_t *data, int size, int key, int64_t pts, int64_t dts) {
     if (!data) return api.avcodec_send_packet(d->ctx, NULL);
     AVPacket *p = d->packet;
     api.av_packet_unref(p);
@@ -239,12 +242,7 @@ int ph_send(Decoder *d, const uint8_t *data, int size, int key, int64_t pts, int
     return decode_result(d, api.avcodec_send_packet(d->ctx, p));
 }
 
-typedef struct {
-    int64_t pts;
-    int width, height, samples, rate, hardware;
-} Picture;
-
-int ph_receive(Decoder *d, Picture *out) {
+static int ph_receive(Decoder *d, Picture *out) {
     AVFrame *f = d->frame;
     api.av_frame_unref(d->cpu);
     int rc = api.avcodec_receive_frame(d->ctx, f);
@@ -268,7 +266,7 @@ int ph_receive(Decoder *d, Picture *out) {
     return 1;
 }
 
-int ph_bgra(Decoder *d, uint8_t *data, int width, int height) {
+static int ph_bgra(Decoder *d, uint8_t *data, int width, int height) {
     AVFrame *f = d->frame->format == AV_PIX_FMT_VAAPI ? d->cpu : d->frame;
     d->scale = api.sws_getCachedContext(d->scale, f->width, f->height, f->format,
         width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
@@ -278,7 +276,7 @@ int ph_bgra(Decoder *d, uint8_t *data, int width, int height) {
     return api.sws_scale(d->scale, (const uint8_t *const *)f->data, f->linesize, 0, f->height, dst, strides);
 }
 
-int ph_audio(Decoder *d, float *data) {
+static int ph_audio(Decoder *d, float *data) {
     AVFrame *f = d->frame;
     if (!d->resample || d->rate != f->sample_rate || d->format != f->format || d->channels != f->ch_layout.nb_channels) {
         api.swr_free(&d->resample);
@@ -297,3 +295,8 @@ int ph_audio(Decoder *d, float *data) {
     uint8_t *dst = (uint8_t *)data;
     return api.swr_convert(d->resample, &dst, f->nb_samples, (const uint8_t **)f->extended_data, f->nb_samples);
 }
+
+const Adapter PH_ADAPTER = {
+    LIBAVFORMAT_VERSION_MAJOR, ph_load, ph_open, ph_close, ph_seek, ph_read,
+    ph_decoder, ph_free, ph_flush, ph_send, ph_receive, ph_bgra, ph_audio
+};

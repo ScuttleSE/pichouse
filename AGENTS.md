@@ -196,6 +196,9 @@ Use `KEY_VIDEO_FORMATS_V3` for the migration. Try Alhazen first for existing for
 Retry only container errors at open with the FFmpeg libraries. Respect `disable_external_decoders`.
 Use `metadata::LOCAL_FORMATS` for FFmpeg playback, metadata and full checks. Keep the protocol list limited to local files.
 The build needs the FFmpeg development headers. Gitea can extract the Debian packages without sudo.
+CI sets `PICHOUSE_FFMPEG_ROOT` for the FFmpeg 8 and 9 headers and test libraries. Debian 13 supplies FFmpeg 7.
+Keep version-specific structures in `legacy.c`. Use `adapter.h` and `dispatch.c` for the shared interface.
+Test each library set in a separate process. The first successful load selects the adapter for all workers.
 Use `scan::video_candidate` for files on disk. Use `scan::is_video` for names in the database.
 Gitea runs `.gitea/test-video-formats.sh` with FFmpeg and ffprobe. Keep the metadata format list in `playback/src/metadata.rs` consistent with discovery.
 Keep preview requests separate from active playback seeks.

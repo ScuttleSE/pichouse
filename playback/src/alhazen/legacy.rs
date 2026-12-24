@@ -54,6 +54,8 @@ struct Picture {
 type Handle = *mut c_void;
 unsafe extern "C" {
     fn ph_load() -> *const c_char;
+    #[cfg(test)]
+    fn ph_major() -> i32;
     fn ph_open(
         path: *const c_char,
         formats: *const c_char,
@@ -434,11 +436,7 @@ pub(super) fn open_config(
 #[test]
 #[ignore = "Gitea generates the legacy samples"]
 fn legacy_playback() {
-    use crate::Command;
-    use alhazen_core::audio::{AudioOutputConfig, NullOutput};
-    use std::time::Instant;
-    let dir = std::path::PathBuf::from(std::env::var_os("PICHOUSE_VIDEO_TEST_DIR").unwrap());
-    for name in [
+    check_playback(&[
         "clip.avi",
         "mjpeg.avi",
         "clip.wmv",
@@ -446,7 +444,27 @@ fn legacy_playback() {
         "clip.mpeg",
         "clip.flv",
         "avc.flv",
-    ] {
+    ]);
+}
+
+#[test]
+#[ignore = "Gitea selects the FFmpeg libraries for each process"]
+fn adapter_playback() {
+    check_playback(&["clip.m4v"]);
+    let expected: i32 = std::env::var("PICHOUSE_EXPECT_FORMAT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { ph_major() }, expected);
+}
+
+#[cfg(test)]
+fn check_playback(names: &[&str]) {
+    use crate::Command;
+    use alhazen_core::audio::{AudioOutputConfig, NullOutput};
+    use std::time::Instant;
+    let dir = std::path::PathBuf::from(std::env::var_os("PICHOUSE_VIDEO_TEST_DIR").unwrap());
+    for &name in names {
         eprintln!("Audio and controls: {name}");
         let options = Config {
             software_only: true,

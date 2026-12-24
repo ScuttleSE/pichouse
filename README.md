@@ -439,13 +439,15 @@ It cannot play MPEG-2 video in these containers. Pichouse checks TS packet bound
 Use MP4 containers for M4V files. The player cannot read raw video streams.
 
 For AVI, WMV, MPG, MPEG and FLV, Pichouse loads the system FFmpeg libraries when you open a video or request a thumbnail.
-The rolling build requires the FFmpeg 7 library versions from Debian 13. Install the `ffmpeg` package for these libraries and `ffprobe`.
+The rolling build tries FFmpeg 9, 8 and 7 in that order. It selects the first complete set of compatible libraries.
+Install the `ffmpeg` package for these libraries and `ffprobe`. Pichouse uses `ffprobe` separately for metadata.
 Pichouse reads the original file directly. It uses VA-API when available and supports software decoding.
 Alhazen controls playback and audio synchronization. A missing index can slow seeks on a NAS.
 For other video formats, Pichouse tries Alhazen first. If Alhazen rejects the container at open, Pichouse tries the FFmpeg libraries once.
 The viewer, thumbnails, timeline previews and frame extraction use this rule. If both readers fail, Pichouse reports both errors.
 The retry does not change the file. It cannot restore missing video data.
 For builds, install `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`, `libswscale-dev` and `libswresample-dev`.
+By default, source builds support the installed headers only. CI uses FFmpeg 7 system headers and separate headers for versions 8 and 9.
 
 Use **All**, **Photos** or **Videos** on the toolbar to filter the grid and New Files.
 The filter keeps the current album and search text. Search accepts file names and tags. Use `tag:name` for an exact tag.
