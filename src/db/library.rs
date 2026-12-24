@@ -461,7 +461,12 @@ fn migrate(conn: &Connection) -> Result<()> {
             DELETE FROM stash_lookups WHERE photo_id = NEW.id;
             DELETE FROM stash_candidates WHERE photo_id = NEW.id;
         END;
-        CREATE INDEX IF NOT EXISTS idx_photos_video ON photos(media_type) WHERE media_type = 1;
+        -- Use the ID as the key. A media_type key can displace the filename index during Stash imports.
+        CREATE INDEX IF NOT EXISTS idx_video_ids ON photos(id) WHERE media_type = 1;
+        CREATE INDEX IF NOT EXISTS idx_video_filename_size ON photos(filename, size)
+            WHERE media_type = 1 AND missing = 0;
+        DROP INDEX IF EXISTS idx_photos_video;
+        DROP INDEX IF EXISTS idx_photos_filename_size;
         CREATE INDEX IF NOT EXISTS idx_photos_pending_folder ON photos(folder_id)
             WHERE media_type = 0 AND scan_state <> 2 AND missing = 0;
         CREATE INDEX IF NOT EXISTS pending_video ON photos(id) WHERE media_type = 1 AND missing = 0 AND scan_state = 0;")?;

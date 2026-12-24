@@ -638,7 +638,9 @@ deserializes JSON responses into `serde` structs.
 ## Stash metadata
 
 Combine negative StashDB and FansDB match rules only within the same AND group.
-Keep the video index in the migration after the `media_type` column exists.
+Create both video indexes after the migration adds `media_type` and `missing`.
+Index video IDs for library queries. Index filenames and sizes only for present videos.
+Check the SQLite query plan for Stash imports after each video index change.
 
 Use `stashbox::Provider` for the service endpoint, API key setting, preview host and scene link. StashDB uses 0. FansDB uses 1.
 Share the fingerprint and request limiter. Keep lookup history and review candidates separate by provider.

@@ -176,10 +176,7 @@ CREATE INDEX IF NOT EXISTS idx_photos_folder_taken ON photos(folder_id, taken_at
 CREATE INDEX IF NOT EXISTS idx_photos_added_at ON photos(added_at);
 -- Fast bucketing of byte-identical photos for the duplicate finder.
 CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(hash);
--- The Stash metadata backfill looks up a candidate video by filename and
--- size for every scene in Stash's database (tens of thousands of lookups
--- per run); without this index each one is a full table scan.
-CREATE INDEX IF NOT EXISTS idx_photos_filename_size ON photos(filename, size);
+-- The migration creates video indexes after it adds media_type and missing.
 
 -- Per-folder count of unassigned faces for the sidebar badge. Triggers keep
 -- the rows current (see `migrate_unassigned_faces` in library.rs). `n` is the

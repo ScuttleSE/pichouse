@@ -1169,6 +1169,18 @@ mod tests {
     }
 
     #[test]
+    fn filename_lookup_follows_video_availability() {
+        let (lib, folder) = setup();
+        let id = mk_video(&lib, folder, "a.mp4", 1000, 10_000);
+        let find = || lib.videos_by_filename_size_duration("a.mp4", 1000, 10_000).unwrap();
+        assert_eq!(find()[0].id, id);
+        lib.set_photo_missing(id, true).unwrap();
+        assert!(find().is_empty());
+        lib.set_photo_missing(id, false).unwrap();
+        assert_eq!(find()[0].id, id);
+    }
+
+    #[test]
     fn unique_candidate_matches_directly() {
         let (lib, folder_id) = setup();
         let pid = mk_video(&lib, folder_id, "a.mp4", 1000, 10_000);
